@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.venv/
+venv/
+env/
+ENV/
+
+# Node / TypeScript
+node_modules/
+dist/
+
+# Secrets & Auth State
+.env
+.auth/
+user-data-dir/
+state.json
+
+# Runtime Artifacts & Databases
+qa-artifacts/
+output/*
+!output/pages/
+output/pages/*
+!output/pages/BasePage.ts
+!output/pages/BaseComponent.ts
+playwright-report/
+test-results/
+downloads/
+*.sqlite
+*.sqlite3
+*.sqlite*
+*.db
+test_pw_out.json
+test_report.json
+*.log
+*.tmp
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,190 @@
+import json
+import asyncio
+import subprocess
+from pathlib import Path
+from pydantic import BaseModel
+from typing import List
+from logger import StructuredLogger
+
+log = StructuredLogger("Healer")
+
+OUTPUT_DIR = Path("output")
+TESTS_DIR = OUTPUT_DIR / "tests"
+PAGES_DIR = OUTPUT_DIR / "pages"
+TEMP_DIR = OUTPUT_DIR / ".temp"
+
+class HealerResult(BaseModel):
+    healed: List[str]
+    fixmed: List[str]
+    unresolved: List[str]
+
+class ActiveHealer:
+    def __init__(self, stream=None, base_url=None):
+        self.stream = stream
+        self.base_url = base_url
+        self.report_path = Path("output/diagnostics/report.json")
+        
+    async def on_event(self, event):
+        from engine.event import Observation
+        if isinstance(event, Observation) and event.observation_type == "audit_failure":
+            payload = json.loads(event.content)
+            await self.heal(payload)
+
+    async def heal(self, payload: dict) -> HealerResult:
+        result = HealerResult(healed=[], fixmed=[], unresolved=[])
+        module = payload.get("module")
+        failing_tests = payload.get("failing_tests", [])
+        if not failing_tests:
+            if "reason" in payload or "trace" in payload:
+                failing_tests = [payload]
+                
+        for test in failing_tests:
+            module = test.get("module", module)
+            trace = test.get("trace", test.get("error", test.get("details", "")))
+            
+            base_name = module.strip("/").replace("/", "_").replace("-", "_").replace(".", "_") or "home"
+            base_name = "".join(c for c in base_name if c.isalnum() or c == "_")
+            
+            pom_file = PAGES_DIR / f"{base_name}Page.ts"
+            spec_file = TESTS_DIR / f"{base_name}.spec.ts"
+            
+            if not pom_file.exists() or not spec_file.exists():
+                log.error("healer_files_not_found", module=module)
+                result.unresolved.append(module)
+                continue
+                
+            broken_pom = pom_file.read_text(encoding="utf-8")
+            fixed = False
+            
+            for attempt in range(3):
+                new_pom = await self._heal_pom_with_context(module, trace, broken_pom, attempt)
+                if new_pom:
+                    # Validate with AST gatekeeper
+                    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+                    temp_pom = TEMP_DIR / f"{base_name}Page.ts"
+                    temp_spec = TEMP_DIR / f"{base_name}.spec.ts"
+                    
+                    temp_pom.write_text(new_pom, encoding="utf-8")
+                    temp_spec.write_text(spec_file.read_text(encoding="utf-8"), encoding="utf-8")
+                    
+                    proc = subprocess.run(
+                        ["node", "validators/ast_validator.js", str(temp_pom), str(temp_spec)],
+                        capture_output=True,
+                        text=True
+                    )
+                    
+                    if proc.returncode == 0:
+                        # ── Phase 3: Meta LLM-as-a-Judge Quality Gate on Healed POM ──
+                        try:
+                            from agents.judge_agent import JudgeAgent
+                            judge = JudgeAgent(threshold=4.0)
+                            judge_eval = judge.evaluate(
+                                module_name=module,
+                                requirements_text=f"Healed POM for {module}",
+                                pom_code=new_pom,
+                                spec_code=temp_spec.read_text(encoding="utf-8") if temp_spec.exists() else "",
+                                use_llm=False
+                            )
+                            log.info(
+                                "healer_judge_evaluation_completed",
+                                module=module,
+                                score=judge_eval.overall_score,
+                                passed=judge_eval.passed
+                            )
+                            if not judge_eval.passed:
+                                log.warning("healer_judge_rejected", score=judge_eval.overall_score, critique=judge_eval.critique)
+                                continue
+                        except Exception as _judge_err:
+                            log.warning("healer_judge_skipped", error=str(_judge_err))
+                        # ─────────────────────────────────────────────────────────────
+
+                        pom_file.write_text(new_pom, encoding="utf-8")
+                        fixed = True
+                        
+                        # Also save back to context
+                        from engine.pipeline_context import PipelineContext
+                        ctx = PipelineContext.load(module)
+                        if ctx:
+                            ctx.set_generated_spec(pom_code=new_pom, spec_code=ctx.generation.spec_code, attempt=ctx.generation.generation_attempt)
+                            ctx.save()
+                            
+                        break
+                    else:
+                        err_msg = proc.stdout or proc.stderr
+                        log.warning("healer_ast_rejected", attempt=attempt, err=err_msg[:500])
+                        # Feed AST error back to prompt in next iteration
+                        trace = f"AST COMPILER ERROR ON PREVIOUS ATTEMPT:\\n{err_msg[:1000]}\\n\\nORIGINAL ERROR:\\n{trace}"
+                    
+            if fixed:
+                result.healed.append(module)
+                log.info("healing_complete", module=module)
+                if self.stream:
+                    from engine.event import Observation, EventSource
+                    await self.stream.add_event(Observation(observation_type="healing_complete", content=json.dumps({"healed": [module], "fixmed": [], "unresolved": []})), EventSource.AGENT)
+            else:
+                result.unresolved.append(module)
+                log.warning("heal_no_progress", module=module)
+                
+        return result
+
+    async def _heal_pom_with_context(
+        self,
+        module: str,
+        error_trace: str,
+        broken_pom: str,
+        attempt: int,
+    ) -> str | None:
+        import json
+        import asyncio
+        from utils.llm_client import call_llm
+        from engine.pipeline_context import PipelineContext
+        
+        ctx = PipelineContext.load(module)
+        if ctx:
+            full_context = ctx.build_healer_context()
+        else:
+            full_context = f"Error: {error_trace}"
+
+        prompt = f'''You are the Enterprise POM Healer. The Playwright tests have failed.
+We use a strict Page Object Model (POM) architecture. You MUST fix the POM class directly. 
+DO NOT modify the .spec.ts test files. DO NOT change the signature, class names, or variables.
+ONLY update the locator definitions in the constructor or inside methods.
+
+ERROR TRACE / COMPILER ISSUES:
+{error_trace[:2000]}
+
+BROKEN POM CLASS:
+{broken_pom}
+
+PIPELINE CONTEXT (Live DOM & Requirements):
+{full_context}
+
+HEALING RULES - ALL ARE MANDATORY:
+1. NEVER output test.fixme() or test.skip() inside the POM.
+2. ONLY update the Playwright locators (e.g. page.getByRole(...) or page.locator(...)).
+3. You MUST use Playwright's .or() cascading locators (e.g., primaryLocator.or(fallbackLocator).first()).
+4. Look at the "LIVE DOM WHEN TEST FAILED" to find the NEW structural element. Do NOT guess.
+5. If the element is hidden behind a modal or overlay, add waitFor() or use forced clicks ONLY IF absolutely necessary, but prefer updating the base locator.
+6. The output must be the COMPLETE and FULL TypeScript POM file (import statements, class, everything).
+
+Return ONLY valid JSON:
+{{"thought": "what locator broke and why, and how you are fixing it", 
+  "fixed_pom": "complete TypeScript POM code"}}'''
+
+        response = await asyncio.get_running_loop().run_in_executor(
+            None, call_llm, prompt
+        )
+
+        try:
+            if "`json" in response:
+                response = response.split("`json")[1].split("`")[0]
+            data = json.loads(response)
+            fixed = data.get("fixed_pom", "")
+
+            if not fixed:
+                return None
+
+            return fixed
+        except Exception as e:
+            log.error("healer_parse_failed", error=str(e))
+            return None

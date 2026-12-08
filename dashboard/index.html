@@ -1,0 +1,2033 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>End-to-End QA Automation Compiler with Action-Ablation Test Verification</title>
+  <style>
+    :root {
+      --shell-bg: #141519;
+      --sidebar-bg: #141519;
+      --sidebar-active: #22242c;
+      --sidebar-text: #9ca3af;
+      --sidebar-text-active: #ffffff;
+      --canvas-bg: #ffffff;
+      --canvas-muted: #f8f9fb;
+      --border-light: #e7e9ee;
+      --text-dark: #111827;
+      --text-muted: #6b7280;
+      --coral: #f26b3a;
+      --coral-hover: #e05a2b;
+      --green: #16a34a;
+      --red: #dc2626;
+      --amber: #d97706;
+      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--shell-bg);
+      font-family: var(--sans);
+      color: var(--text-dark);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app-frame {
+      display: grid;
+      grid-template-columns: 272px 1fr;
+      height: 100vh;
+      width: 100vw;
+      padding: 10px 10px 10px 0;
+      background: var(--shell-bg);
+      overflow: hidden;
+    }
+
+    /* ── Left Antigravity-Style Sidebar ── */
+    .sidebar {
+      background: var(--sidebar-bg);
+      color: var(--sidebar-text);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 12px 12px 12px;
+      user-select: none;
+      overflow: hidden;
+    }
+
+    .sidebar-top {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      flex: 1;
+      overflow: hidden;
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 4px 12px;
+    }
+
+    .new-run-btn {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      width: 100%;
+      padding: 9px 12px;
+      margin-bottom: 8px;
+      border-radius: 9px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.03);
+      color: #f3f4f6;
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .new-run-btn:hover {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: rgba(255, 255, 255, 0.24);
+    }
+
+    .side-action {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: none;
+      background: transparent;
+      color: #d1d5db;
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+    .side-action:hover {
+      background: rgba(255, 255, 255, 0.06);
+      color: #fff;
+    }
+    .side-action-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .side-pill {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(242, 107, 58, 0.22);
+      color: #ff9a76;
+    }
+
+    .presets-inline {
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+      margin: 4px 0 6px 10px;
+      padding-left: 10px;
+      border-left: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .presets-inline.open { display: flex; }
+
+    .preset-mini {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      padding: 6px 8px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: #9ca3af;
+      font-size: 12px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .preset-mini:hover { background: rgba(255, 255, 255, 0.06); color: #f3f4f6; }
+    .preset-mini-tag {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      color: #6b7280;
+    }
+
+    .tree-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 8px 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #9ca3af;
+    }
+    .tree-clear {
+      border: none;
+      background: transparent;
+      color: #6b7280;
+      font-size: 11px;
+      cursor: pointer;
+      padding: 2px 4px;
+      border-radius: 4px;
+    }
+    .tree-clear:hover { color: #d1d5db; background: rgba(255,255,255,0.06); }
+
+    .websites-tree {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-right: 2px;
+    }
+
+    .site-group {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .site-folder {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 6px 4px 8px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: #9ca3af;
+    }
+
+    .site-folder-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .site-host {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .site-add-btn {
+      border: none;
+      background: transparent;
+      color: #6b7280;
+      width: 20px;
+      height: 20px;
+      border-radius: 5px;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      opacity: 0.7;
+      flex-shrink: 0;
+      font-size: 14px;
+      line-height: 1;
+    }
+    .site-add-btn:hover {
+      opacity: 1;
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+    }
+
+    .run-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      padding: 7px 10px 7px 26px;
+      border-radius: 8px;
+      border: none;
+      background: transparent;
+      color: #d1d5db;
+      font-family: var(--sans);
+      font-size: 12.5px;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+    .run-row:hover {
+      background: rgba(255, 255, 255, 0.05);
+      color: #ffffff;
+    }
+    .run-row.active {
+      background: #23262f;
+      color: #ffffff;
+    }
+
+    .run-title {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex: 1;
+    }
+
+    .run-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: #6b7280;
+    }
+
+    .run-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #10b981;
+    }
+    .run-dot.fail { background: #ef4444; }
+
+    .run-del-btn {
+      display: none;
+      border: none;
+      background: transparent;
+      color: #9ca3af;
+      width: 16px;
+      height: 16px;
+      border-radius: 4px;
+      font-size: 12px;
+      line-height: 1;
+      cursor: pointer;
+      padding: 0;
+      place-items: center;
+    }
+    .run-row:hover .run-del-btn { display: grid; }
+    .run-del-btn:hover { background: rgba(239, 68, 68, 0.22); color: #fca5a5; }
+
+    .ablation-pill {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .ablation-pill.killed {
+      background: #ecfdf5;
+      color: #047857;
+      border: 1px solid #a7f3d0;
+    }
+    .ablation-pill.survived {
+      background: #fef2f2;
+      color: #b91c1c;
+      border: 1px solid #fecaca;
+    }
+    .ablation-pill.dark-killed {
+      background: rgba(16, 185, 129, 0.16);
+      color: #34d399;
+      border: 1px solid rgba(52, 211, 153, 0.3);
+      font-size: 9.5px;
+      padding: 1px 5px;
+    }
+    .ablation-pill.dark-survived {
+      background: rgba(239, 68, 68, 0.18);
+      color: #fca5a5;
+      border: 1px solid rgba(252, 165, 165, 0.3);
+      font-size: 9.5px;
+      padding: 1px 5px;
+    }
+
+    .sidebar-footer {
+      padding-top: 10px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .footer-stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+    }
+
+    .f-stat { display: flex; flex-direction: column; gap: 1px; }
+    .f-k { font-size: 9.5px; color: #6b7280; text-transform: uppercase; font-weight: 700; }
+    .f-v { font-family: var(--mono); font-size: 11px; color: #e5e7eb; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .footer-badge-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 4px;
+      font-size: 11.5px;
+      color: #9ca3af;
+    }
+    .footer-ok {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #34d399;
+      font-weight: 600;
+    }
+
+    .brand-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: #fff;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #ff8a5b 0%, #f25c3b 100%);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 800;
+      box-shadow: 0 4px 12px rgba(242, 107, 58, 0.35);
+    }
+
+    .nav-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .export-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.045);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      color: #e5e7eb;
+      cursor: pointer;
+      width: 100%;
+      text-align: left;
+      transition: all 0.15s ease;
+    }
+
+    .export-btn:hover {
+      background: rgba(255, 255, 255, 0.085);
+      border-color: rgba(242, 107, 58, 0.5);
+      transform: translateY(-1px);
+    }
+
+    .export-all-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, rgba(242, 107, 58, 0.22) 0%, rgba(242, 107, 58, 0.1) 100%);
+      border: 1px solid rgba(242, 107, 58, 0.45);
+      color: #fff;
+      cursor: pointer;
+      width: 100%;
+      text-align: left;
+      transition: all 0.15s ease;
+    }
+
+    .export-all-btn:hover {
+      background: linear-gradient(135deg, rgba(242, 107, 58, 0.32) 0%, rgba(242, 107, 58, 0.16) 100%);
+      border-color: rgba(242, 107, 58, 0.75);
+      transform: translateY(-1px);
+    }
+
+    .export-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .export-icon-wrap {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      background: rgba(242, 107, 58, 0.14);
+      color: #ff9a76;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+
+    .export-meta {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .export-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #f3f4f6;
+      line-height: 1.25;
+    }
+
+    .export-ext {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: #9ca3af;
+      line-height: 1.25;
+    }
+
+    .nav-badge {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      color: #d1d5db;
+      flex-shrink: 0;
+    }
+
+    .gates-card {
+      margin: 0;
+      padding: 12px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .gate-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #d1d5db;
+    }
+
+    .gate-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .gate-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #10b981;
+      box-shadow: 0 0 8px rgba(16, 185, 129, 0.65);
+    }
+
+    .gate-val {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #34d399;
+    }
+
+    .promo-card {
+      border-radius: 14px;
+      padding: 16px;
+      color: #fff;
+      background: radial-gradient(circle at 85% 20%, #ffb088 0%, #f26b3a 48%, #d94826 100%);
+      box-shadow: 0 10px 24px rgba(242, 107, 58, 0.25);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .promo-title {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .promo-sub {
+      font-size: 12px;
+      line-height: 1.45;
+      color: rgba(255, 255, 255, 0.9);
+    }
+
+    .promo-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 6px;
+    }
+
+    .promo-stat {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .promo-btn {
+      background: #fff;
+      color: #111827;
+      border: none;
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .promo-btn:hover { background: #f3f4f6; }
+
+    /* ── Center White Sheet ── */
+    .center-sheet {
+      background: var(--canvas-bg);
+      border-radius: 16px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .topbar {
+      height: 60px;
+      padding: 0 24px;
+      border-bottom: 1px solid var(--border-light);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .topbar-title {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text-dark);
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .search-box {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      background: var(--canvas-muted);
+      border: 1px solid var(--border-light);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+    .search-box input {
+      border: none;
+      background: transparent;
+      outline: none;
+      font-size: 12.5px;
+      color: var(--text-dark);
+      width: 140px;
+    }
+
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border-light);
+      background: #fff;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-dark);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #9ca3af;
+    }
+    .dot.RUNNING { background: var(--amber); animation: pulse 1.2s infinite; }
+    .dot.PASSED, .dot.COMPLETED { background: var(--green); }
+    .dot.FAILED, .dot.STOPPED, .dot.ABORTED { background: var(--red); }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+    .workspace-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 24px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* ── Compiler Launchpad (URL + Prompt + Flags + Actions) ── */
+    .launchpad-card {
+      background: #ffffff;
+      border: 1px solid var(--border-light);
+      border-radius: 14px;
+      padding: 16px 18px;
+      box-shadow: 0 4px 18px rgba(17, 24, 39, 0.04);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .launchpad-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 12px;
+      align-items: end;
+    }
+
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .field-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .url-input {
+      width: 100%;
+      height: 40px;
+      border: 1px solid var(--border-light);
+      background: var(--canvas-muted);
+      border-radius: 10px;
+      padding: 0 13px;
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--text-dark);
+      outline: none;
+      transition: border-color 0.14s, background 0.14s;
+    }
+    .url-input:focus {
+      border-color: var(--coral);
+      background: #ffffff;
+    }
+
+    .flags-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      height: 40px;
+    }
+
+    .flag-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 40px;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-dark);
+      background: var(--canvas-muted);
+      border: 1px solid var(--border-light);
+      padding: 0 12px;
+      border-radius: 10px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .flag-pill input { accent-color: var(--coral); cursor: pointer; }
+
+    .prompt-input {
+      width: 100%;
+      min-height: 76px;
+      resize: vertical;
+      border: 1px solid var(--border-light);
+      background: var(--canvas-muted);
+      border-radius: 10px;
+      padding: 11px 14px;
+      font-family: var(--sans);
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--text-dark);
+      outline: none;
+      transition: border-color 0.14s, background 0.14s;
+    }
+    .prompt-input:focus {
+      border-color: var(--coral);
+      background: #ffffff;
+    }
+
+    .launchpad-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-top: 2px;
+    }
+
+    .pipeline-stages {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .stage-pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: #f3f4f6;
+      color: var(--text-muted);
+      border: 1px solid transparent;
+    }
+    .stage-pill.done {
+      background: #ecfdf5;
+      color: #047857;
+      border-color: #a7f3d0;
+    }
+    .stage-pill.active {
+      background: #fff7ed;
+      color: #c2410c;
+      border-color: #fed7aa;
+    }
+
+    .cta-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+    }
+
+    .secondary-btn {
+      height: 38px;
+      border: 1px solid var(--border-light);
+      background: #ffffff;
+      color: var(--text-dark);
+      border-radius: 10px;
+      padding: 0 13px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .secondary-btn:hover { background: var(--canvas-muted); }
+
+    .stop-btn {
+      height: 38px;
+      border: 1px solid #fecaca;
+      background: #fef2f2;
+      color: #b91c1c;
+      border-radius: 10px;
+      padding: 0 13px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .stop-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .send-btn {
+      height: 38px;
+      border-radius: 10px;
+      border: none;
+      background: var(--coral);
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 16px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      transition: background 0.14s;
+      white-space: nowrap;
+    }
+    .send-btn:hover:not(:disabled) { background: var(--coral-hover); }
+    .send-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    /* Warm ambient header card wrapping the code window */
+    .code-shell {
+      border-radius: 16px;
+      padding: 16px;
+      border: 1px solid var(--border-light);
+      background:
+        radial-gradient(65% 55% at 75% 0%, rgba(255, 174, 128, 0.24) 0%, rgba(255, 224, 194, 0.14) 45%, #f9fafb 100%);
+      box-shadow: 0 6px 24px rgba(17, 24, 39, 0.04);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      flex: 1;
+      min-height: 290px;
+    }
+
+    .code-window {
+      background: #ffffff;
+      border: 1px solid var(--border-light);
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 2px 10px rgba(17, 24, 39, 0.03);
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+    }
+
+    .code-window-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-bottom: 1px solid #f1f3f5;
+      background: #fcfcfd;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .tab-pills {
+      display: inline-flex;
+      gap: 4px;
+      background: #f3f4f6;
+      padding: 3px;
+      border-radius: 8px;
+    }
+
+    .tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+    .tab-btn.active {
+      background: #ffffff;
+      color: var(--text-dark);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+
+    .copy-btn {
+      border: 1px solid var(--border-light);
+      background: #fff;
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .copy-btn:hover { color: var(--text-dark); border-color: #d1d5db; }
+
+    .code-lines {
+      margin: 0;
+      padding: 14px 16px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.65;
+      color: #1f2937;
+      min-height: 220px;
+      max-height: 360px;
+      overflow: auto;
+      background: #fff;
+      flex: 1;
+    }
+
+    .code-line {
+      display: grid;
+      grid-template-columns: 34px 1fr;
+      gap: 12px;
+    }
+    .ln {
+      color: #9ca3af;
+      text-align: right;
+      user-select: none;
+    }
+    .lc {
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .tok-kw { color: #2563eb; font-weight: 500; }
+    .tok-str { color: #16a34a; }
+    .tok-cmt { color: #9ca3af; font-style: italic; }
+    .tok-fn { color: #c026d3; }
+
+    .result-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: #ffffff;
+      border: 1px solid var(--border-light);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-dark);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .view-btn {
+      border: 1px solid var(--border-light);
+      background: #fff;
+      color: var(--text-dark);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .view-btn:hover { background: var(--canvas-muted); }
+
+    /* ── Right History Drawer ── */
+    .history-pane {
+      background: #fbfbfc;
+      border-radius: 0 16px 16px 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      overflow: hidden;
+    }
+
+    .history-header {
+      height: 60px;
+      padding: 0 18px;
+      border-bottom: 1px solid var(--border-light);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 14px;
+      font-weight: 700;
+    }
+
+    .history-count {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+
+    .history-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .history-card {
+      border: 1px solid transparent;
+      background: transparent;
+      border-radius: 10px;
+      padding: 11px 12px;
+      text-align: left;
+      cursor: pointer;
+      width: 100%;
+      transition: all 0.14s ease;
+    }
+    .history-card:hover {
+      background: #ffffff;
+      border-color: var(--border-light);
+    }
+    .history-card.active {
+      background: linear-gradient(135deg, #fffaf7 0%, #ffffff 100%);
+      border-color: #fed7aa;
+      box-shadow: 0 4px 14px rgba(242, 107, 58, 0.08), inset 3px 0 0 var(--coral);
+    }
+
+    .hc-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+
+    .hc-tag {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #6b7280;
+    }
+
+    .ir-telemetry {
+      margin: 0 12px 10px;
+      padding: 10px 12px;
+      background: #ffffff;
+      border: 1px solid var(--border-light);
+      border-radius: 11px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px 10px;
+    }
+
+    .ir-stat {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+    }
+
+    .ir-k {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #9ca3af;
+    }
+
+    .ir-v {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-dark);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .hc-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+    .hc-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text-dark);
+    }
+    .hc-badge {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 999px;
+      flex-shrink: 0;
+    }
+    .hc-badge.offline, .hc-badge.pass {
+      background: #ecfdf5;
+      color: #047857;
+    }
+    .hc-badge.live {
+      background: #fff7ed;
+      color: #c2410c;
+    }
+    .hc-badge.fail {
+      background: #fef2f2;
+      color: #b91c1c;
+    }
+
+    .drawer-tabs {
+      display: inline-flex;
+      gap: 3px;
+      background: #f3f4f6;
+      padding: 3px;
+      border-radius: 8px;
+    }
+
+    .drawer-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: var(--sans);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+
+    .drawer-tab.active {
+      background: #ffffff;
+      color: var(--text-dark);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    }
+    .hc-url {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: #9ca3af;
+      margin-bottom: 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .hc-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      line-height: 1.4;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+
+    .nav-section {
+      padding: 12px 12px 4px;
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #6b7280;
+    }
+
+    .history-foot {
+      padding: 12px;
+      border-top: 1px solid var(--border-light);
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .clear-btn {
+      width: 100%;
+      border: 1px solid var(--border-light);
+      background: #fff;
+      color: var(--text-dark);
+      border-radius: 9px;
+      padding: 9px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .clear-btn:hover { background: var(--canvas-muted); }
+
+    .export-inline-btn {
+      border: 1px solid #fed7aa;
+      background: #fff7ed;
+      color: #c2410c;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.14s ease;
+    }
+    .export-inline-btn:hover {
+      background: var(--coral);
+      border-color: var(--coral);
+      color: #ffffff;
+    }
+
+    .live-view {
+      padding: 14px;
+      background: #0f1115;
+      min-height: 360px;
+      max-height: 540px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      overflow: hidden;
+    }
+    .live-frame-img {
+      max-width: 100%;
+      max-height: 500px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      object-fit: contain;
+      display: none;
+    }
+    .code-shell.theater-mode {
+      position: fixed;
+      inset: 14px;
+      z-index: 9999;
+      background: #ffffff;
+      border-radius: 14px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-direction: column;
+      padding: 14px;
+    }
+    .code-shell.theater-mode .code-window {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .code-shell.theater-mode .code-lines,
+    .code-shell.theater-mode .live-view {
+      flex: 1;
+      max-height: none;
+      height: 100%;
+    }
+    .code-shell.theater-mode .live-frame-img {
+      max-height: 100%;
+      width: 100%;
+      height: 100%;
+    }
+    .live-empty {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #9ca3af;
+      text-align: center;
+    }
+
+    @media (max-width: 820px) {
+      .app-frame { grid-template-columns: 1fr; padding: 0; }
+      .sidebar { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-frame">
+    <!-- Left Antigravity-Style Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <div class="brand-left">
+            <div class="brand-icon">IR</div>
+            <span>IR Studio</span>
+          </div>
+        </div>
+
+        <button class="new-run-btn" onclick="newTestRun()">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>New Test Run</span>
+        </button>
+
+        <div class="tree-header">
+          <span>Websites</span>
+          <button class="tree-clear" onclick="clearRunHistory()">Clear</button>
+        </div>
+
+        <div id="websitesTree" class="websites-tree"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="footer-stats">
+          <div class="f-stat">
+            <span class="f-k">POM</span>
+            <span id="statPomClass" class="f-v">-</span>
+          </div>
+          <div class="f-stat">
+            <span class="f-k">Locators</span>
+            <span id="statLocators" class="f-v">-</span>
+          </div>
+          <div class="f-stat">
+            <span class="f-k">Oracles</span>
+            <span id="statAssertions" class="f-v">-</span>
+          </div>
+        </div>
+        <div class="footer-badge-row">
+          <span>AST Gate · Ablation</span>
+          <span id="statAblation" class="footer-ok">READY</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center White Canvas -->
+    <section class="center-sheet">
+      <div class="topbar">
+        <div class="topbar-title" title="Compiles live @playwright/mcp browser traces into ts-morph AST-validated Page Object Model Playwright suites and verifies assertions via Action Ablation (KILLED vs. SURVIVED) with SHA-256-bound execution evidence.">End-to-End QA Automation Compiler &middot; Action-Ablation Verification</div>
+        <div class="topbar-right">
+          <div class="search-box">
+            <span>⌕</span>
+            <input id="presetSearch" type="text" placeholder="Filter websites..." oninput="filterPresets(this.value)" />
+          </div>
+          <div class="status-chip">
+            <span id="statusDot" class="dot"></span>
+            <span id="statusText">IDLE</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="workspace-scroll">
+        <!-- Tool-First Compiler Launchpad -->
+        <div class="launchpad-card">
+          <div class="launchpad-row">
+            <div class="field-group">
+              <label class="field-label" for="urlInput">Target Application URL</label>
+              <input id="urlInput" class="url-input" type="url" value="" placeholder="https://example.com" />
+            </div>
+            <div class="flags-group">
+              <label class="flag-pill"><input id="noAuthChk" type="checkbox" checked /> --no-auth</label>
+              <label class="flag-pill"><input id="ablationChk" type="checkbox" checked /> --verify-ablation</label>
+              <label class="flag-pill" title="Open a visible Chromium window on your desktop"><input id="headedChk" type="checkbox" /> --headed</label>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="promptInput">
+              <span>E2E Workflow Goal (Natural Language &rarr; TestPlanIR &rarr; Playwright TypeScript)</span>
+              <span style="font-weight:500;text-transform:none;letter-spacing:0;">Ctrl+Enter to compile</span>
+            </label>
+            <textarea id="promptInput" class="prompt-input" rows="3" placeholder="Describe the user journey, inputs, and expected state assertions..."></textarea>
+          </div>
+
+          <div class="launchpad-foot">
+            <div id="pipelineStages" class="pipeline-stages">
+              <span class="stage-pill" data-stage="explore">1. Workflow Capture</span>
+              <span class="stage-pill" data-stage="ir">2. IR Compiler</span>
+              <span class="stage-pill" data-stage="ast">3. AST Gate</span>
+              <span class="stage-pill" data-stage="verify">4. Playwright</span>
+              <span class="stage-pill" data-stage="ablation">5. Action Ablation</span>
+            </div>
+            <div class="cta-group">
+              <button id="stopBtn" class="stop-btn" onclick="stopLiveRun()" disabled>Stop</button>
+              <button id="runBtn" class="send-btn" onclick="startLiveRun()">&#9654; Compile &amp; Verify</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Compiled Output & Verification Studio -->
+        <div class="code-shell">
+          <div class="code-window">
+            <div class="code-window-bar">
+              <div class="tab-pills">
+                <button class="tab-btn active" data-tab="spec" onclick="switchTab('spec')">spec.ts</button>
+                <button class="tab-btn" data-tab="pom" onclick="switchTab('pom')">Page.ts</button>
+                <button class="tab-btn" data-tab="ir" onclick="switchTab('ir')">TestPlanIR</button>
+                <button class="tab-btn" data-tab="logs" onclick="switchTab('logs')">Console</button>
+                <button class="tab-btn" data-tab="live" onclick="switchTab('live')">Live Browser</button>
+              </div>
+              <div style="display:inline-flex;align-items:center;gap:8px;">
+                <button id="expandViewBtn" class="copy-btn" onclick="toggleTheaterMode()" title="Expand / collapse view (Esc to exit)">&#x26F6; Expand</button>
+                <button id="copyBtn" class="copy-btn" onclick="copyCurrentTab()">Copy code</button>
+                <button id="exportAllBtn" class="export-inline-btn" onclick="exportAllBundle()">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                  <span>Export Files (.zip)</span>
+                </button>
+              </div>
+            </div>
+            <div id="codeView" class="code-lines"></div>
+            <div id="liveView" class="live-view" style="display:none;">
+              <img id="liveFrameImg" class="live-frame-img" alt="Live Browser Stream" />
+              <div id="liveEmptyMsg" class="live-empty">Waiting for live browser frame... Start a run to watch actions live (or check --headed for a desktop Chromium window).</div>
+            </div>
+          </div>
+
+          <div class="result-strip">
+            <div style="display:inline-flex;align-items:center;gap:8px;min-width:0;overflow:hidden;">
+              <span id="resultSummary" style="overflow:hidden;text-overflow:ellipsis;">Run ID: - · Phase: READY · Exit: -</span>
+              <span id="resultAblationPill" class="ablation-pill" style="display:none;"></span>
+            </div>
+            <div style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;">
+              <button class="view-btn" onclick="newFlowForSite(document.getElementById('urlInput').value)" title="Keep this website URL and write a new test flow">+ New Flow on Site</button>
+              <button class="view-btn" onclick="startLiveRun()" title="Re-run this exact test flow live">&#x21bb; Re-run</button>
+              <button class="view-btn" onclick="switchTab('ir')">Inspect IR</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const HISTORY_STORAGE_KEY = 'ir_compiler_history_v1';
+    let currentTab = 'spec';
+    let currentState = { spec_code: '', pom_code: '', ir_json: null };
+    let logLines = [];
+    let runHistory = [];
+
+    function toggleTheaterMode(forceState) {
+      const shell = document.querySelector('.code-shell');
+      const btn = document.getElementById('expandViewBtn');
+      if (!shell) return;
+      const next = typeof forceState === 'boolean' ? forceState : !shell.classList.contains('theater-mode');
+      shell.classList.toggle('theater-mode', next);
+      if (btn) btn.innerHTML = next ? '&#x2715; Collapse' : '&#x26F6; Expand';
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') toggleTheaterMode(false);
+    });
+
+    function loadRunHistory() {
+      try {
+        const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+        runHistory = raw ? JSON.parse(raw) : [];
+        if (!Array.isArray(runHistory)) runHistory = [];
+      } catch (_) {
+        runHistory = [];
+      }
+    }
+
+    function persistRunHistory() {
+      let toSave = runHistory.slice(0, 25);
+      while (toSave.length > 0) {
+        try {
+          localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(toSave));
+          return;
+        } catch (err) {
+          // Handle QuotaExceededError by trimming oldest/largest payloads
+          toSave.pop();
+        }
+      }
+      try { localStorage.removeItem(HISTORY_STORAGE_KEY); } catch (_) {}
+    }
+
+    function saveRunToHistory(st) {
+      if (!st || !st.spec_code) return;
+      const url = (st.url || document.getElementById('urlInput').value || '').trim();
+      const prompt = (st.prompt || document.getElementById('promptInput').value || '').trim();
+      if (!url) return;
+      const host = url.replace(/^https?:\/\//, '').split('/')[0] || url;
+      const entry = {
+        id: st.run_id || ('run-' + Date.now()),
+        url,
+        host,
+        prompt,
+        status: st.status || 'PASSED',
+        phase: st.phase || 'COMPILED',
+        ablation: st.ablation || 'NONE',
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        ts: Date.now(),
+        source: st.source || 'local',
+        no_auth: document.getElementById('noAuthChk').checked,
+        verify_ablation: document.getElementById('ablationChk').checked,
+        logs: logLines.slice(-150),
+        spec_code: st.spec_code || '',
+        pom_code: st.pom_code || '',
+        ir_json: st.ir_json || null
+      };
+      // Deduplicate by id + url
+      runHistory = runHistory.filter(h => !(h.id === entry.id && h.url === entry.url));
+      runHistory.unshift(entry);
+      if (runHistory.length > 25) runHistory = runHistory.slice(0, 25);
+      persistRunHistory();
+      renderWebsitesTree(document.getElementById('presetSearch').value);
+    }
+
+    async function hydrateRunsFromDisk() {
+      try {
+        const res = await fetch('/api/runs');
+        if (!res.ok) return;
+        const data = await res.json();
+        const diskRuns = Array.isArray(data.runs) ? data.runs : [];
+        const seen = new Set(runHistory.map(h => `${h.id}::${h.url}`));
+        for (const r of diskRuns) {
+          const key = `${r.id}::${r.url || ''}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            runHistory.push({
+              id: r.id,
+              url: r.url || '',
+              host: r.host || 'local-run',
+              prompt: r.prompt || `Run ${r.id}`,
+              status: r.status || 'COMPILED',
+              phase: r.phase || 'DISK_RUN',
+              ablation: r.ablation || 'NONE',
+              timestamp: r.timestamp || '',
+              ts: r.ts || 0,
+              source: 'disk',
+              spec_code: '',
+              pom_code: '',
+              ir_json: null,
+              logs: []
+            });
+          }
+        }
+        runHistory.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+        renderWebsitesTree(document.getElementById('presetSearch').value);
+      } catch (_) {}
+    }
+
+    function escapeHtml(s) {
+      return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function highlightLine(line) {
+      const tokenRe = /(\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:import|from|export|class|extends|public|readonly|async|await|const|let|return|new|try|catch|if|else)\b|\b(?:test|expect|toBeVisible|toHaveValue|toContainText|toHaveText|toHaveURL|getByRole|getByText|getByLabel|click|fill|selectOption)\b)/g;
+      let out = '';
+      let last = 0;
+      for (const m of line.matchAll(tokenRe)) {
+        const idx = m.index ?? 0;
+        if (idx > last) out += escapeHtml(line.slice(last, idx));
+        const tok = m[0];
+        let cls = 'tok-fn';
+        if (tok.startsWith('//')) cls = 'tok-cmt';
+        else if (tok[0] === '"' || tok[0] === "'" || tok[0] === '`') cls = 'tok-str';
+        else if (/^(import|from|export|class|extends|public|readonly|async|await|const|let|return|new|try|catch|if|else)$/.test(tok)) cls = 'tok-kw';
+        out += `<span class="${cls}">${escapeHtml(tok)}</span>`;
+        last = idx + tok.length;
+      }
+      if (last < line.length) out += escapeHtml(line.slice(last));
+      return out;
+    }
+
+    function renderCode(text) {
+      const container = document.getElementById('codeView');
+      const raw = text || '// Ready.';
+      const lines = raw.split('\n');
+      container.innerHTML = lines.map((ln, idx) =>
+        `<div class="code-line"><span class="ln">${idx + 1}</span><span class="lc">${highlightLine(ln)}</span></div>`
+      ).join('');
+      if (currentTab === 'logs') container.scrollTop = container.scrollHeight;
+    }
+
+    function formatRelativeTime(ts, fallback) {
+      if (!ts) return fallback || 'now';
+      const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+      if (diff < 60) return 'now';
+      if (diff < 3600) return Math.floor(diff / 60) + 'm';
+      if (diff < 86400) return Math.floor(diff / 3600) + 'h';
+      return Math.floor(diff / 86400) + 'd';
+    }
+
+    function resetStudioSession(targetUrl = '', focusId = 'urlInput') {
+      document.getElementById('urlInput').value = targetUrl;
+      document.getElementById('promptInput').value = '';
+      logLines = [];
+      const img = document.getElementById('liveFrameImg');
+      const empty = document.getElementById('liveEmptyMsg');
+      if (img) { img.removeAttribute('src'); img.style.display = 'none'; }
+      if (empty) empty.style.display = 'block';
+      applyState({
+        status: 'IDLE',
+        run_id: null,
+        url: targetUrl,
+        prompt: '',
+        phase: 'READY',
+        exit_code: null,
+        ablation: null,
+        spec_code: '',
+        pom_code: '',
+        ir_json: null,
+      }, false);
+      renderWebsitesTree(document.getElementById('presetSearch').value);
+      switchTab('spec');
+      const focusEl = document.getElementById(focusId);
+      if (focusEl) focusEl.focus();
+    }
+
+    function newTestRun() {
+      resetStudioSession('', 'urlInput');
+    }
+
+    function renderWebsitesTree(filterText = '') {
+      const tree = document.getElementById('websitesTree');
+      if (!tree) return;
+      const q = (filterText || '').trim().toLowerCase();
+      const filtered = runHistory.filter(h => !q || h.host.toLowerCase().includes(q) || h.url.toLowerCase().includes(q) || h.prompt.toLowerCase().includes(q));
+      if (!filtered.length) {
+        tree.innerHTML = '<div style="padding:14px 10px;font-size:12px;color:#6b7280;">No websites tested yet. Enter a URL &amp; prompt to compile.</div>';
+        return;
+      }
+      // Group runs by website host (preserving most-recent order)
+      const groups = new Map();
+      for (const h of filtered) {
+        if (!groups.has(h.host)) groups.set(h.host, []);
+        groups.get(h.host).push(h);
+      }
+      let html = '';
+      for (const [host, runs] of groups.entries()) {
+        const sampleUrl = runs[0] ? runs[0].url : ('https://' + host);
+        html += `
+          <div class="site-group">
+            <div class="site-folder">
+              <span class="site-folder-left">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;opacity:0.75;"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                <span class="site-host">${escapeHtml(host)}</span>
+              </span>
+              <button class="site-add-btn" onclick="newFlowForSite('${escapeHtml(sampleUrl)}')" title="Test another flow on ${escapeHtml(host)}">+</button>
+            </div>
+            ${runs.map(r => {
+              const isCurrent = currentState && currentState.run_id === r.id;
+              const dotCls = r.status === 'FAILED' ? 'fail' : '';
+              const age = formatRelativeTime(r.ts, r.timestamp);
+              const label = r.prompt.replace(/^FR-[A-Z0-9-]+:\s*/i, '');
+              const ab = (r.ablation || '').toUpperCase();
+              const abPill = isCurrent && (ab === 'KILLED' || ab === 'SURVIVED')
+                ? `<span class="ablation-pill ${ab === 'KILLED' ? 'dark-killed' : 'dark-survived'}">${ab === 'KILLED' ? '&#10003; KILLED' : '! SURVIVED'}</span>`
+                : '';
+              return `
+                <button class="run-row ${isCurrent ? 'active' : ''}" onclick="restoreHistoryRun('${escapeHtml(r.id)}')" title="${escapeHtml(r.prompt)}">
+                  <span class="run-title">${escapeHtml(label)}</span>
+                  <span class="run-meta">
+                    ${abPill}
+                    <span>${escapeHtml(age)}</span>
+                    <span class="run-dot ${dotCls}"></span>
+                    <span class="run-del-btn" role="button" title="Delete session" onclick="deleteSessionRun(event, '${escapeHtml(r.id)}', '${escapeHtml(r.source || 'local')}')">&times;</span>
+                  </span>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        `;
+      }
+      tree.innerHTML = html;
+    }
+
+    function newFlowForSite(url) {
+      resetStudioSession(url || '', 'promptInput');
+    }
+
+    function filterPresets(val) { renderWebsitesTree(val); }
+
+    async function deleteSessionRun(ev, id, source) {
+      ev.stopPropagation();
+      if (source === 'disk') {
+        try { await fetch(`/api/runs/${encodeURIComponent(id)}`, { method: 'DELETE' }); } catch (_) {}
+      }
+      runHistory = runHistory.filter(x => x.id !== id);
+      persistRunHistory();
+      renderWebsitesTree(document.getElementById('presetSearch').value);
+    }
+
+    async function restoreHistoryRun(id) {
+      let item = runHistory.find(x => x.id === id);
+      if (!item) return;
+      if (item.source === 'disk' && !item.spec_code && !item.pom_code) {
+        try {
+          const res = await fetch(`/api/runs/${encodeURIComponent(id)}`);
+          if (res.ok) {
+            const full = await res.json();
+            item = { ...item, ...full };
+          }
+        } catch (_) {}
+      }
+      if (item.url) document.getElementById('urlInput').value = item.url;
+      if (item.prompt) document.getElementById('promptInput').value = item.prompt;
+      if (typeof item.no_auth === 'boolean') document.getElementById('noAuthChk').checked = item.no_auth;
+      if (typeof item.verify_ablation === 'boolean') document.getElementById('ablationChk').checked = item.verify_ablation;
+      if (Array.isArray(item.logs)) logLines = item.logs.slice();
+      applyState({
+        status: item.status,
+        run_id: item.id,
+        url: item.url,
+        prompt: item.prompt,
+        phase: item.phase,
+        exit_code: item.status === 'FAILED' ? 1 : 0,
+        ablation: item.ablation,
+        spec_code: item.spec_code,
+        pom_code: item.pom_code,
+        ir_json: item.ir_json
+      }, false);
+      renderWebsitesTree(document.getElementById('presetSearch').value);
+      switchTab('spec');
+    }
+
+    function clearRunHistory() {
+      runHistory = [];
+      try { localStorage.removeItem(HISTORY_STORAGE_KEY); } catch (_) {}
+      renderWebsitesTree(document.getElementById('presetSearch').value);
+    }
+
+    let liveTimer = null;
+
+    function refreshLiveFrame() {
+      const img = document.getElementById('liveFrameImg');
+      const empty = document.getElementById('liveEmptyMsg');
+      if (!img) return;
+      const probe = new Image();
+      probe.onload = () => {
+        img.src = probe.src;
+        img.style.display = 'block';
+        if (empty) empty.style.display = 'none';
+      };
+      probe.onerror = () => {
+        if (!img.getAttribute('src')) {
+          img.style.display = 'none';
+          if (empty) empty.style.display = 'block';
+        }
+      };
+      probe.src = '/api/live-frame?t=' + Date.now();
+    }
+
+    function switchTab(tab) {
+      currentTab = tab;
+      document.querySelectorAll('.tab-btn').forEach(el => {
+        el.classList.toggle('active', el.dataset.tab === tab);
+      });
+      const codeEl = document.getElementById('codeView');
+      const liveEl = document.getElementById('liveView');
+      if (tab === 'live') {
+        if (codeEl) codeEl.style.display = 'none';
+        if (liveEl) liveEl.style.display = 'flex';
+        refreshLiveFrame();
+        if (!liveTimer) liveTimer = setInterval(refreshLiveFrame, 900);
+      } else {
+        if (codeEl) codeEl.style.display = 'block';
+        if (liveEl) liveEl.style.display = 'none';
+        if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+        renderView();
+      }
+    }
+
+    function downloadFile(filename, content, mime) {
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    function downloadActiveSpec() {
+      const code = currentState.spec_code || '// No .spec.ts compiled yet.';
+      downloadFile(`${activePreset || 'generated'}.spec.ts`, code, 'text/typescript;charset=utf-8');
+    }
+
+    function downloadActivePom() {
+      const ir = currentState.ir_json || {};
+      const cls = ir.pom_class_name || 'GeneratedPage';
+      const code = currentState.pom_code || '// No Page Object compiled yet.';
+      downloadFile(`${cls}.ts`, code, 'text/typescript;charset=utf-8');
+    }
+
+    function downloadActiveIr() {
+      const json = currentState.ir_json ? JSON.stringify(currentState.ir_json, null, 2) : '{}';
+      downloadFile(`${activePreset || 'testplan'}.ir.json`, json, 'application/json;charset=utf-8');
+    }
+
+    async function exportAllBundle() {
+      const btn = document.getElementById('exportAllBtn');
+      const res = await fetch('/api/export-bundle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          spec_code: currentState.spec_code || '',
+          pom_code: currentState.pom_code || '',
+          ir_json: currentState.ir_json || null,
+          run_id: currentState.run_id || 'compiled_test'
+        })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        return alert(err.detail || 'Nothing to export yet.');
+      }
+      const blob = await res.blob();
+      const disp = res.headers.get('Content-Disposition') || '';
+      const m = disp.match(/filename="([^"]+)"/);
+      const filename = m ? m[1] : 'playwright-ir-bundle.zip';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      if (btn) {
+        const label = btn.querySelector('span');
+        if (label) {
+          label.textContent = 'Exported ✓';
+          setTimeout(() => { label.textContent = 'Export Files (.zip)'; }, 1400);
+        }
+      }
+    }
+
+    function getRawTabText() {
+      if (currentTab === 'spec') return currentState.spec_code || '// No .spec.ts generated yet.';
+      if (currentTab === 'pom') return currentState.pom_code || '// No Page Object generated yet.';
+      if (currentTab === 'ir') return currentState.ir_json ? JSON.stringify(currentState.ir_json, null, 2) : '// No TestPlanIR JSON captured yet.';
+      return logLines.length ? logLines.join('\n') : '// Waiting for pipeline logs...';
+    }
+
+    function renderView() {
+      renderCode(getRawTabText());
+    }
+
+    function applyState(st, recordHistory = true) {
+      currentState = st || currentState;
+      const status = st.status || 'IDLE';
+      document.getElementById('statusText').textContent = status;
+      document.getElementById('statusDot').className = 'dot ' + status;
+      document.getElementById('runBtn').disabled = status === 'RUNNING';
+      document.getElementById('stopBtn').disabled = status !== 'RUNNING';
+      document.getElementById('resultSummary').textContent =
+        `Run ID: ${st.run_id || '-'} · Phase: ${st.phase || 'READY'} · Exit: ${st.exit_code ?? '-'}`;
+      const abPill = document.getElementById('resultAblationPill');
+      const ab = (st.ablation || '').toUpperCase();
+      if (abPill) {
+        if (ab === 'KILLED' || ab === 'SURVIVED') {
+          abPill.style.display = 'inline-block';
+          abPill.className = 'ablation-pill ' + (ab === 'KILLED' ? 'killed' : 'survived');
+          abPill.textContent = ab === 'KILLED' ? '✓ KILLED' : '! SURVIVED';
+        } else {
+          abPill.style.display = 'none';
+        }
+      }
+      updateStagePills(status, st.phase || '', st.ablation || '');
+      updateSidebarTelemetry(st);
+      if (recordHistory && (status === 'PASSED' || status === 'FAILED') && st.spec_code) {
+        saveRunToHistory(st);
+      }
+      renderView();
+    }
+
+    function updateSidebarTelemetry(st) {
+      const ir = st.ir_json || {};
+      const locs = Array.isArray(ir.locators) ? ir.locators.length : '-';
+      const flow = Array.isArray(ir.spec_flow) ? ir.spec_flow : [];
+      const asserts = flow.length ? flow.filter(s => s && s.assertion).length : '-';
+      document.getElementById('statPomClass').textContent = ir.pom_class_name || '-';
+      document.getElementById('statLocators').textContent = String(locs);
+      document.getElementById('statAssertions').textContent = String(asserts);
+      document.getElementById('statAblation').textContent = st.ablation || (st.status === 'PASSED' ? 'VERIFIED' : 'READY');
+    }
+
+    function updateStagePills(status, phase, ablation) {
+      const stages = document.querySelectorAll('#pipelineStages .stage-pill');
+      const isPass = status === 'PASSED' || status === 'COMPLETED';
+      const isRun = status === 'RUNNING';
+      const ph = (phase || '').toLowerCase();
+      let activeIdx = 0;
+      if (/ablation/.test(ph)) activeIdx = 4;
+      else if (/audit|verify|playwright|exec/.test(ph)) activeIdx = 3;
+      else if (/ast|ts_emitter|valid/.test(ph)) activeIdx = 2;
+      else if (/ir|surgeon|compile/.test(ph)) activeIdx = 1;
+      else if (/explor|init|start/.test(ph)) activeIdx = 0;
+      stages.forEach((el, idx) => {
+        const s = el.dataset.stage;
+        el.classList.remove('done', 'active');
+        if (s === 'ablation') {
+          if (ablation === 'KILLED' || (isPass && document.getElementById('ablationChk').checked)) el.classList.add('done');
+          else if (isRun && activeIdx === 4) el.classList.add('active');
+        } else if (isPass) {
+          el.classList.add('done');
+        } else if (isRun) {
+          if (idx < activeIdx) el.classList.add('done');
+          else if (idx === activeIdx) el.classList.add('active');
+        }
+      });
+    }
+
+    async function startLiveRun() {
+      const url = document.getElementById('urlInput').value.trim();
+      const prompt = document.getElementById('promptInput').value.trim();
+      if (!url || !prompt) return alert('Please enter both a URL and a workflow prompt.');
+      logLines = [];
+      switchTab('live');
+      const form = new FormData();
+      form.append('url', url);
+      form.append('prd_text', prompt);
+      form.append('headed', String(document.getElementById('headedChk').checked));
+      const res = await fetch('/api/run', {
+        method: 'POST',
+        body: form,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        return alert(err.detail || 'Failed to launch run');
+      }
+      const data = await res.json().catch(() => ({}));
+      applyState({
+        ...currentState,
+        status: 'RUNNING',
+        run_id: data.run_id || currentState.run_id || '-',
+        url,
+        prompt,
+        phase: 'STARTING',
+        exit_code: null,
+        ablation: null,
+      }, false);
+    }
+
+    async function stopLiveRun() {
+      await fetch('/api/stop', { method: 'POST' });
+    }
+
+    async function copyCurrentTab() {
+      const btn = document.getElementById('copyBtn');
+      await navigator.clipboard.writeText(getRawTabText());
+      btn.textContent = 'Copied';
+      setTimeout(() => { btn.textContent = 'Copy code'; }, 1400);
+    }
+
+    function clearConsole() {
+      logLines = [];
+      if (currentTab === 'logs') renderView();
+    }
+
+    document.getElementById('promptInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        if (!document.getElementById('runBtn').disabled) startLiveRun();
+      }
+    });
+
+    function connectSSE() {
+      const es = new EventSource('/api/stream');
+      es.onmessage = (e) => {
+        try {
+          const msg = JSON.parse(e.data);
+          if (msg.type === 'STATE_SYNC' && msg.state) {
+            const st = msg.state;
+            if (st.status !== 'IDLE' || st.spec_ts) {
+              applyState({
+                ...currentState,
+                ...st,
+                phase: st.current_phase || st.phase || currentState.phase,
+              }, false);
+            }
+          } else if (msg.type === 'SYSTEM' && msg.status) {
+            const normStatus = msg.status === 'COMPLETED' ? 'PASSED' : msg.status;
+            const runId = msg.run_id || currentState.run_id;
+            if ((normStatus === 'PASSED' || normStatus === 'FAILED') && runId) {
+              fetch(`/api/runs/${encodeURIComponent(runId)}`)
+                .then(r => r.ok ? r.json() : null)
+                .then(full => {
+                  const merged = full ? { ...full, status: normStatus, exit_code: msg.exit_code ?? full.exit_code } : { ...currentState, status: normStatus, exit_code: msg.exit_code, phase: 'FINISHED' };
+                  applyState(merged, true);
+                  hydrateRunsFromDisk();
+                })
+                .catch(() => {
+                  applyState({ ...currentState, status: normStatus, exit_code: msg.exit_code, phase: 'FINISHED' }, true);
+                });
+            } else {
+              applyState({ ...currentState, status: normStatus, exit_code: msg.exit_code, phase: 'FINISHED' }, false);
+            }
+            if (msg.text) {
+              logLines.push(msg.text);
+              if (currentTab === 'logs') renderView();
+            }
+          } else if ((msg.type === 'LOG' || msg.type === 'SYSTEM') && (msg.line !== undefined || msg.text !== undefined)) {
+            logLines.push(msg.line ?? msg.text);
+            if (logLines.length > 800) logLines.shift();
+            if (msg.phase && msg.phase !== currentState.phase) {
+              applyState({ ...currentState, status: currentState.status === 'IDLE' ? 'RUNNING' : currentState.status, phase: msg.phase }, false);
+            } else if (currentTab === 'logs') {
+              renderView();
+            }
+          }
+        } catch (_) {}
+      };
+    }
+
+    loadRunHistory();
+    renderWebsitesTree();
+    renderView();
+    hydrateRunsFromDisk();
+    connectSSE();
+  </script>
+</body>
+</html>
