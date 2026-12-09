@@ -104,6 +104,21 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 'before_url': record.before_url, 'after_url': record.after_url,
                 'persistence_baseline': persistence[:20]})
             continue
+        if record.action.action == 'handle_dialog':
+            dlg_entry: dict = {
+                'sequence': record.sequence,
+                'action': 'handle_dialog',
+                'target': {'role': 'document', 'name': record.before_url},
+                'dialog_action': record.action.dialog_action or 'accept',
+                'before_url': record.before_url,
+                'after_url': record.after_url,
+            }
+            if record.action.prompt_text:
+                dlg_entry['prompt_text'] = record.action.prompt_text
+            if record.dialog_events:
+                dlg_entry['dialog_events'] = [d.model_dump() for d in record.dialog_events]
+            result['actions'].append(dlg_entry)
+            continue
         ref_val = str(record.target.get("ref") or "")
         matched = None
         if ref_val.startswith(("iframe:", "shadow:", "cursor:")):
@@ -122,6 +137,7 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 or (
                     matched[0].effective_name != target_name
                     and target_name not in _ax_node_candidate_names(matched[0])
+                    and not (not matched[0].effective_name and target_name == matched[0].role)
                 )
             ):
                 raise ValueError("Action target is not bound to its observed AX state")
@@ -143,10 +159,34 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 target['url'] = matched[0].url
             if matched[0].role == 'spinbutton':
                 target['name'] = matched[0].name
+
+            def _node_frame_scope(n):
+                chain = []
+                cur = getattr(n, "parent", None)
+                while cur is not None:
+                    if (getattr(cur, "role", "") or "").strip().lower() == "iframe":
+                        chain.append((
+                            (getattr(cur, "effective_name", None) or getattr(cur, "name", "") or "").strip(),
+                            (getattr(cur, "ref", "") or "").strip(),
+                        ))
+                    cur = getattr(cur, "parent", None)
+                m_f = re.match(r"^(f\d+)e\d+$", str(getattr(n, "ref", "") or ""))
+                return (tuple(chain), m_f.group(1) if m_f else "")
+
+            target_frame_scope = _node_frame_scope(matched[0])
             if target["name"]:
-                peers = [node for node in before if node.role == matched[0].role and node.effective_name == matched[0].effective_name]
+                peers = [
+                    node for node in before
+                    if node.role == matched[0].role
+                    and node.effective_name == matched[0].effective_name
+                    and _node_frame_scope(node) == target_frame_scope
+                ]
             else:
-                peers = [node for node in before if node.role == matched[0].role]
+                peers = [
+                    node for node in before
+                    if node.role == matched[0].role
+                    and _node_frame_scope(node) == target_frame_scope
+                ]
             target["observed_count"] = len(peers)
             target["observed_index"] = peers.index(matched[0])
             if matched[0].parent and matched[0].parent.name:
@@ -223,6 +263,14 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
             step["semantic_delta"] = sem_delta
             step["rendered_control_delta"] = difference(old.get("controls", []), new.get("controls", []))
             step["rendered_text_delta"] = difference(old["text"].splitlines(), new["text"].splitlines())
+        if record.dialog_events:
+            step["dialog_events"] = [d.model_dump() for d in record.dialog_events]
+        if record.before_input_values:
+            step["before_input_values"] = dict(record.before_input_values)
+        if record.after_input_values:
+            step["after_input_values"] = dict(record.after_input_values)
+        if getattr(record, "observed_wait_ms", 0):
+            step["observed_wait_ms"] = int(record.observed_wait_ms)
         result["actions"].append(step)
     # Preserve changes that appeared after the immediate action observation.
     final_rendered_text = ""

@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import re
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
@@ -24,7 +25,7 @@ from agents.explorer_v2.perception import (
     is_same_origin,
 )
 from agents.explorer_v2.tool_guards import ToolGuards
-from schemas import WorkflowActionPlan, WorkflowActionObservation
+from schemas import DialogState, WorkflowActionPlan, WorkflowActionObservation
 from utils.outcome_tracker import OutcomeTracker
 
 log = structlog.get_logger(__name__)
@@ -37,10 +38,12 @@ Evidence & Discovery Rules:
 1. Distinguish discovered, attempted, and verified state: never claim a step succeeded unless the updated snapshot/URL confirms it.
 2. Check `last_action_delta` and the current snapshot after every mutation before acting again. Do NOT call `action: "stop"` or `"finish"` until EVERY milestone in `workflow_milestones` has been executed and verified, `goal_achieved` is `true`, and no remaining next steps exist in `memory`.
 3. Inspect overlays, modals, and disabled controls (`disabled: true`) before acting; never force-click a disabled target.
-4. If the page is still loading or shows 0 interactive controls, prefer `action: "wait"` (`wait_seconds: 2.0`) before `reload` so SPA hydration is not reset.
-5. Prefer `hover` on an item/row/checkbox when an expected delete/edit control only appears on hover, `press_key` (e.g., `key: "Escape"`) to dismiss blocking overlays, `navigate_back` if a chosen path leads to a dead end, and `reload` only if waiting fails.
-6. If a checkbox/toggle already has `"checked": true` in `controls`, do NOT click it again unless the workflow asks to uncheck it; use `hover` on it if you need to reveal hover-only row actions (such as Delete).
-7. Call `action: "gap"` if the workflow cannot be completed on the live page; never invent coverage.
+4. If the page is still loading, shows a spinner/async request, or expects delayed content, prefer `action: "wait"` with `wait_text` (or `wait_text_gone`) and `wait_seconds` up to `20.0` before `reload` so SPA/AJAX hydration is not reset.
+5. When a form has 2 or more visible input/select fields on the current page, prefer `action: "fill_form"` with `fields: [{"target_id": <int>, "value": "<str>"}, ...]` to fill them in ONE turn, then observe state/validation before clicking Submit. When `synthetic_registration_hint` is provided for account creation, use its unique `username`/`email` to avoid duplicate-account collisions.
+6. Prefer `hover` on an item/row/checkbox when an expected delete/edit control only appears on hover, `press_key` (e.g., `key: "Escape"`) to dismiss blocking overlays, `navigate_back` if a chosen path leads to a dead end, and `reload` only if waiting fails.
+7. If a checkbox/toggle already has `"checked": true` in `controls`, do NOT click it again unless the workflow asks to uncheck it; use `hover` on it if you need to reveal hover-only row actions (such as Delete).
+8. If `handled_dialogs` shows the requested native browser dialog(s) were already triggered and accepted/dismissed (and all milestones are satisfied), call `action: "finish"` with `goal_achieved: true` instead of re-clicking the trigger button.
+9. Call `action: "gap"` if the workflow cannot be completed on the live page; never invent coverage.
 
 Return a JSON object matching `ExplorerV2Decision`:
 - `evaluation_previous_goal`: "success" | "failed" | "unknown"
@@ -49,13 +52,17 @@ Return a JSON object matching `ExplorerV2Decision`:
 - `is_request_satisfied`: boolean (true ONLY when every requested outcome is observed)
 - `is_progress_being_made`: boolean (true when advancing toward the goal, false if unchanged/blocked)
 - `is_in_loop`: boolean (true if repeating the same dead-end path)
-- `action`: "click" | "hover" | "type" | "select" | "press_key" | "wait" | "navigate_back" | "reload" | "stop" | "finish" | "gap"
+- `action`: "click" | "hover" | "type" | "select" | "fill_form" | "handle_dialog" | "press_key" | "wait" | "navigate_back" | "reload" | "stop" | "finish" | "gap"
 - `target_id`: integer ID from `controls` (required for click/hover/type/select; optional for press_key; must NOT have `disabled: true`)
 - `text`: string value for `type` (use exact entry from `input_values` when provided)
 - `option_value`: string value for `select`
+- `fields`: list of `{"target_id": int, "value": str}` for `fill_form` (fill fields only; never include submit buttons)
 - `key`: key name for `press_key` (e.g., "Escape", "Enter", "Tab")
-- `wait_seconds`: float (1.0 to 5.0) for `wait`
+- `wait_seconds`: float (1.0 to 5.0 for plain wait; up to 20.0 when `wait_text` or `wait_text_gone` is set)
 - `wait_text`: optional text to wait for when `action` is `wait`
+- `wait_text_gone`: optional loading text to wait to disappear when `action` is `wait`
+- `dialog_accept`: boolean for `handle_dialog` (true to accept, false to dismiss)
+- `prompt_text`: optional text for prompt dialogs in `handle_dialog`
 - `submit`: boolean (true only if pressing Enter should submit the input)
 - `success`: boolean (required for `finish`/`stop`)
 - `reason`: concise justification grounded in current page evidence
@@ -104,6 +111,17 @@ class FlowExplorerV2Runner:
         ledger = ProgressLedger()
         tracker = OutcomeTracker([intent])
         input_values = extract_input_values(intent)
+        run_hex = uuid.uuid4().hex[:6]
+        is_reg_workflow = bool(re.search(r"\b(?:register|registration|sign\s*up|create\s+(?:an?\s+)?(?:account|user|customer))\b", intent, re.I))
+        synthetic_reg_hint = (
+            {
+                "username": f"qa_user_{run_hex}",
+                "email": f"qa_user_{run_hex}@example.test",
+                "password": f"QaPass!{run_hex}",
+            }
+            if is_reg_workflow
+            else None
+        )
 
         actions: list[dict[str, Any]] = []
         snapshots: dict[str, str] = {}
@@ -120,9 +138,15 @@ class FlowExplorerV2Runner:
         max_llm_turns = max_actions * 2
         feedback = ""
         last_action_delta = ""
+        handled_dialogs_history: list[dict[str, str]] = []
+        is_reload_workflow = bool(re.search(r"\b(?:reload|refresh|persist|persistence)\b", intent, re.I))
+        loop_clock = asyncio.get_running_loop()
+        loop_start_t = loop_clock.time()
+        last_progress_t = loop_start_t
+        max_timeout_ceiling = max(float(timeout_s), 540.0) if float(timeout_s) >= 60.0 else float(timeout_s)
 
         try:
-            async with asyncio.timeout(timeout_s):
+            async with asyncio.timeout(max_timeout_ceiling):
                 await self.mcp.call_tool("browser_navigate", {"url": start_url})
                 state = await perception.observe(start_url, include_rendered=True)
                 initial_snapshot = state.snapshot
@@ -130,9 +154,28 @@ class FlowExplorerV2Runner:
                 snapshots[f"initial {state.url}"] = state.snapshot
 
                 while llm_turns < max_llm_turns:
+                    now_t = loop_clock.time()
+                    elapsed_t = now_t - loop_start_t
+                    if elapsed_t >= float(timeout_s) and (now_t - last_progress_t > 45.0 or ledger.n_stalls > 0):
+                        raise TimeoutError()
                     llm_turns += 1
                     delivery_only = actions_executed >= max_actions
                     all_milestones_satisfied = bool(milestone_tracker.milestones) and not milestone_tracker.pending_milestones()
+                    exec_history: list[str] = []
+                    for i, a in enumerate(actions[-12:]):
+                        act_obj = a.get("action") or {}
+                        act_kind = act_obj.get("action")
+                        if act_kind == "handle_dialog":
+                            dlgs = a.get("dialog_events") or []
+                            d0 = dlgs[0] if dlgs else {}
+                            exec_history.append(
+                                f"{i + 1}. handle_dialog ({d0.get('dialog_type', 'alert')}, {d0.get('action', 'accept')}): {d0.get('message', '')!r}"
+                            )
+                        else:
+                            tgt_obj = a.get("target") or {}
+                            exec_history.append(
+                                f"{i + 1}. {act_kind} {(tgt_obj.get('role') or '')} {(tgt_obj.get('name') or '')!r}".strip()
+                            )
                     payload = {
                         "workflow_goal": intent,
                         "current_url": state.url,
@@ -145,10 +188,8 @@ class FlowExplorerV2Runner:
                         "workflow_milestones": milestone_tracker.to_prompt_payload(),
                         "all_milestones_satisfied": all_milestones_satisfied,
                         "actions_completed": actions_executed,
-                        "executed_actions": [
-                            f"{i + 1}. {(a.get('action') or {}).get('action')} {((a.get('target') or {}).get('role') or '')} {((a.get('target') or {}).get('name') or '')!r}".strip()
-                            for i, a in enumerate(actions[-12:])
-                        ],
+                        "executed_actions": exec_history,
+                        **({"handled_dialogs": handled_dialogs_history} if handled_dialogs_history else {}),
                         "controls": [
                             {
                                 "id": c["id"],
@@ -163,6 +204,10 @@ class FlowExplorerV2Runner:
                             for c in state.controls[:180]
                         ],
                         "snapshot_excerpt": build_focused_snapshot_excerpt(state.snapshot, intent, max_chars=4500),
+                        **({"live_input_values": state.input_values} if state.input_values else {}),
+                        **({"validation_messages": state.validation_messages} if state.validation_messages else {}),
+                        **({"loading_active": True} if state.loading_active else {}),
+                        **({"synthetic_registration_hint": synthetic_reg_hint} if synthetic_reg_hint else {}),
                     }
                     prompt = (
                         f"{SYSTEM_PROMPT}\n"
@@ -191,6 +236,8 @@ class FlowExplorerV2Runner:
                     if decision.action in ("finish", "stop"):
                         pending = milestone_tracker.pending_milestones()
                         unmet_reasons: list[str] = []
+                        if state.loading_active:
+                            unmet_reasons.append("page still has an active loading indicator; wait for async content before finishing")
                         if not decision.goal_achieved:
                             unmet_reasons.append("goal_achieved is false")
                         for pm in pending:
@@ -242,6 +289,180 @@ class FlowExplorerV2Runner:
                         )
                         continue
 
+                    if decision.action == "reload" and not is_reload_workflow and len(state.controls) > 0:
+                        if decision.memory:
+                            ledger.last_memory = decision.memory
+                        feedback = (
+                            "UNREQUESTED_RELOAD_REJECTED: Do NOT reload a healthy page with active controls; "
+                            "if dynamic data/tables are still loading, use action='wait' (with wait_seconds=3.0) "
+                            "or interact with the visible controls."
+                        )
+                        continue
+
+                    if decision.action == "fill_form":
+                        raw_fields = list(decision.fields or [])
+                        if not raw_fields:
+                            feedback = "fill_form requires a non-empty `fields` list of {target_id, value}; provide grounded field IDs from controls."
+                            continue
+                        batch_entries: list[dict[str, Any]] = []
+                        bad_field_msg = ""
+                        for fe in raw_fields:
+                            if not (0 <= fe.target_id < len(state.controls)):
+                                bad_field_msg = f"Invalid target_id {fe.target_id} in fill_form; pick IDs from controls."
+                                break
+                            ftgt = dict(state.controls[fe.target_id])
+                            if ftgt.get("disabled"):
+                                bad_field_msg = f"Target '{ftgt.get('name', '')}' in fill_form is disabled."
+                                break
+                            frole = str(ftgt.get("role") or "").lower()
+                            if frole in ("button", "link"):
+                                bad_field_msg = f"Never include submit/navigation control '{ftgt.get('name', '')}' in fill_form; batch input fields only."
+                                break
+                            raw_val = fe.value or ""
+                            f_plan_val = raw_val
+                            f_cred: Optional[str] = None
+                            f_name = str(ftgt.get("name") or "")
+                            if frole in ("textbox", "searchbox", "spinbutton"):
+                                if re.search(r"\bpass(?:word|code)?\b", f_name, re.I):
+                                    f_cred = "TEST_PASSWORD"
+                                    f_plan_val = "${ENV:TEST_PASSWORD}"
+                                    if raw_val and not os.environ.get("TEST_PASSWORD"):
+                                        os.environ["TEST_PASSWORD"] = raw_val
+                                elif re.search(r"\buser(?:name)?\b|\bemail\b|\blogin\b", f_name, re.I):
+                                    f_cred = "TEST_USERNAME"
+                                    f_plan_val = "${ENV:TEST_USERNAME}"
+                                    if raw_val and not os.environ.get("TEST_USERNAME"):
+                                        os.environ["TEST_USERNAME"] = raw_val
+                            batch_entries.append({
+                                "target_id": fe.target_id,
+                                "target": ftgt,
+                                "literal_value": raw_val,
+                                "plan_value": f_plan_val,
+                                "credential_env": f_cred,
+                                "role": frole,
+                            })
+                        if bad_field_msg:
+                            feedback = bad_field_msg
+                            continue
+
+                        before_fp = compute_state_fingerprint(state.url, state.snapshot, state.controls)
+                        before_snapshot = state.snapshot
+                        before_rendered = state.rendered_text
+                        before_url = state.url
+                        before_inputs = dict(state.input_values)
+                        try:
+                            after_state, delta_non_empty = await perception.execute_fill_form(batch_entries, state.url)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as tool_exc:
+                            clean_err = str(tool_exc)[:320] or type(tool_exc).__name__
+                            err_outcome = ledger.record_tool_error(clean_err)
+                            if err_outcome == "TERMINATE_GAP":
+                                ledger.mark_terminal("error", goal_achieved=False, reason=clean_err, is_request_satisfied=False)
+                                break
+                            state = await perception.observe(state.url, include_rendered=True)
+                            last_action_delta = f"TOOL_ERROR: {clean_err}"
+                            feedback = err_outcome
+                            continue
+
+                        after_fp = compute_state_fingerprint(after_state.url, after_state.snapshot, after_state.controls)
+                        last_action_delta = compact_delta_summary(
+                            before_url,
+                            after_state.url,
+                            before_snapshot,
+                            after_state.snapshot,
+                            before_controls=state.controls,
+                            after_controls=after_state.controls,
+                            dialog_events=after_state.dialog_events,
+                            before_input_values=before_inputs,
+                            after_input_values=after_state.input_values,
+                        )
+                        dlg_models = [DialogState.model_validate(d) for d in (after_state.dialog_events or [])]
+                        # Expand batch into individual per-field WorkflowActionObservation records
+                        for bi, be in enumerate(batch_entries):
+                            frole = be["role"]
+                            step_action = "select" if frole == "combobox" else ("click" if frole in ("checkbox", "radio") else "type")
+                            plan = WorkflowActionPlan(
+                                action=step_action,
+                                observation_mode="interactive",
+                                evaluation_previous_goal=decision.evaluation_previous_goal,
+                                memory=decision.memory,
+                                goal_achieved=False,
+                                target_id=be["target_id"],
+                                text=be["plan_value"] if step_action == "type" else "",
+                                credential_env=be["credential_env"] if step_action == "type" else None,
+                                option_value=be["literal_value"] if step_action == "select" else "",
+                                submit=False,
+                                intent_quote=intent,
+                                reason=f"{decision.reason} (batch field {bi + 1}/{len(batch_entries)})",
+                                outcome_ids=["O1"],
+                            )
+                            str_target = {str(k): str(v) for k, v in be["target"].items() if v is not None}
+                            rec = WorkflowActionObservation(
+                                sequence=actions_executed,
+                                action=plan,
+                                target=str_target,
+                                before_snapshot=before_snapshot,
+                                after_snapshot=after_state.snapshot,
+                                before_url=before_url,
+                                after_url=after_state.url,
+                                observed_at=datetime.now(timezone.utc).isoformat(),
+                                before_rendered=before_rendered,
+                                after_rendered=after_state.rendered_text,
+                                dialog_events=dlg_models if bi == len(batch_entries) - 1 else [],
+                                before_input_values=before_inputs if bi == 0 else {},
+                                after_input_values=dict(after_state.input_values) if bi == len(batch_entries) - 1 else {},
+                            )
+                            actions.append(rec.model_dump())
+                            snapshots[f"step_{actions_executed} {after_state.url}"] = after_state.snapshot
+                            tracker.record_action(
+                                actions_executed,
+                                before_snapshot,
+                                after_state.snapshot,
+                                str_target.get("name", "target"),
+                                outcome_ids=["O1"],
+                            )
+                            milestone_tracker.evaluate_post_action(
+                                action=step_action,
+                                target=be["target"],
+                                before_url=before_url,
+                                after_url=after_state.url,
+                                before_snapshot=before_snapshot,
+                                after_snapshot=after_state.snapshot,
+                                before_controls=state.controls,
+                                after_controls=after_state.controls,
+                                before_fp=before_fp,
+                                after_fp=after_fp,
+                                input_text=be["literal_value"],
+                                dialog_events=after_state.dialog_events if bi == len(batch_entries) - 1 else None,
+                                before_input_values=before_inputs,
+                                after_input_values=after_state.input_values,
+                            )
+                            actions_executed += 1
+                        guards.on_state_transition(before_fp, after_fp)
+                        if after_fp != before_fp or delta_non_empty or dlg_models:
+                            last_progress_t = loop_clock.time()
+                        for d_ev in dlg_models:
+                            handled_dialogs_history.append({
+                                "type": d_ev.dialog_type,
+                                "action": d_ev.action,
+                                "message": d_ev.message,
+                            })
+                        state = after_state
+                        step_msg = ledger.record_step_outcome(
+                            decision,
+                            "fill_form",
+                            delta_non_empty,
+                            before_fp=before_fp,
+                            after_fp=after_fp,
+                        )
+                        if step_msg == "TERMINATE_GAP":
+                            ledger.mark_terminal("completed", goal_achieved=False, reason=ledger.gap_reason, is_request_satisfied=False)
+                            break
+                        if step_msg:
+                            feedback = step_msg
+                        continue
+
                     target: dict[str, Any] = {
                         "id": "0",
                         "ref": "",
@@ -280,6 +501,7 @@ class FlowExplorerV2Runner:
                         key_name=(
                             decision.key
                             or decision.wait_text
+                            or decision.wait_text_gone
                             or (f"wait:{decision.wait_seconds}" if decision.action == "wait" else "")
                         ),
                         state_fingerprint=before_fp.digest,
@@ -316,6 +538,7 @@ class FlowExplorerV2Runner:
                     before_snapshot = state.snapshot
                     before_rendered = state.rendered_text
                     before_url = state.url
+                    before_inputs = dict(state.input_values)
                     try:
                         after_state, delta_non_empty = await perception.execute_action(
                             decision.action,
@@ -327,6 +550,9 @@ class FlowExplorerV2Runner:
                             key=decision.key or "Escape",
                             wait_seconds=decision.wait_seconds,
                             wait_text=decision.wait_text,
+                            wait_text_gone=decision.wait_text_gone,
+                            dialog_accept=True if decision.dialog_accept is None else bool(decision.dialog_accept),
+                            prompt_text=decision.prompt_text,
                             submit=decision.submit,
                         )
                     except asyncio.CancelledError:
@@ -369,6 +595,9 @@ class FlowExplorerV2Runner:
                         after_state.snapshot,
                         before_controls=state.controls,
                         after_controls=after_state.controls,
+                        dialog_events=after_state.dialog_events,
+                        before_input_values=before_inputs,
+                        after_input_values=after_state.input_values,
                     )
 
                     if decision.action == "wait":
@@ -406,6 +635,7 @@ class FlowExplorerV2Runner:
                         state = after_state
                         continue
 
+                    dlg_models = [DialogState.model_validate(d) for d in (after_state.dialog_events or [])]
                     plan = WorkflowActionPlan(
                         action=decision.action,
                         observation_mode="interactive",
@@ -416,6 +646,8 @@ class FlowExplorerV2Runner:
                         text=plan_text,
                         credential_env=cred_env,
                         key=decision.key if decision.action == "press_key" else None,
+                        dialog_action=("dismiss" if decision.dialog_accept is False else "accept") if decision.action == "handle_dialog" else None,
+                        prompt_text=decision.prompt_text if decision.action == "handle_dialog" else None,
                         option_value=decision.option_value or "",
                         submit=decision.submit,
                         intent_quote=intent,
@@ -434,6 +666,10 @@ class FlowExplorerV2Runner:
                         observed_at=datetime.now(timezone.utc).isoformat(),
                         before_rendered=before_rendered,
                         after_rendered=after_state.rendered_text,
+                        dialog_events=dlg_models,
+                        before_input_values=before_inputs,
+                        after_input_values=dict(after_state.input_values),
+                        observed_wait_ms=int(getattr(after_state, "observed_wait_ms", 0) or 0),
                     )
                     actions.append(record.model_dump())
                     snapshots[f"step_{actions_executed} {after_state.url}"] = after_state.snapshot
@@ -456,10 +692,51 @@ class FlowExplorerV2Runner:
                         before_fp=before_fp,
                         after_fp=after_fp,
                         input_text=raw_text,
+                        dialog_events=after_state.dialog_events,
+                        before_input_values=before_inputs,
+                        after_input_values=after_state.input_values,
                     )
                     guards.on_state_transition(before_fp, after_fp)
+                    if after_fp != before_fp or after_state.url != before_url or dlg_models:
+                        last_progress_t = loop_clock.time()
+                    for d_ev in dlg_models:
+                        handled_dialogs_history.append({
+                            "type": d_ev.dialog_type,
+                            "action": d_ev.action,
+                            "message": d_ev.message,
+                        })
 
                     actions_executed += 1
+                    # Emit explicit handle_dialog trace step(s) when a non-dialog action triggered native browser dialog(s)
+                    if dlg_models and decision.action != "handle_dialog":
+                        for d_ev in dlg_models:
+                            dlg_plan = WorkflowActionPlan(
+                                action="handle_dialog",
+                                observation_mode="interactive",
+                                evaluation_previous_goal="success",
+                                memory=decision.memory,
+                                goal_achieved=False,
+                                dialog_action=d_ev.action,
+                                prompt_text=d_ev.prompt_text,
+                                intent_quote=intent,
+                                reason=f"Handle native {d_ev.dialog_type} dialog: {d_ev.message[:120]}",
+                                outcome_ids=["O1"],
+                            )
+                            dlg_rec = WorkflowActionObservation(
+                                sequence=actions_executed,
+                                action=dlg_plan,
+                                target={"role": "document", "name": after_state.url},
+                                before_snapshot=after_state.snapshot,
+                                after_snapshot=after_state.snapshot,
+                                before_url=after_state.url,
+                                after_url=after_state.url,
+                                observed_at=datetime.now(timezone.utc).isoformat(),
+                                before_rendered=after_state.rendered_text,
+                                after_rendered=after_state.rendered_text,
+                                dialog_events=[d_ev],
+                            )
+                            actions.append(dlg_rec.model_dump())
+                            actions_executed += 1
                     state = after_state
 
                     step_msg = ledger.record_step_outcome(

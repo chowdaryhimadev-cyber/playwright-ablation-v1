@@ -140,7 +140,12 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
     const pomFile = project.createSourceFile(pomOutPath, "", { overwrite: true });
     pomFile.addImportDeclaration({
         moduleSpecifier: "@playwright/test",
-        namedImports: usesFrames ? ["Locator", "Page", "FrameLocator"] : ["Locator", "Page"],
+        namedImports: [
+            "Locator",
+            "Page",
+            ...(usesFrames ? ["FrameLocator"] : []),
+            ...(ir.methods.some((m) => m.steps.some((s) => s.kind === "handle_dialog")) ? ["Dialog"] : []),
+        ],
     });
     pomFile.addImportDeclaration({
         moduleSpecifier: "./BasePage",
@@ -151,6 +156,16 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
         extends: "BasePage",
         isExported: true,
     });
+    const usesDialog = ir.methods.some((m) => m.steps.some((s) => s.kind === "handle_dialog"));
+    if (usesDialog) {
+        pomClass.addProperty({
+            name: "dialogMessages",
+            scope: Scope.Public,
+            isReadonly: true,
+            type: "string[]",
+            initializer: "[]",
+        });
+    }
     for (const loc of ir.locators) {
         pomClass.addProperty({
             name: loc.property_name,
@@ -177,7 +192,7 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
             returnType: "Promise<void>",
             statements: [
                 "await target.waitFor({ state: 'visible' });",
-                "await target.evaluate(async (el: any) => {",
+                "await target.evaluate(async (el: Element) => {",
                 "  const doc = el.ownerDocument;",
                 "  const win = doc?.defaultView || window;",
                 "  if (doc && doc.readyState !== 'complete') {",
@@ -201,7 +216,31 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
     }
     for (const method of ir.methods) {
         const bodyLines = [];
-        for (const step of method.steps) {
+        for (let si = 0; si < method.steps.length; si++) {
+            const step = method.steps[si];
+            if (step.kind === "handle_dialog") {
+                // Group contiguous handle_dialog steps so chained dialogs (e.g. confirm -> alert) attach sequentially
+                const dlgSteps = [step];
+                while (si + 1 < method.steps.length && method.steps[si + 1].kind === "handle_dialog") {
+                    si += 1;
+                    dlgSteps.push(method.steps[si]);
+                }
+                const buildDialogChain = (idx) => {
+                    const ds = dlgSteps[idx];
+                    const varName = idx === 0 ? "dialog" : `dialog${idx + 1}`;
+                    const promptArg = ds.dialog_prompt_text ? JSON.stringify(ds.dialog_prompt_text) : "";
+                    const actCall = ds.dialog_action === "dismiss"
+                        ? `this.dialogMessages.push(${varName}.message()); await ${varName}.dismiss();`
+                        : `this.dialogMessages.push(${varName}.message()); await ${varName}.accept(${promptArg});`;
+                    if (idx + 1 < dlgSteps.length) {
+                        const nextHook = buildDialogChain(idx + 1);
+                        return `this.page.once('dialog', async (${varName}: Dialog) => { ${nextHook} ${actCall} });`;
+                    }
+                    return `this.page.once('dialog', async (${varName}: Dialog) => { ${actCall} });`;
+                };
+                bodyLines.push(buildDialogChain(0));
+                continue;
+            }
             const targetExpr = (step.target_property === "root" || !step.target_property) ? "this.root" : `this.${step.target_property}`;
             if (step.requires_frame_hydration_guard && usesFrames) {
                 bodyLines.push(`await this.waitForFrameHydrated(${targetExpr});`);
@@ -261,16 +300,6 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                         ? JSON.stringify(step.files)
                         : JSON.stringify(step.default_test_value ? [step.default_test_value] : []);
                     bodyLines.push(`await ${targetExpr}.setInputFiles(${filesArr});`);
-                    break;
-                }
-                case "handle_dialog": {
-                    const promptArg = step.dialog_prompt_text ? JSON.stringify(step.dialog_prompt_text) : "";
-                    if (step.dialog_action === "dismiss") {
-                        bodyLines.push(`this.page.once('dialog', async (dialog: any) => { await dialog.dismiss(); });`);
-                    }
-                    else {
-                        bodyLines.push(`this.page.once('dialog', async (dialog: any) => { await dialog.accept(${promptArg}); });`);
-                    }
                     break;
                 }
                 case "drag_to": {
@@ -335,6 +364,18 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                 specLines.push(`// [CHECKPOINT: ${a.checkpoint.category} | ${a.checkpoint.step_id} | ${a.checkpoint.requirement_id}] ${a.checkpoint.expected_state}`);
             }
             specLines.push(`// [PROVENANCE: ${a.provenance}] ${a.obligation_id}: ${a.description}`);
+            if (a.kind === "to_contain_dialog_message") {
+                if (a.expected_regex_pattern) {
+                    specLines.push(`await expect.poll(() => ${ir.pom_instance_name}.dialogMessages.join('\\n')).toMatch(${toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "i")});`);
+                }
+                else if (a.expected_value) {
+                    specLines.push(`await expect.poll(() => ${ir.pom_instance_name}.dialogMessages.join('\\n')).toContain(${JSON.stringify(a.expected_value)});`);
+                }
+                else {
+                    specLines.push(`await expect.poll(() => ${ir.pom_instance_name}.dialogMessages.length).toBeGreaterThan(0);`);
+                }
+                continue;
+            }
             if (a.kind === "to_have_url") {
                 if (a.expected_regex_pattern) {
                     specLines.push(`await expect(page).toHaveURL(${toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "i")});`);
@@ -349,36 +390,38 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
             if (a.assert_on_first_collection_item && locMeta?.collection_item_role) {
                 targetExpr = `${targetExpr}.getByRole(${JSON.stringify(locMeta.collection_item_role)}).first()`;
             }
+            const timeoutOpt = a.timeout_ms && a.timeout_ms > 0 ? `{ timeout: ${Math.round(a.timeout_ms)} }` : "";
+            const timeoutArg = timeoutOpt ? `, ${timeoutOpt}` : "";
             switch (a.kind) {
                 case "to_be_visible":
                     specLines.push(a.negated
-                        ? `await expect(${targetExpr}).not.toBeVisible();`
-                        : `await expect(${targetExpr}).toBeVisible();`);
+                        ? `await expect(${targetExpr}).not.toBeVisible(${timeoutOpt});`
+                        : `await expect(${targetExpr}).toBeVisible(${timeoutOpt});`);
                     break;
                 case "not_to_be_visible":
-                    specLines.push(`await expect(${targetExpr}).not.toBeVisible();`);
+                    specLines.push(`await expect(${targetExpr}).not.toBeVisible(${timeoutOpt});`);
                     break;
                 case "to_be_checked":
                     specLines.push(a.negated
-                        ? `await expect(${targetExpr}).not.toBeChecked();`
-                        : `await expect(${targetExpr}).toBeChecked();`);
+                        ? `await expect(${targetExpr}).not.toBeChecked(${timeoutOpt});`
+                        : `await expect(${targetExpr}).toBeChecked(${timeoutOpt});`);
                     break;
                 case "to_have_text": {
                     const prefix = a.negated ? "not." : "";
                     if (a.expected_regex_pattern) {
-                        specLines.push(`await expect(${targetExpr}).${prefix}toHaveText(${toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "i")});`);
+                        specLines.push(`await expect(${targetExpr}).${prefix}toHaveText(${toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "i")}${timeoutArg});`);
                     }
                     else {
-                        specLines.push(`await expect(${targetExpr}).${prefix}toHaveText(${JSON.stringify(a.expected_value || "")});`);
+                        specLines.push(`await expect(${targetExpr}).${prefix}toHaveText(${JSON.stringify(a.expected_value || "")}${timeoutArg});`);
                     }
                     break;
                 }
                 case "not_to_have_text":
                     if (a.expected_regex_pattern) {
-                        specLines.push(`await expect(${targetExpr}).not.toHaveText(${toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "i")});`);
+                        specLines.push(`await expect(${targetExpr}).not.toHaveText(${toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "i")}${timeoutArg});`);
                     }
                     else {
-                        specLines.push(`await expect(${targetExpr}).not.toHaveText(${JSON.stringify(a.expected_value || "")});`);
+                        specLines.push(`await expect(${targetExpr}).not.toHaveText(${JSON.stringify(a.expected_value || "")}${timeoutArg});`);
                     }
                     break;
                 case "to_contain_text": {
@@ -386,15 +429,20 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                     const exprVal = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val)
                         ? `process.env.TEST_EMAIL || ${JSON.stringify(val)}`
                         : JSON.stringify(val);
-                    specLines.push(`await expect(${targetExpr}).toContainText(${exprVal});`);
+                    specLines.push(`await expect(${targetExpr}).toContainText(${exprVal}${timeoutArg});`);
                     break;
                 }
                 case "to_have_value": {
-                    const val = a.expected_value || "";
-                    const exprVal = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val)
-                        ? `process.env.TEST_EMAIL || ${JSON.stringify(val)}`
-                        : JSON.stringify(val);
-                    specLines.push(`await expect(${targetExpr}).toHaveValue(${exprVal});`);
+                    if (a.expected_regex_pattern) {
+                        specLines.push(`await expect(${targetExpr}).toHaveValue(${toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "")}${timeoutArg});`);
+                    }
+                    else {
+                        const val = a.expected_value || "";
+                        const exprVal = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val)
+                            ? `process.env.TEST_EMAIL || ${JSON.stringify(val)}`
+                            : JSON.stringify(val);
+                        specLines.push(`await expect(${targetExpr}).toHaveValue(${exprVal}${timeoutArg});`);
+                    }
                     break;
                 }
                 case "to_have_count_min":

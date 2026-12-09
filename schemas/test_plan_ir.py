@@ -193,6 +193,7 @@ class AssertionKind(str, Enum):
     TO_CONTAIN_TEXT = "to_contain_text"
     TO_HAVE_VALUE = "to_have_value"
     TO_HAVE_COUNT_MIN = "to_have_count_min"
+    TO_CONTAIN_DIALOG_MESSAGE = "to_contain_dialog_message"
 
 
 class ProvenanceTag(str, Enum):
@@ -258,6 +259,7 @@ class AssertionIR(BaseModel):
     observed_node_id: Optional[str] = None
     unobservable_reason: Optional[str] = None
     checkpoint: Optional[AssertionCheckpoint] = None
+    timeout_ms: Optional[int] = None
 
 
 class SpecCallIR(BaseModel):
@@ -295,6 +297,8 @@ class TestPlanIR(BaseModel):
 
         for method in self.methods:
             for step in method.steps:
+                if step.kind == ActionKind.HANDLE_DIALOG:
+                    continue
                 loc = locator_map.get(step.target_property)
                 if not loc:
                     raise ValueError(f"Method {method.method_name!r} references unknown locator {step.target_property!r}")
@@ -318,7 +322,7 @@ class TestPlanIR(BaseModel):
                 if not call.assertion:
                     raise ValueError("step_type='assertion' requires an AssertionIR payload")
                 a = call.assertion
-                if a.kind != AssertionKind.TO_HAVE_URL:
+                if a.kind not in (AssertionKind.TO_HAVE_URL, AssertionKind.TO_CONTAIN_DIALOG_MESSAGE):
                     if not a.target_property or a.target_property not in locator_map:
                         raise ValueError(f"Assertion {a.obligation_id} references unknown locator {a.target_property!r}")
                     if self.observed_nodes and a.observed_node_id:

@@ -26,13 +26,16 @@ class ToolGuards:
     def __init__(self, start_origin: str) -> None:
         self.start_origin = start_origin
         self._attempt_counts: dict[tuple[str, ...], int] = {}
+        self._wait_seconds_by_state: dict[tuple[str, str], float] = {}
 
     @staticmethod
     def normalize_url(url: str) -> str:
-        """Strip volatile URL fragments and normalize trailing slashes."""
+        """Normalize trailing slashes; preserve SPA hash routes (#/...) while stripping scroll anchors."""
         parsed = urlparse((url or "").strip())
         path = parsed.path.rstrip("/") or "/"
-        return urlunparse((parsed.scheme.lower(), parsed.netloc.lower(), path, parsed.params, parsed.query, ""))
+        frag = (parsed.fragment or "").strip()
+        keep_frag = frag.rstrip("/") if frag.startswith("/") else ""
+        return urlunparse((parsed.scheme.lower(), parsed.netloc.lower(), path, parsed.params, parsed.query, keep_frag))
 
     def before_tool_call(
         self,
@@ -81,6 +84,33 @@ class ToolGuards:
                             "choose an in-origin control."
                         ),
                     )
+
+        # 2.5 Condition-Based Wait Ceiling Guard (allows bounded async polling up to 20s per state)
+        if action == "wait":
+            norm_u = self.normalize_url(current_url)
+            wait_key = (norm_u, state_fingerprint or "")
+            has_condition = bool(key_name and not key_name.startswith("wait:"))
+            req_sec = 5.0
+            if key_name and key_name.startswith("wait:"):
+                try:
+                    raw_sec = float(key_name.split(":", 1)[1])
+                    req_sec = max(1.0, min(20.0 if has_condition else 5.0, raw_sec))
+                except ValueError:
+                    req_sec = 2.0
+            elapsed = self._wait_seconds_by_state.get(wait_key, 0.0)
+            if has_condition or elapsed < 20.0:
+                if elapsed + req_sec <= 20.0:
+                    if record_attempt:
+                        self._wait_seconds_by_state[wait_key] = elapsed + req_sec
+                    return GuardDecision(allowed=True, code="OK", message="")
+                return GuardDecision(
+                    allowed=False,
+                    code="REPEAT_CYCLE_BLOCKED",
+                    message=(
+                        f"Bounded wait ceiling (20s) reached at '{norm_u}' with unchanged state; "
+                        "choose a different control, navigate_back, or report gap."
+                    ),
+                )
 
         # 3. Normalized Repeat & Navigation Cycle Guard (stable semantic identity — no volatile ref)
         sem_id = build_semantic_target_identity(
