@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from schemas.test_plan_ir import (
     ActionKind,
+    ActionRole,
     ActionStepIR,
     AssertionCheckpoint,
     AssertionIR,
@@ -1365,10 +1366,28 @@ def compile_trace_to_test_plan_ir(
             continue
 
         if action_type == "click":
+            _click_role = ActionRole.BUSINESS_MUTATION
+            _b_url_act = str(act.get("before_url") or "")
+            _a_url_act = str(act.get("after_url") or "")
+            _tgt_r_low = str((act.get("target") or {}).get("role") or "").strip().lower()
+            _tgt_n_str = str((act.get("target") or {}).get("name") or "").strip()
+            if (
+                _tgt_r_low in ("link", "tab")
+                and _b_url_act
+                and _a_url_act
+                and _a_url_act != _b_url_act
+                and not re.search(
+                    r"(?:add|delete|remove|toggle|submit|finish|checkout|save|create|confirm|clear|buy|order)",
+                    _tgt_n_str,
+                    re.I,
+                )
+            ):
+                _click_role = ActionRole.NAVIGATION
             raw_action_steps.append(
                 ActionStepIR(
                     kind=ActionKind.CLICK,
                     target_property=prop_name,
+                    action_role=_click_role,
                 )
             )
         elif action_type == "dblclick":
@@ -1578,6 +1597,31 @@ def compile_trace_to_test_plan_ir(
     if pending_submits:
 
         action_steps.extend(pending_submits)
+
+    # Tag leading login-setup prefix as ActionRole.LOGIN_SETUP when trailing workflow steps exist
+    if len(action_steps) >= 3:
+        _saw_cred = False
+        _login_end = 0
+        for _li, _lst in enumerate(action_steps):
+            _lprop = (_lst.target_property or "").lower()
+            if _lst.kind in (ActionKind.FILL, ActionKind.PRESS_SEQUENTIALLY) and re.search(
+                r"(?:user(?:name)?|email|login|pass(?:word|code)?|pin)", _lprop, re.I
+            ):
+                _saw_cred = True
+            elif (
+                _saw_cred
+                and _lst.kind in (ActionKind.CLICK, ActionKind.PRESS)
+                and re.search(r"(?:login|log_?in|sign_?in|auth(?:enticate)?)", _lprop, re.I)
+            ):
+                if _li + 1 < len(action_steps):
+                    _login_end = _li + 1
+                break
+            elif _saw_cred and _lst.kind not in (ActionKind.FILL, ActionKind.PRESS_SEQUENTIALLY, ActionKind.HANDLE_DIALOG):
+                break
+        if _login_end > 0:
+            for _li in range(_login_end):
+                if action_steps[_li].action_role != ActionRole.SCAFFOLDING:
+                    action_steps[_li].action_role = ActionRole.LOGIN_SETUP
 
 
 

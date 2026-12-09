@@ -164,6 +164,14 @@ class ActionKind(str, Enum):
     SET_INPUT_FILES = "set_input_files"
     HANDLE_DIALOG = "handle_dialog"
     DRAG_TO = "drag_to"
+    NAVIGATE_TO_DEST = "navigate_to_dest"
+
+
+class ActionRole(str, Enum):
+    BUSINESS_MUTATION = "business_mutation"
+    NAVIGATION = "navigation"
+    LOGIN_SETUP = "login_setup"
+    SCAFFOLDING = "scaffolding"
 
 
 class ActionStepIR(BaseModel):
@@ -178,6 +186,15 @@ class ActionStepIR(BaseModel):
     dialog_action: Optional[Literal["accept", "dismiss"]] = None
     dialog_prompt_text: Optional[str] = None
     requires_frame_hydration_guard: bool = False
+    action_role: ActionRole = ActionRole.BUSINESS_MUTATION
+    ablated: bool = False
+    route_url: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _default_dialog_scaffolding_role(self) -> ActionStepIR:
+        if self.kind == ActionKind.HANDLE_DIALOG and "action_role" not in self.model_fields_set:
+            self.action_role = ActionRole.SCAFFOLDING
+        return self
 
 
 class PomMethodIR(BaseModel):
@@ -301,7 +318,7 @@ class TestPlanIR(BaseModel):
 
         for method in self.methods:
             for step in method.steps:
-                if step.kind == ActionKind.HANDLE_DIALOG:
+                if step.kind in (ActionKind.HANDLE_DIALOG, ActionKind.NAVIGATE_TO_DEST):
                     continue
                 loc = locator_map.get(step.target_property)
                 if not loc:

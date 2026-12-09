@@ -227,6 +227,14 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
         const bodyLines = [];
         for (let si = 0; si < method.steps.length; si++) {
             const step = method.steps[si];
+            if (step.ablated) {
+                bodyLines.push(`// [ABLATED] ${step.kind}(${step.target_property || "page"})`);
+                continue;
+            }
+            if (step.kind === "navigate_to_dest") {
+                bodyLines.push(`await this.page.goto(new URL(${JSON.stringify(step.route_url || "/")}, this.page.url()).toString());`);
+                continue;
+            }
             if (step.kind === "handle_dialog") {
                 // Group contiguous handle_dialog steps so chained dialogs (e.g. confirm -> alert) attach sequentially
                 const dlgSteps = [step];

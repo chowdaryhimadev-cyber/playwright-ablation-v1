@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,11 @@ _INFRA_ERROR_RE = re.compile(
     r"page\.goto: Timeout \d+ms exceeded|\b50[0234]\b.*(?:Bad Gateway|Service Unavailable|Internal Server Error))",
     re.I,
 )
+_COMPILE_OR_RUNTIME_CRASH_RE = re.compile(
+    r"(?:(?:^|\n)\s*(?:ReferenceError|TypeError|SyntaxError|TSError)\s*:|"
+    r"\bTS\d{4}\s*:|Transform failed|Error transforming|Unexpected token)",
+    re.I,
+)
 _COUPLED_ACTION_TIMEOUT_RE = re.compile(
     r"(?:locator\.(?:click|hover|fill|selectOption|check|press):.*(?:Test timeout of \d+ms exceeded|Timeout \d+ms exceeded)|Test timeout of \d+ms exceeded)",
     re.I,
@@ -77,10 +83,10 @@ def compute_ablation_test_timeout_ms(spec_code: str) -> int:
 
 
 def classify_ablation_outcome(returncode: int, combined_output: str) -> tuple[str, bool]:
-    """Return (verdict, coupled_action_timeout) distinguishing genuine expect() timeouts from infra/coupled errors."""
+    """Return (verdict, coupled_action_timeout) distinguishing genuine expect() timeouts from infra/crash/coupled errors."""
     if returncode == 0:
         return "SURVIVED", False
-    if _INFRA_ERROR_RE.search(combined_output):
+    if _INFRA_ERROR_RE.search(combined_output) or _COMPILE_OR_RUNTIME_CRASH_RE.search(combined_output):
         return "ERROR", False
     has_assertion_fail = bool(_ASSERTION_FAIL_RE.search(combined_output))
     has_locator_action_timeout = bool(_LOCATOR_ACTION_TIMEOUT_RE.search(combined_output))
@@ -396,16 +402,22 @@ def _execute_single_ablation(
         combined_output = (proc.stdout + "\n" + proc.stderr).strip()
         ablated_passed = proc.returncode == 0
         infra_error = (not ablated_passed) and bool(_INFRA_ERROR_RE.search(combined_output))
+        crash_error = (not ablated_passed) and bool(_COMPILE_OR_RUNTIME_CRASH_RE.search(combined_output))
         verdict, coupled_timeout = classify_ablation_outcome(proc.returncode, combined_output)
         failed_cond = "" if ablated_passed else extract_failed_assertion(combined_output)
         workflow_failure = verdict == "KILLED"
 
-        if infra_error or coupled_timeout:
+        if infra_error or crash_error or coupled_timeout:
+            err_label = (
+                "ERROR (COUPLED_ACTION_TIMEOUT)"
+                if coupled_timeout
+                else ("ERROR (COMPILE_OR_RUNTIME_CRASH)" if crash_error else "ERROR (INFRA_FAILURE)")
+            )
             return {
                 "verdict": "ERROR",
                 "ablation_mode": mode,
                 "normal_run": "PASS",
-                "ablated_run": "ERROR (COUPLED_ACTION_TIMEOUT)" if coupled_timeout else "ERROR (INFRA_FAILURE)",
+                "ablated_run": err_label,
                 "ablated_lines": ablated_lines,
                 "expect_lines": expect_lines,
                 "failed_assertion_or_condition": failed_cond or combined_output[-240:],
@@ -413,7 +425,7 @@ def _execute_single_ablation(
                 "infra_error_excluded": True,
                 "coupled_action_timeout": coupled_timeout,
                 "returncode": proc.returncode,
-                "output": f"{'Coupled-action dependency timeout' if coupled_timeout else 'Infrastructure/browser-launch failure'} during ablated run: {combined_output[-1000:]}",
+                "output": f"{err_label} during ablated run: {combined_output[-1000:]}",
             }
         return {
             "verdict": verdict,
@@ -447,6 +459,72 @@ def _execute_single_ablation(
         shutil.rmtree(stage_root, ignore_errors=True)
 
 
+def ablate_test_plan_ir(
+    plan: Any,
+    *,
+    mode: str = "full_workflow",
+    dest_path: str = "",
+) -> tuple[Any, list[str]]:
+    """
+    IR-level ablation (v1.2 Step 2): mark target ActionStepIR entries `ablated=True`
+    without deleting steps or altering PomMethodIR parameter signatures.
+    """
+    from schemas.test_plan_ir import ActionKind, ActionRole, ActionStepIR
+
+    mutated = plan.model_copy(deep=True)
+    ablated_descriptions: list[str] = []
+    last_ablated_pos: tuple[int, int] | None = None
+
+    for m_idx, method in enumerate(mutated.methods):
+        for s_idx, step in enumerate(method.steps):
+            role = step.action_role
+            if role in (ActionRole.LOGIN_SETUP, ActionRole.SCAFFOLDING):
+                continue
+            should_ablate = (
+                role in (ActionRole.BUSINESS_MUTATION, ActionRole.NAVIGATION)
+                if mode == "full_workflow"
+                else role == ActionRole.BUSINESS_MUTATION
+            )
+            if should_ablate:
+                step.ablated = True
+                last_ablated_pos = (m_idx, s_idx)
+                ablated_descriptions.append(
+                    f"{method.method_name}: {step.kind.value}({step.target_property or 'page'})"
+                )
+
+    if mode == "business_action" and dest_path and last_ablated_pos is not None:
+        replaced = False
+        for m_idx, method in enumerate(mutated.methods):
+            for s_idx, step in enumerate(method.steps):
+                if (m_idx, s_idx) <= last_ablated_pos:
+                    continue
+                if step.action_role == ActionRole.NAVIGATION and not step.ablated:
+                    method.steps[s_idx] = ActionStepIR(
+                        kind=ActionKind.NAVIGATE_TO_DEST,
+                        target_property="",
+                        route_url=dest_path,
+                        action_role=ActionRole.NAVIGATION,
+                        ablated=False,
+                    )
+                    replaced = True
+                    break
+            if replaced:
+                break
+
+    return mutated, ablated_descriptions
+
+
+def _emit_ablated_pom_from_ir(plan: Any) -> str:
+    """Re-emit Page Object TypeScript deterministically from an ablated TestPlanIR."""
+    from utils.ir_compiler import emit_test_plan_to_files
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_pom = Path(td) / "ablatedPage.ts"
+        tmp_spec = Path(td) / "ablated.spec.ts"
+        emit_test_plan_to_files(plan, str(tmp_pom), str(tmp_spec))
+        return tmp_pom.read_text(encoding="utf-8")
+
+
 def run_action_ablation(
     spec_path: Path,
     pom_path: Path | None = None,
@@ -455,10 +533,13 @@ def run_action_ablation(
     timeout_seconds: int = 45,
     *,
     run_selective_business: bool = True,
+    ir_path: Path | None = None,
 ) -> dict[str, Any]:
     """
     Run Playwright on ablated temporary copies of `spec_path` (and `pom_path`)
     and produce an inspectable action-level ablation report.
+    Uses IR-level ablation (`ablation_engine="ir"`) whenever `test_plan_ir.json`
+    is available, falling back to regex ablation (`"regex_fallback"`) otherwise.
     """
     spec_path = Path(spec_path).resolve()
     spec_code = spec_path.read_text(encoding="utf-8")
@@ -469,10 +550,30 @@ def run_action_ablation(
         pom_code = pom_path.read_text(encoding="utf-8")
     observed_actions = extract_observed_actions(pom_code, spec_code)
 
+    # Resolve TestPlanIR artifact if provided or present alongside output/ir/<slug>.test_plan_ir.json
+    resolved_ir_path = Path(ir_path).resolve() if ir_path and Path(ir_path).exists() else None
+    if resolved_ir_path is None and spec_path.parent.name == "tests":
+        cand_ir = spec_path.parent.parent / "ir" / f"{spec_path.name.removesuffix('.spec.ts')}.test_plan_ir.json"
+        if cand_ir.exists():
+            resolved_ir_path = cand_ir.resolve()
+
+    loaded_plan = None
+    ablation_engine = "regex_fallback"
+    if resolved_ir_path is not None:
+        try:
+            from schemas.test_plan_ir import TestPlanIR
+
+            loaded_plan = TestPlanIR.model_validate_json(resolved_ir_path.read_text(encoding="utf-8"))
+            ablation_engine = "ir"
+        except Exception:
+            loaded_plan = None
+            ablation_engine = "regex_fallback"
+
     if not normal_passed:
         return {
             "verdict": "SKIPPED",
             "ablation_mode": "full_workflow",
+            "ablation_engine": ablation_engine,
             "normal_run": "FAIL",
             "ablated_run": "SKIPPED",
             "observed_actions": observed_actions,
@@ -488,11 +589,38 @@ def run_action_ablation(
             "output": "Normal run did not pass; ablation skipped.",
         }
 
-    full_pom, full_spec, full_lines = ablate_workflow_actions(pom_code, spec_code, mode="full_workflow")
+    if loaded_plan is not None:
+        try:
+            full_plan, full_lines = ablate_test_plan_ir(loaded_plan, mode="full_workflow")
+            full_pom = _emit_ablated_pom_from_ir(full_plan) if full_lines else pom_code
+            full_spec = spec_code
+        except Exception as emit_err:
+            return {
+                "verdict": "ERROR",
+                "ablation_mode": "full_workflow",
+                "ablation_engine": "ir",
+                "normal_run": "PASS",
+                "ablated_run": "ERROR (IR_EMIT_FAILURE)",
+                "observed_actions": observed_actions,
+                "selected_for_ablation": [],
+                "neutralized_actions": [],
+                "ablated_lines": [],
+                "expect_lines": expect_lines,
+                "failed_assertion_or_condition": str(emit_err)[:240],
+                "workflow_related_failure": False,
+                "infra_error_excluded": True,
+                "modes": {},
+                "returncode": 1,
+                "output": f"IR ablation emission failed: {emit_err}",
+            }
+    else:
+        full_pom, full_spec, full_lines = ablate_workflow_actions(pom_code, spec_code, mode="full_workflow")
+
     if not full_lines:
         return {
             "verdict": "SURVIVED",
             "ablation_mode": "full_workflow",
+            "ablation_engine": ablation_engine,
             "normal_run": "PASS",
             "ablated_run": "PASS (NO_ACTIONS_TO_ABLATE)",
             "observed_actions": observed_actions,
@@ -515,7 +643,13 @@ def run_action_ablation(
     primary_res = full_res
 
     if run_selective_business and full_res["verdict"] == "KILLED":
-        biz_pom, biz_spec, biz_lines = ablate_workflow_actions(pom_code, spec_code, mode="business_action")
+        if loaded_plan is not None:
+            biz_plan, biz_lines = ablate_test_plan_ir(loaded_plan, mode="business_action")
+            biz_pom = _emit_ablated_pom_from_ir(biz_plan) if (biz_lines and len(biz_lines) < len(full_lines)) else ""
+            biz_spec = spec_code
+        else:
+            biz_pom, biz_spec, biz_lines = ablate_workflow_actions(pom_code, spec_code, mode="business_action")
+
         if biz_lines and len(biz_lines) < len(full_lines):
             biz_res = _execute_single_ablation(
                 spec_path, pom_path, biz_pom, biz_spec, biz_lines, expect_lines, "business_action", env_extra, timeout_seconds
@@ -523,7 +657,12 @@ def run_action_ablation(
             if biz_res.get("coupled_action_timeout"):
                 dest_path = extract_destination_url_path(spec_code)
                 if dest_path:
-                    routed_pom, routed_spec, routed_lines = build_destination_routed_business_mutant(pom_code, spec_code, dest_path)
+                    if loaded_plan is not None:
+                        routed_plan, routed_lines = ablate_test_plan_ir(loaded_plan, mode="business_action", dest_path=dest_path)
+                        routed_pom = _emit_ablated_pom_from_ir(routed_plan)
+                        routed_spec = spec_code
+                    else:
+                        routed_pom, routed_spec, routed_lines = build_destination_routed_business_mutant(pom_code, spec_code, dest_path)
                     if routed_pom != biz_pom:
                         biz_res = _execute_single_ablation(
                             spec_path, pom_path, routed_pom, routed_spec, routed_lines, expect_lines, "business_action", env_extra, timeout_seconds
@@ -535,6 +674,7 @@ def run_action_ablation(
     return {
         "verdict": primary_res["verdict"],
         "ablation_mode": primary_res["ablation_mode"],
+        "ablation_engine": ablation_engine,
         "normal_run": primary_res["normal_run"],
         "ablated_run": primary_res["ablated_run"],
         "observed_actions": observed_actions,

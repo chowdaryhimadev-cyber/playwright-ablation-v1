@@ -2519,6 +2519,12 @@ Return ONLY valid JSON matching SurgeonOutput.
                                 self.log.warning("judge_evaluation_error", module=module, error=str(_j_err))
 
                             promote_staged_files(temp_pom, temp_spec, target_pom, target_spec, task_uuid)
+                            try:
+                                ir_out_path = target_spec.parent.parent / "ir" / f"{target_spec.name.removesuffix('.spec.ts')}.test_plan_ir.json"
+                                ir_out_path.parent.mkdir(parents=True, exist_ok=True)
+                                ir_out_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+                            except Exception as _ir_io_err:
+                                self.log.warning("test_plan_ir_persist_error", module=module, error=str(_ir_io_err))
                             update_handoff_contract(
                                 module=module,
                                 status="generated",

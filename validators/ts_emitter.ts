@@ -214,11 +214,14 @@ export interface ActionStepIR {
 
 
 
-  kind: "click" | "dblclick" | "hover" | "fill" | "press_sequentially" | "press" | "check" | "uncheck" | "select_option" | "set_input_files" | "handle_dialog" | "drag_to";
+  kind: "click" | "dblclick" | "hover" | "fill" | "press_sequentially" | "press" | "check" | "uncheck" | "select_option" | "set_input_files" | "handle_dialog" | "drag_to" | "navigate_to_dest";
   files?: string[];
   dialog_action?: "accept" | "dismiss" | null;
   dialog_prompt_text?: string | null;
   destination_property?: string | null;
+  action_role?: "business_mutation" | "navigation" | "login_setup" | "scaffolding";
+  ablated?: boolean;
+  route_url?: string | null;
 
 
 
@@ -1217,6 +1220,16 @@ export function emitFromTestPlanIR(
 
     for (let si = 0; si < method.steps.length; si++) {
       const step = method.steps[si];
+
+      if (step.ablated) {
+        bodyLines.push(`// [ABLATED] ${step.kind}(${step.target_property || "page"})`);
+        continue;
+      }
+
+      if (step.kind === "navigate_to_dest") {
+        bodyLines.push(`await this.page.goto(new URL(${JSON.stringify(step.route_url || "/")}, this.page.url()).toString());`);
+        continue;
+      }
 
       if (step.kind === "handle_dialog") {
         // Group contiguous handle_dialog steps so chained dialogs (e.g. confirm -> alert) attach sequentially
