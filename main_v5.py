@@ -891,10 +891,13 @@ class PipelineOrchestratorV5:
                         spec_f = getattr(getattr(contract, "generated_files", None), "spec_file", None)
                         pom_f = getattr(getattr(contract, "generated_files", None), "pom_file", None)
                         if spec_f and Path(spec_f).exists():
+                            _spec_p = Path(spec_f)
+                            _cand_ir = _spec_p.parent.parent / "ir" / f"{_spec_p.name.removesuffix('.spec.ts')}.test_plan_ir.json"
                             ab_res = run_action_ablation(
-                                Path(spec_f),
+                                _spec_p,
                                 Path(pom_f) if pom_f and Path(pom_f).exists() else None,
                                 normal_passed=True,
+                                ir_path=_cand_ir if _cand_ir.exists() else None,
                             )
                             self._ablation_verdicts[(suite, check_id)] = ab_res["verdict"]
                             try:
@@ -916,7 +919,7 @@ class PipelineOrchestratorV5:
                                 contract.save()
                             except Exception as ab_io_err:
                                 log.warning("ablation_report_write_error", check_id=check_id, error=str(ab_io_err))
-                            log.info("action_ablation_result", check_id=check_id, verdict=ab_res["verdict"], ablated_count=len(ab_res["ablated_lines"]), ablation_mode=ab_res.get("ablation_mode"))
+                            log.info("action_ablation_result", check_id=check_id, verdict=ab_res["verdict"], ablated_count=len(ab_res["ablated_lines"]), ablation_mode=ab_res.get("ablation_mode"), ablation_engine=ab_res.get("ablation_engine"))
                     except Exception as ab_err:
                         self._ablation_verdicts[(suite, check_id)] = "ERROR"
                         log.warning("action_ablation_error", check_id=check_id, error=str(ab_err))

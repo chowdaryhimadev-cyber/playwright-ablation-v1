@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from schemas.test_plan_ir import (
     ActionKind,
+    ActionRole,
     ActionStepIR,
     AssertionCheckpoint,
     AssertionIR,
@@ -23,8 +24,11 @@ from schemas.test_plan_ir import (
     MatchMode,
     PomMethodIR,
     ProvenanceTag,
+    RuntimeVarIR,
     SpecCallIR,
     TestPlanIR,
+    UniqueValueShape,
+    ValueSourceKind,
 )
 
 
@@ -1272,12 +1276,16 @@ def compile_trace_to_test_plan_ir(
             if role or raw_name:
                 interacted_targets.add((role.lower(), raw_name.lower()))
 
-            prop_key = f"{role}:{raw_name}:{tgt.get('container_anchor_text', '')}:{tgt.get('playwright_locator', '')}"
+            prop_key = f"{role}:{raw_name}:{tgt.get('container_anchor_text', '')}:{tgt.get('captured_locator', '')}:{tgt.get('playwright_locator', '')}"
 
             if prop_key in locator_by_target_key:
                 prop_name = locator_by_target_key[prop_key]
             else:
-                base_prop = make_property_name(role, raw_name, idx)
+                _c_obj = tgt.get("container") if isinstance(tgt.get("container"), dict) else {}
+                _prop_label = raw_name
+                if not _prop_label or _prop_label.lower() == role.lower():
+                    _prop_label = str(tgt.get("container_anchor_text") or _c_obj.get("anchor") or "").strip()
+                base_prop = make_property_name(role, _prop_label, idx)
                 prop_name = base_prop
                 dup_c = 2
                 while prop_name in used_prop_names:
@@ -1333,6 +1341,7 @@ def compile_trace_to_test_plan_ir(
             "destination", "destination_target", "to_target", "source", "target_destination",
             "contenteditable", "is_contenteditable",
             "frames", "frame_chain", "frame_path", "frame_index", "iframe_id", "playwright_locator",
+            "captured_locator", "captured_locator_count", "captured_locator_verified",
             "exact_match", "landmark", "snapshot_role_records", "context_index", "observed_index",
             "id", "input_id", "credential_env", "text_source", "shadow_id", "cursor_id",
             "parent_role", "frame_url", "coordinates", "button", "modifiers"
@@ -1364,10 +1373,28 @@ def compile_trace_to_test_plan_ir(
             continue
 
         if action_type == "click":
+            _click_role = ActionRole.BUSINESS_MUTATION
+            _b_url_act = str(act.get("before_url") or "")
+            _a_url_act = str(act.get("after_url") or "")
+            _tgt_r_low = str((act.get("target") or {}).get("role") or "").strip().lower()
+            _tgt_n_str = str((act.get("target") or {}).get("name") or "").strip()
+            if (
+                _tgt_r_low in ("link", "tab")
+                and _b_url_act
+                and _a_url_act
+                and _a_url_act != _b_url_act
+                and not re.search(
+                    r"(?:add|delete|remove|toggle|submit|finish|checkout|save|create|confirm|clear|buy|order)",
+                    _tgt_n_str,
+                    re.I,
+                )
+            ):
+                _click_role = ActionRole.NAVIGATION
             raw_action_steps.append(
                 ActionStepIR(
                     kind=ActionKind.CLICK,
                     target_property=prop_name,
+                    action_role=_click_role,
                 )
             )
         elif action_type == "dblclick":
@@ -1577,6 +1604,31 @@ def compile_trace_to_test_plan_ir(
     if pending_submits:
 
         action_steps.extend(pending_submits)
+
+    # Tag leading login-setup prefix as ActionRole.LOGIN_SETUP when trailing workflow steps exist
+    if len(action_steps) >= 3:
+        _saw_cred = False
+        _login_end = 0
+        for _li, _lst in enumerate(action_steps):
+            _lprop = (_lst.target_property or "").lower()
+            if _lst.kind in (ActionKind.FILL, ActionKind.PRESS_SEQUENTIALLY) and re.search(
+                r"(?:user(?:name)?|email|login|pass(?:word|code)?|pin)", _lprop, re.I
+            ):
+                _saw_cred = True
+            elif (
+                _saw_cred
+                and _lst.kind in (ActionKind.CLICK, ActionKind.PRESS)
+                and re.search(r"(?:login|log_?in|sign_?in|auth(?:enticate)?)", _lprop, re.I)
+            ):
+                if _li + 1 < len(action_steps):
+                    _login_end = _li + 1
+                break
+            elif _saw_cred and _lst.kind not in (ActionKind.FILL, ActionKind.PRESS_SEQUENTIALLY, ActionKind.HANDLE_DIALOG):
+                break
+        if _login_end > 0:
+            for _li in range(_login_end):
+                if action_steps[_li].action_role != ActionRole.SCAFFOLDING:
+                    action_steps[_li].action_role = ActionRole.LOGIN_SETUP
 
 
 
@@ -2879,8 +2931,16 @@ def compile_trace_to_test_plan_ir(
             has_behavioral_assertion = True
             assertion_added = True
 
-    # Ensure at least one meaningful behavioral DOM assertion exists (TO_HAVE_URL alone is non-behavioral)
-    if locators and not has_behavioral_assertion:
+    # Ensure at least one meaningful EXPLICIT_INTENT O1 behavioral DOM assertion exists (O2 readback must never shadow O1)
+    _has_explicit_o1 = any(
+        c.step_type == "assertion"
+        and c.assertion is not None
+        and c.assertion.obligation_id == "O1"
+        and c.assertion.provenance == ProvenanceTag.EXPLICIT_INTENT
+        for c in spec_flow
+    )
+    _o1_requested = bool(workflow_outcomes)
+    if locators and (not has_behavioral_assertion or (_o1_requested and not _has_explicit_o1)):
         _substantive_roles = ("heading", "status", "alert", "paragraph", "text", "generic", "link", "cell")
         _act_labels_low = {
             (loc.value or "").lower()
@@ -2897,6 +2957,7 @@ def compile_trace_to_test_plan_ir(
                 causal_candidates,
                 key=lambda x: (
                     0 if x.in_causal_delta else 1,
+                    0 if re.search(r"\b(?:welcome|created|success(?:ful(?:ly)?)?|confirmed|thank\s+you)\b", (x.exact_text or x.name or ""), re.I) else 1,
                     0 if x.role in ("heading", "status", "alert") else 1,
                 ),
             ):
@@ -3711,12 +3772,190 @@ def compile_trace_to_test_plan_ir(
     if not final_locators and deduped_locators:
         final_locators = deduped_locators
 
+    # v1.2 Step 3: Bind typed unique_value & external_fixture runtime variables across module trace
+    _final_loc_by_prop = {l.property_name: l for l in final_locators}
+    _reg_context_haystack = " ".join([
+        all_intent,
+        base_url,
+        str(compact_trace.get("initial_snapshot") or "")[:2000],
+        " ".join(
+            str((a.get("target") or {}).get("name") or "")
+            for a in actions
+            if isinstance(a, dict)
+        ),
+    ])
+    _is_registration_ctx = bool(
+        re.search(
+            r"\b(?:register|sign\s*up|create\s+account|new\s+account|create\s+user|join|enroll)\b",
+            _reg_context_haystack,
+            re.I,
+        )
+    )
+    _EXTERNAL_FIXTURE_PATTERNS = (
+        (r"\b(?:otp|one[- ]time|2fa|mfa|verification\s*code|auth\s*code)\b", "otpCode", "QA_OTP_CODE"),
+        (r"\b(?:api\s*key|secret\s*key|access\s*token)\b", "apiKey", "QA_API_KEY"),
+        (r"\b(?:promo\s*code|coupon(?:\s*code)?|voucher)\b", "promoCode", "QA_PROMO_CODE"),
+    )
+    runtime_vars: list[RuntimeVarIR] = []
+    _used_var_names: set[str] = set()
+    _value_to_var: dict[str, str] = {}
+    _var_source_map: dict[str, ValueSourceKind] = {}
+
+    def _alloc_var_name(base_name: str) -> str:
+        cand = base_name
+        n = 2
+        while cand in _used_var_names:
+            cand = f"{base_name}{n}"
+            n += 1
+        _used_var_names.add(cand)
+        return cand
+
+    for _m in methods:
+        for _st in _m.steps:
+            if _st.kind not in (ActionKind.FILL, ActionKind.PRESS_SEQUENTIALLY):
+                continue
+            _obs_val = (_st.default_test_value or "").strip()
+            if not _obs_val:
+                continue
+            # Mandatory Fix 4: Module-scoped value_to_var reuse across paired fields and multi-step flows
+            if _obs_val in _value_to_var:
+                _existing_vn = _value_to_var[_obs_val]
+                _st.input_param_name = _existing_vn
+                _st.value_source = _var_source_map[_existing_vn]
+                continue
+
+            _loc_obj = _final_loc_by_prop.get(_st.target_property)
+            _field_hint = " ".join([
+                _st.target_property or "",
+                (_loc_obj.value or "") if _loc_obj else "",
+                (_loc_obj.container.has_text or "") if (_loc_obj and _loc_obj.container) else "",
+            ])
+
+            # 1. Check external_fixture (OTP / 2FA / API key / promo code)
+            _ext_matched = False
+            for _pat, _vbase, _env_name in _EXTERNAL_FIXTURE_PATTERNS:
+                if re.search(_pat, _field_hint, re.I):
+                    _vn = _alloc_var_name(_vbase)
+                    runtime_vars.append(
+                        RuntimeVarIR(
+                            var_name=_vn,
+                            source="external_fixture",
+                            env_var=_env_name,
+                            required=True,
+                        )
+                    )
+                    _st.input_param_name = _vn
+                    _st.value_source = ValueSourceKind.EXTERNAL_FIXTURE
+                    _var_source_map[_vn] = ValueSourceKind.EXTERNAL_FIXTURE
+                    if len(_obs_val) >= 4:
+                        _value_to_var[_obs_val] = _vn
+                    _ext_matched = True
+                    break
+            if _ext_matched:
+                continue
+
+            # 2. Check unique_value (strictly registration/creation context + unique identifier field, never login-only or password)
+            if (
+                _is_registration_ctx
+                and _st.action_role != ActionRole.LOGIN_SETUP
+                and not re.search(r"\b(?:pass(?:word|code)?|pwd)\b", _field_hint, re.I)
+                and re.search(r"\b(?:user\s*name|email|e-?mail|handle|login\s*id|slug)\b", _field_hint, re.I)
+            ):
+                if re.search(r"\b(?:email|e-?mail)\b", _field_hint, re.I) or "@" in _obs_val:
+                    _shape = UniqueValueShape.EMAIL
+                    _vbase = "uniqueEmail"
+                elif re.search(r"\bslug\b", _field_hint, re.I):
+                    _shape = UniqueValueShape.SLUG
+                    _vbase = "uniqueSlug"
+                else:
+                    _shape = UniqueValueShape.USERNAME
+                    _vbase = "uniqueUsername"
+                _vn = _alloc_var_name(_vbase)
+                runtime_vars.append(
+                    RuntimeVarIR(
+                        var_name=_vn,
+                        source="unique_value",
+                        unique_shape=_shape,
+                        prefix="qa",
+                    )
+                )
+                _st.input_param_name = _vn
+                _st.value_source = ValueSourceKind.UNIQUE_VALUE
+                _var_source_map[_vn] = ValueSourceKind.UNIQUE_VALUE
+                if len(_obs_val) >= 4:
+                    _value_to_var[_obs_val] = _vn
+
+    if runtime_vars:
+        # Synchronize PomMethodIR.params and SpecCallIR.pom_var_args
+        _method_params_map: dict[str, list[str]] = {}
+        for _m in methods:
+            _seen_p: list[str] = list(_m.params)
+            for _st in _m.steps:
+                if _st.input_param_name and _st.input_param_name not in _seen_p:
+                    _seen_p.append(_st.input_param_name)
+            _m.params = _seen_p
+            _method_params_map[_m.method_name] = _seen_p
+
+        # Generalize any locator in final_locators that hardcoded a one-time exploration literal
+        for _tloc in final_locators:
+            if _tloc.value:
+                for _obs_lit, _vn in _value_to_var.items():
+                    if len(_obs_lit) >= 4 and _obs_lit in _tloc.value:
+                        _tpos = _tloc.value.find(_obs_lit)
+                        _tpref = re.escape(_tloc.value[:_tpos])
+                        _tsuff = re.escape(_tloc.value[_tpos + len(_obs_lit):])
+                        _tloc.match_mode = MatchMode.REGEX
+                        _tloc.value = f"^{_tpref}\\S+{_tsuff}$"
+                        _tloc.regex_flags = "i"
+                        _tloc.exact = None
+                        break
+
+        for _call in filtered_spec_flow:
+            if _call.step_type == "pom_call" and _call.pom_method:
+                _mp = _method_params_map.get(_call.pom_method, [])
+                if _mp:
+                    _call.pom_args = [""] * len(_mp)
+                    _call.pom_var_args = list(_mp)
+            elif _call.step_type == "assertion" and _call.assertion:
+                _a = _call.assertion
+                _ev = _a.expected_value or ""
+                if _ev and not _a.expected_var_name:
+                    for _obs_lit, _vn in _value_to_var.items():
+                        if _ev == _obs_lit or (len(_obs_lit) >= 4 and _obs_lit in _ev):
+                            _pos = _ev.find(_obs_lit)
+                            _pref = _ev[:_pos]
+                            _suff = _ev[_pos + len(_obs_lit):]
+                            _a.expected_var_name = _vn
+                            _a.expected_prefix = _pref or None
+                            _a.expected_suffix = _suff or None
+                            _a.expected_value = None
+                            if _obs_lit in (_a.description or ""):
+                                _a.description = _a.description.replace(_obs_lit, f"${{{_vn}}}")
+                            if _a.checkpoint:
+                                if _a.checkpoint.expected_value and _obs_lit in _a.checkpoint.expected_value:
+                                    _a.checkpoint.expected_value = _a.checkpoint.expected_value.replace(_obs_lit, f"${{{_vn}}}")
+                                if _obs_lit in (_a.checkpoint.expected_state or ""):
+                                    _a.checkpoint.expected_state = _a.checkpoint.expected_state.replace(_obs_lit, f"${{{_vn}}}")
+                            # Generalize target locator if it hardcoded the one-time exploration literal
+                            if _a.target_property and _a.target_property in _final_loc_by_prop:
+                                _tloc = _final_loc_by_prop[_a.target_property]
+                                if _tloc.value and _obs_lit in _tloc.value:
+                                    _tpos = _tloc.value.find(_obs_lit)
+                                    _tpref = re.escape(_tloc.value[:_tpos])
+                                    _tsuff = re.escape(_tloc.value[_tpos + len(_obs_lit):])
+                                    _tloc.match_mode = MatchMode.REGEX
+                                    _tloc.value = f"^{_tpref}\\S+{_tsuff}$"
+                                    _tloc.regex_flags = "i"
+                                    _tloc.exact = None
+                            break
+
     return TestPlanIR(
         module_name=clean_module,
         pom_class_name=pom_class,
         pom_instance_name=pom_instance,
         test_title=clean_title,
         base_url_fallback=base_url,
+        runtime_vars=runtime_vars,
         locators=final_locators,
         methods=methods,
         spec_flow=filtered_spec_flow,
@@ -3807,6 +4046,31 @@ def build_locator_chain_ir(
       5. Fall back to trace-recorded observed_index ONLY if still ambiguous inside the same container.
 
     """
+
+    # v1.2 Step 1: Authoritative live captured_locator fast path (verified count() === 1 at capture time)
+    _cap_ver_raw = target.get("captured_locator_verified")
+    _cap_ver = _cap_ver_raw is True or (isinstance(_cap_ver_raw, str) and _cap_ver_raw.strip().lower() == "true")
+    _cap_cnt_raw = target.get("captured_locator_count")
+    _cap_cnt = (
+        _cap_cnt_raw
+        if (isinstance(_cap_cnt_raw, int) and not isinstance(_cap_cnt_raw, bool))
+        else (int(_cap_cnt_raw.strip()) if isinstance(_cap_cnt_raw, str) and _cap_cnt_raw.strip().isdigit() else None)
+    )
+    if (
+        _cap_ver
+        and _cap_cnt == 1
+        and isinstance(target.get("captured_locator"), str)
+        and target["captured_locator"].strip()
+    ):
+        from utils.locator_parser import parse_raw_locator_expr, parsed_to_locator_chain_ir, strip_trailing_index
+
+        _parsed_live = parse_raw_locator_expr(target["captured_locator"].strip())
+        if _parsed_live is not None and not _parsed_live.is_naked_interactive_role:
+            return parsed_to_locator_chain_ir(
+                strip_trailing_index(_parsed_live),
+                property_name,
+                locator_source="live_captured",
+            )
 
     raw_frame_entries = target.get("frames") or target.get("frame_chain") or []
     frames: list[FrameSelectorIR] = []

@@ -13,41 +13,47 @@ const stateMatchers = new Set([
   'toHaveLength',
 ]);
 
-function isConstant(node, seen = new Set()) {
+function isConstant(node, seen = new Set(), depth = 0) {
   if (!node) return true;
   if ([SyntaxKind.StringLiteral, SyntaxKind.NumericLiteral, SyntaxKind.TrueKeyword,
        SyntaxKind.FalseKeyword, SyntaxKind.NullKeyword, SyntaxKind.RegularExpressionLiteral,
        SyntaxKind.NoSubstitutionTemplateLiteral].includes(node.getKind())) return true;
+  if (node.isKind(SyntaxKind.TemplateExpression)) {
+    return node.getTemplateSpans().every(span => isConstant(span.getExpression(), seen, depth + 1));
+  }
   if (node.isKind(SyntaxKind.Identifier)) {
     if (node.getText() === 'undefined') return true;
-    if (seen.has(node.getText())) return false;
+    if (depth >= 4 || seen.has(node.getText())) return false;
     const declaration = node.getSymbol()?.getValueDeclaration();
     if (declaration?.isKind(SyntaxKind.VariableDeclaration)) {
       if (!declaration.getInitializer()) return false;
-      return isConstant(declaration.getInitializer(), new Set([...seen, node.getText()]));
+      return isConstant(declaration.getInitializer(), new Set([...seen, node.getText()]), depth + 1);
     }
     return false;
   }
   if (node.isKind(SyntaxKind.ParenthesizedExpression) || node.isKind(SyntaxKind.AsExpression)
       || node.isKind(SyntaxKind.NonNullExpression) || node.isKind(SyntaxKind.PrefixUnaryExpression)
       || node.isKind(SyntaxKind.AwaitExpression))
-    return isConstant(node.getExpression?.() ?? node.getOperand(), seen);
+    return isConstant(node.getExpression?.() ?? node.getOperand(), seen, depth);
   if (node.isKind(SyntaxKind.BinaryExpression))
-    return isConstant(node.getLeft(), seen) && isConstant(node.getRight(), seen);
-  if (node.isKind(SyntaxKind.ArrayLiteralExpression)) return node.getElements().every(n => isConstant(n, seen));
+    return isConstant(node.getLeft(), seen, depth) && isConstant(node.getRight(), seen, depth);
+  if (node.isKind(SyntaxKind.ArrayLiteralExpression)) return node.getElements().every(n => isConstant(n, seen, depth));
   if (node.isKind(SyntaxKind.ObjectLiteralExpression))
-    return node.getProperties().every(n => n.isKind(SyntaxKind.PropertyAssignment) && isConstant(n.getInitializer(), seen));
-  if (node.isKind(SyntaxKind.PropertyAccessExpression)) return isConstant(node.getExpression(), seen);
+    return node.getProperties().every(n => n.isKind(SyntaxKind.PropertyAssignment) && isConstant(n.getInitializer(), seen, depth));
+  if (node.isKind(SyntaxKind.PropertyAccessExpression)) return isConstant(node.getExpression(), seen, depth);
   if (node.isKind(SyntaxKind.CallExpression)) {
     const expression = node.getExpression();
     if (expression.isKind(SyntaxKind.Identifier)
         && ['Number', 'parseFloat', 'parseInt'].includes(expression.getText())
         && !expression.getSymbol()?.getDeclarations().some(declaration =>
           declaration.getSourceFile() === node.getSourceFile()))
-      return node.getArguments().every(n => isConstant(n, seen));
-    // Pure operations on constant values still do not inspect the application.
-    if (expression.isKind(SyntaxKind.PropertyAccessExpression))
-      return isConstant(expression.getExpression(), seen) && node.getArguments().every(n => isConstant(n, seen));
+      return node.getArguments().every(n => isConstant(n, seen, depth));
+    // Pure runtime generators (Date.now(), Math.random()) do not observe DOM/application state.
+    if (expression.isKind(SyntaxKind.PropertyAccessExpression)) {
+      const targetText = expression.getText();
+      if (targetText === 'Date.now' || targetText === 'Math.random') return true;
+      return isConstant(expression.getExpression(), seen, depth) && node.getArguments().every(n => isConstant(n, seen, depth));
+    }
     return true; // Unrecognized free function results require explicit future support.
   }
   return false;

@@ -753,7 +753,17 @@ class AstValidator {
 
         // 2. Hardcoded test emails
         if (HARDCODED_EMAIL_REGEX.test(text)) {
-          if (isExemptLocatorQuery(node) || isEnvFallback || parentText.includes('TEST_EMAIL')) {
+          const isDynamicTemplateEmail =
+            node.isKind(SyntaxKind.TemplateExpression) &&
+            node.getTemplateSpans().some(span => {
+              const e = span.getExpression();
+              return !(
+                e.isKind(SyntaxKind.StringLiteral) ||
+                e.isKind(SyntaxKind.NoSubstitutionTemplateLiteral) ||
+                e.isKind(SyntaxKind.NumericLiteral)
+              );
+            });
+          if (isExemptLocatorQuery(node) || isEnvFallback || parentText.includes('TEST_EMAIL') || isDynamicTemplateEmail) {
             continue;
           }
           this.addViolation(
@@ -1065,8 +1075,7 @@ class AstValidator {
           const stmtText = stmt ? stmt.getText() : call.getText();
           const hasContainerAnchor = /\.filter\(\s*\{\s*hasText:/.test(stmtText) ||
                                      (expr.isKind(SyntaxKind.PropertyAccessExpression) &&
-                                      !['page', 'this.page', 'this.root', 'this'].includes(expr.getExpression().getText())) ||
-                                     (['combobox', 'spinbutton', 'slider'].includes(roleLower) && /\.nth\(|\.first\(/.test(stmtText));
+                                      !['page', 'this.page', 'this.root', 'this'].includes(expr.getExpression().getText()));
           if (!hasContainerAnchor) {
             this.addViolation(
               13,

@@ -88,7 +88,7 @@ _OUTCOME_ASSERTION_MATCHERS = {
     "toHaveCount", "toHaveValue", "toHaveValues", "toHaveText", "toContainText",
     "toHaveAttribute", "toBeChecked", "toEqual", "toStrictEqual", "toBeCloseTo",
     "toBeGreaterThan", "toBeGreaterThanOrEqual", "toBeLessThan", "toBeLessThanOrEqual",
-    "toContain", "toMatchObject", "toBe", "toHaveLength", "toBeVisible", "toBeHidden",
+    "toContain", "toMatch", "toMatchObject", "toBe", "toHaveLength", "toBeVisible", "toBeHidden",
 }
 
 

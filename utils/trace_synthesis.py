@@ -123,7 +123,15 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
         matched = None
         if ref_val.startswith(("iframe:", "shadow:", "cursor:")):
             target = {"role": record.target.get("role"), "name": record.target.get("name"), "ref": ref_val}
-            for k in ("frame_path", "frame_index", "iframe_id", "playwright_locator"):
+            for k in (
+                "frame_path",
+                "frame_index",
+                "iframe_id",
+                "playwright_locator",
+                "captured_locator",
+                "captured_locator_count",
+                "captured_locator_verified",
+            ):
                 if record.target.get(k) is not None:
                     target[k] = record.target.get(k)
             target["observed_count"] = 1
@@ -149,6 +157,17 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
             target = {"role": matched[0].role, "name": resolved_name}
         if record.target.get("playwright_locator"):
             target["playwright_locator"] = record.target["playwright_locator"]
+        if record.target.get("captured_locator"):
+            target["captured_locator"] = str(record.target["captured_locator"])
+        if "captured_locator_verified" in record.target and record.target["captured_locator_verified"] is not None:
+            _v = record.target["captured_locator_verified"]
+            target["captured_locator_verified"] = _v is True or str(_v).strip().lower() == "true"
+        if "captured_locator_count" in record.target and record.target["captured_locator_count"] is not None:
+            _c = record.target["captured_locator_count"]
+            if isinstance(_c, int) and not isinstance(_c, bool):
+                target["captured_locator_count"] = _c
+            elif isinstance(_c, str) and _c.strip().isdigit():
+                target["captured_locator_count"] = int(_c.strip())
         if record.target.get("container_anchor_text"):
             target["container_anchor_text"] = record.target["container_anchor_text"]
         if record.target.get('interactive_text') == 'True':
@@ -173,22 +192,26 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 m_f = re.match(r"^(f\d+)e\d+$", str(getattr(n, "ref", "") or ""))
                 return (tuple(chain), m_f.group(1) if m_f else "")
 
-            target_frame_scope = _node_frame_scope(matched[0])
-            if target["name"]:
-                peers = [
-                    node for node in before
-                    if node.role == matched[0].role
-                    and node.effective_name == matched[0].effective_name
-                    and _node_frame_scope(node) == target_frame_scope
-                ]
+            if target.get("captured_locator_verified") is True and target.get("captured_locator_count") == 1:
+                target["observed_count"] = 1
+                target["observed_index"] = 0
             else:
-                peers = [
-                    node for node in before
-                    if node.role == matched[0].role
-                    and _node_frame_scope(node) == target_frame_scope
-                ]
-            target["observed_count"] = len(peers)
-            target["observed_index"] = peers.index(matched[0])
+                target_frame_scope = _node_frame_scope(matched[0])
+                if target["name"]:
+                    peers = [
+                        node for node in before
+                        if node.role == matched[0].role
+                        and node.effective_name == matched[0].effective_name
+                        and _node_frame_scope(node) == target_frame_scope
+                    ]
+                else:
+                    peers = [
+                        node for node in before
+                        if node.role == matched[0].role
+                        and _node_frame_scope(node) == target_frame_scope
+                    ]
+                target["observed_count"] = len(peers)
+                target["observed_index"] = peers.index(matched[0])
             if matched[0].parent and matched[0].parent.name:
                 target["parent"] = {"role": matched[0].parent.role, "name": matched[0].parent.name}
             parent_container = find_parent_role(matched[0])

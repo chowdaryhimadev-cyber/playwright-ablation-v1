@@ -20,7 +20,8 @@ _CONTAINER_ROLES = frozenset({"table", "grid", "list", "listitem", "row", "regio
 _MILESTONE_ACTION_VERB_RE = re.compile(
     r"\b(?:create|add|type|enter|fill|search|mark|complete|check|uncheck|toggle|"
     r"filter|sort|hover|reveal|delete|remove|select|choose|click|open|navigate|"
-    r"proceed|checkout|submit|log\s*in|sign\s*in|update|edit|save|close|dismiss)\b",
+    r"proceed|checkout|submit|log\s*in|sign\s*in|update|edit|save|close|dismiss|"
+    r"trigger|accept)\b",
     re.I,
 )
 _MILESTONE_PURE_VERIFY_RE = re.compile(r"^\s*(?:and\s+)?(?:verify|confirm|ensure|assert)\b", re.I)
@@ -146,6 +147,7 @@ class MilestoneTracker:
         dialog_events: Optional[list[dict[str, Any]]] = None,
         before_input_values: Optional[dict[str, str]] = None,
         after_input_values: Optional[dict[str, str]] = None,
+        after_validation_messages: Optional[dict[str, str]] = None,
     ) -> str:
         from agents.explorer_v2.perception import diff_control_states
 
@@ -262,8 +264,54 @@ class MilestoneTracker:
         if m.kind == "submit":
             if action not in ("click", "type"):
                 return ""
+            # Mandatory Fix 1: fail-closed guard on inline/HTML5 validation errors MUST run before token_hit
+            if after_validation_messages and not url_changed:
+                return ""
             if (url_changed or fp_changed) and (token_hit or url_changed):
                 return f"submitted via {target.get('name', action)!r} -> {after_url}"
+            if fp_changed and not after_validation_messages:
+                is_submit_ctrl = (
+                    (tgt_role == "button" or action == "type")
+                    and bool(
+                        re.search(
+                            r"\b(?:register|submit|save|create|sign\s*up|confirm|continue|apply|send|place\s+order|complete|log\s*in|sign\s*in)\b",
+                            tgt_name,
+                            re.I,
+                        )
+                    )
+                )
+                if is_submit_ctrl:
+                    m_bt = re.search(r"-\s*Page Title:\s*(.+)", before_snapshot or "")
+                    m_at = re.search(r"-\s*Page Title:\s*(.+)", after_snapshot or "")
+                    title_changed = bool(
+                        m_bt and m_at and m_bt.group(1).strip() != m_at.group(1).strip()
+                    )
+                    b_tb = sum(
+                        1 for c in before_controls if str(c.get("role") or "").lower() in ("textbox", "searchbox", "spinbutton")
+                    ) or len(re.findall(r"-\s+(?:textbox|searchbox|spinbutton)\b", before_snap_low))
+                    a_tb = sum(
+                        1 for c in after_controls if str(c.get("role") or "").lower() in ("textbox", "searchbox", "spinbutton")
+                    ) or len(re.findall(r"-\s+(?:textbox|searchbox|spinbutton)\b", after_snap_low))
+                    form_cleared = b_tb > 0 and a_tb < b_tb
+                    b_lines = {
+                        _VOLATILE_AX_ATTR_RE.sub("", ln).strip().lower()
+                        for ln in (before_snapshot or "").splitlines()
+                        if ln.strip()
+                    }
+                    new_lines_text = "\n".join(
+                        _VOLATILE_AX_ATTR_RE.sub("", ln).strip()
+                        for ln in (after_snapshot or "").splitlines()
+                        if ln.strip() and _VOLATILE_AX_ATTR_RE.sub("", ln).strip().lower() not in b_lines
+                    )
+                    new_confirm = bool(
+                        re.search(
+                            r"\b(?:created|success(?:ful(?:ly)?)?|welcome|confirmed|thank\s+you|submitted|saved|complete(?:d)?)\b",
+                            new_lines_text,
+                            re.I,
+                        )
+                    )
+                    if title_changed or form_cleared or new_confirm:
+                        return f"same-URL postback completed via {target.get('name', action)!r} -> {after_url}"
             return ""
 
         # generic milestone
@@ -288,6 +336,7 @@ class MilestoneTracker:
         dialog_events: Optional[list[dict[str, Any]]] = None,
         before_input_values: Optional[dict[str, str]] = None,
         after_input_values: Optional[dict[str, str]] = None,
+        after_validation_messages: Optional[dict[str, str]] = None,
     ) -> list[str]:
         """Evaluate pending milestones against observed post-action evidence; returns newly satisfied IDs."""
         newly_satisfied: list[str] = []
@@ -312,6 +361,7 @@ class MilestoneTracker:
                 dialog_events=dialog_events,
                 before_input_values=before_input_values,
                 after_input_values=after_input_values,
+                after_validation_messages=after_validation_messages,
             )
             if ev:
                 m.status = "satisfied"
