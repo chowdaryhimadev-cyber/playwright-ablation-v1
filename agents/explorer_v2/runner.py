@@ -235,10 +235,20 @@ class FlowExplorerV2Runner:
 
                     if decision.action in ("finish", "stop"):
                         pending = milestone_tracker.pending_milestones()
+                        # Mandatory Fix 3: tight post-dialog finish scope on unchanged DOM
+                        post_dialog_verified = bool(
+                            decision.action == "finish"
+                            and all_milestones_satisfied
+                            and not pending
+                            and actions_executed > 0
+                            and handled_dialogs_history
+                            and not state.loading_active
+                            and not state.validation_messages
+                        )
                         unmet_reasons: list[str] = []
                         if state.loading_active:
                             unmet_reasons.append("page still has an active loading indicator; wait for async content before finishing")
-                        if not decision.goal_achieved:
+                        if not decision.goal_achieved and not post_dialog_verified:
                             unmet_reasons.append("goal_achieved is false")
                         for pm in pending:
                             unmet_reasons.append(f"{pm.id}: {pm.clause}")
@@ -252,7 +262,7 @@ class FlowExplorerV2Runner:
                                 "Execute the next pending milestone using the numbered controls."
                             )
                             continue
-                        achieved = bool(decision.goal_achieved and not pending)
+                        achieved = bool((decision.goal_achieved or post_dialog_verified) and not pending)
                         ledger.mark_terminal(
                             "completed",
                             goal_achieved=achieved,
@@ -265,7 +275,7 @@ class FlowExplorerV2Runner:
                                     else decision.reason
                                 )
                             ),
-                            is_request_satisfied=bool(decision.is_request_satisfied and achieved),
+                            is_request_satisfied=bool((decision.is_request_satisfied or post_dialog_verified) and achieved),
                         )
                         break
 
@@ -296,6 +306,18 @@ class FlowExplorerV2Runner:
                             "UNREQUESTED_RELOAD_REJECTED: Do NOT reload a healthy page with active controls; "
                             "if dynamic data/tables are still loading, use action='wait' (with wait_seconds=3.0) "
                             "or interact with the visible controls."
+                        )
+                        continue
+
+                    # Mandatory Fix 2: prevent duplicate explicit handle_dialog when preceding click already auto-handled it
+                    _has_unhandled_dialog = any(not d.get("handled") for d in (state.dialog_events or []))
+                    if decision.action == "handle_dialog" and not _has_unhandled_dialog and handled_dialogs_history:
+                        if decision.memory:
+                            ledger.last_memory = decision.memory
+                        feedback = (
+                            "DIALOG_ALREADY_HANDLED: The native browser dialog was already accepted/dismissed "
+                            "automatically on the previous action. Do NOT call handle_dialog again—if all "
+                            "milestones are satisfied, call action='finish' now."
                         )
                         continue
 
@@ -437,6 +459,7 @@ class FlowExplorerV2Runner:
                                 dialog_events=after_state.dialog_events if bi == len(batch_entries) - 1 else None,
                                 before_input_values=before_inputs,
                                 after_input_values=after_state.input_values,
+                                after_validation_messages=after_state.validation_messages,
                             )
                             actions_executed += 1
                         guards.on_state_transition(before_fp, after_fp)
@@ -695,6 +718,7 @@ class FlowExplorerV2Runner:
                         dialog_events=after_state.dialog_events,
                         before_input_values=before_inputs,
                         after_input_values=after_state.input_values,
+                        after_validation_messages=after_state.validation_messages,
                     )
                     guards.on_state_transition(before_fp, after_fp)
                     if after_fp != before_fp or after_state.url != before_url or dlg_models:
