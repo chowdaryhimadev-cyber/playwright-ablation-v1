@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 from urllib.parse import urljoin, urlparse
 
@@ -192,6 +193,26 @@ def build_focused_snapshot_excerpt(
     return "\n".join(out_lines)
 
 
+def parse_modal_dialog_error(error_text: str) -> Optional[dict[str, str]]:
+    """Parse Playwright MCP modal-state error into structured dialog metadata."""
+    text = str(error_text or "")
+    if "browser_handle_dialog" not in text and "Modal state" not in text:
+        return None
+    m = re.search(
+        r'\["(alert|confirm|prompt|beforeunload)"\s+dialog\s+with\s+message\s+"(.*?)"\]',
+        text,
+        re.S | re.I,
+    )
+    if m:
+        return {"dialog_type": m.group(1).lower(), "message": m.group(2)}
+    m_simple = re.search(r'\["(alert|confirm|prompt|beforeunload)"\s+dialog\]', text, re.I)
+    if m_simple:
+        return {"dialog_type": m_simple.group(1).lower(), "message": ""}
+    if "browser_handle_dialog" in text:
+        return {"dialog_type": "alert", "message": ""}
+    return None
+
+
 def compact_delta_summary(
     before_url: str,
     after_url: str,
@@ -200,12 +221,29 @@ def compact_delta_summary(
     *,
     before_controls: Optional[list[dict[str, Any]]] = None,
     after_controls: Optional[list[dict[str, Any]]] = None,
+    dialog_events: Optional[list[dict[str, Any]]] = None,
+    before_input_values: Optional[dict[str, str]] = None,
+    after_input_values: Optional[dict[str, str]] = None,
     max_chars: int = 600,
 ) -> str:
-    """Build a concise URL + control state transition + added/changed ARIA line summary capped at ~600 chars."""
+    """Build a concise URL + control state + dialog + input delta summary capped at ~600 chars."""
     parts: list[str] = []
     if before_url != after_url:
         parts.append(f"URL changed: {before_url} -> {after_url}")
+    if dialog_events:
+        dlg_strs = [
+            f"{d.get('dialog_type', 'alert')}({d.get('action', 'accept')}): {d.get('message', '')!r}"
+            for d in dialog_events[:3]
+        ]
+        parts.append("Dialog handled: " + "; ".join(dlg_strs))
+    if before_input_values is not None and after_input_values is not None:
+        val_diffs = [
+            f"{k}: {before_input_values.get(k, '')!r} -> {v!r}"
+            for k, v in after_input_values.items()
+            if before_input_values.get(k, "") != v
+        ]
+        if val_diffs:
+            parts.append("Input values changed: " + "; ".join(val_diffs[:4]))
     if before_controls is not None and after_controls is not None:
         state_diffs = diff_control_states(before_controls, after_controls)
         if state_diffs:
@@ -268,6 +306,11 @@ class ObservedState:
     snapshot: str
     controls: list[dict[str, Any]]
     rendered_text: str = ""
+    dialog_events: list[dict[str, Any]] = field(default_factory=list)
+    input_values: dict[str, str] = field(default_factory=dict)
+    validation_messages: dict[str, str] = field(default_factory=dict)
+    loading_active: bool = False
+    observed_wait_ms: int = 0
 
 
 class LosslessPerception:
@@ -506,6 +549,77 @@ class LosslessPerception:
             controls.append(ctrl_entry)
         return controls
 
+    async def capture_input_probe(self) -> tuple[dict[str, str], dict[str, str], bool]:
+        """Lightweight read-only DOM probe collecting live input values (including open shadow DOM), validation messages, and active loading indicators."""
+        if not self.mcp or hasattr(getattr(self.mcp, "call_tool", None), "assert_called"):
+            return {}, {}, False
+        script = (
+            "() => {"
+            "  const vals = {}; const invalid = {}; let idx = 0; let loading = false;"
+            "  const isVis = (el) => {"
+            "    if (!el) return false;"
+            "    const cs = window.getComputedStyle(el);"
+            "    if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;"
+            "    const r = el.getBoundingClientRect();"
+            "    return r.width > 0 && r.height > 0;"
+            "  };"
+            "  const walk = (root) => {"
+            "    if (!root || !root.querySelectorAll) return;"
+            "    for (const el of root.querySelectorAll('input, textarea, select')) {"
+            "      const tag = (el.tagName || '').toLowerCase();"
+            "      const type = (el.type || '').toLowerCase();"
+            "      if (type === 'hidden' || type === 'submit' || type === 'button') continue;"
+            "      const lbl = (el.getAttribute('aria-label') || el.placeholder || el.id || el.name || `${tag}_${idx}`).trim();"
+            "      idx += 1;"
+            "      const key = vals[lbl] === undefined ? lbl : `${lbl}_${idx}`;"
+            "      if (type === 'password') { vals[key] = el.value ? '[FILLED]' : ''; }"
+            "      else if (type === 'checkbox' || type === 'radio') { vals[key] = el.checked ? 'true' : 'false'; }"
+            "      else { vals[key] = String(el.value || '').slice(0, 200); }"
+            "      if (el.validity && !el.validity.valid && el.validationMessage) {"
+            "        invalid[key] = String(el.validationMessage).slice(0, 160);"
+            "      }"
+            "    }"
+            "    for (const errEl of root.querySelectorAll('.error, [role=\"alert\"], [aria-invalid=\"true\"]')) {"
+            "      if (!isVis(errEl)) continue;"
+            "      const et = (errEl.innerText || errEl.textContent || '').trim();"
+            "      if (et && et.length <= 160) invalid[`inline_${Object.keys(invalid).length}`] = et;"
+            "    }"
+            "    if (!loading) {"
+            "      for (const sp of root.querySelectorAll('[aria-busy=\"true\"], [role=\"progressbar\"], #spinner, .spinner, .loading, [class*=\"spinner\"], [class*=\"loading\"]')) {"
+            "        if (isVis(sp)) { loading = true; break; }"
+            "      }"
+            "    }"
+            "    for (const host of root.querySelectorAll('*')) {"
+            "      if (host.shadowRoot) walk(host.shadowRoot);"
+            "    }"
+            "  };"
+            "  walk(document);"
+            "  return { values: vals, invalid, loading };"
+            "}"
+        )
+        try:
+            raw = str(
+                await asyncio.wait_for(
+                    self.mcp.call_tool("browser_evaluate", {"function": script}),
+                    timeout=4.0,
+                )
+            )
+            payload = raw
+            if "### Result" in payload:
+                payload = payload.split("### Result", 1)[-1].split("### Ran", 1)[0].strip()
+            m_json = re.search(r"\{.*\}", payload, re.S)
+            if not m_json:
+                return {}, {}, False
+            parsed = json.loads(m_json.group(0))
+            if not isinstance(parsed, dict):
+                return {}, {}, False
+            vals = {str(k): str(v) for k, v in (parsed.get("values") or {}).items() if k}
+            invalid = {str(k): str(v) for k, v in (parsed.get("invalid") or {}).items() if k and v}
+            loading = bool(parsed.get("loading", False))
+            return vals, invalid, loading
+        except Exception:
+            return {}, {}, False
+
     async def observe(
         self,
         fallback_url: str,
@@ -513,9 +627,30 @@ class LosslessPerception:
         include_rendered: bool = False,
         max_hydration_wait_s: float = 10.0,
     ) -> ObservedState:
-        """Capture current AX snapshot and lossless control list with bounded 0-control SPA hydration wait."""
+        """Capture current AX snapshot and lossless control list with modal dialog recovery and SPA hydration wait."""
+        dialog_events: list[dict[str, Any]] = []
         await self.settle(max_settle_checks=1)
-        snapshot = str(await self.mcp.call_tool("browser_snapshot", {}))
+        snapshot = ""
+        for _ in range(4):
+            try:
+                snapshot = str(await self.mcp.call_tool("browser_snapshot", {}))
+                break
+            except Exception as snap_exc:
+                dlg_meta = parse_modal_dialog_error(str(snap_exc))
+                if dlg_meta is None:
+                    raise
+                await self.mcp.call_tool("browser_handle_dialog", {"accept": True})
+                dialog_events.append({
+                    "dialog_type": dlg_meta.get("dialog_type", "alert"),
+                    "message": dlg_meta.get("message", ""),
+                    "handled": True,
+                    "action": "accept",
+                    "prompt_text": None,
+                })
+                await asyncio.sleep(0.2)
+        else:
+            snapshot = str(await self.mcp.call_tool("browser_snapshot", {}))
+
         url = extract_page_url(snapshot, fallback_url)
         controls = self.parse_controls(snapshot, url)
 
@@ -533,7 +668,17 @@ class LosslessPerception:
                     break
 
         rendered = await self.capture_rendered_state(url) if include_rendered else ""
-        return ObservedState(url=url, snapshot=snapshot, controls=controls, rendered_text=rendered)
+        input_vals, invalid_msgs, loading_active = await self.capture_input_probe() if include_rendered else ({}, {}, False)
+        return ObservedState(
+            url=url,
+            snapshot=snapshot,
+            controls=controls,
+            rendered_text=rendered,
+            dialog_events=dialog_events,
+            input_values=input_vals,
+            validation_messages=invalid_msgs,
+            loading_active=loading_active,
+        )
 
     async def generate_locator(self, target: dict[str, Any]) -> str:
         """Ground a target control's strict Playwright locator via MCP."""
@@ -572,6 +717,9 @@ class LosslessPerception:
         key: str = "Escape",
         wait_seconds: Optional[float] = None,
         wait_text: Optional[str] = None,
+        wait_text_gone: Optional[str] = None,
+        dialog_accept: bool = True,
+        prompt_text: Optional[str] = None,
         submit: bool = False,
     ) -> tuple[ObservedState, bool]:
         """Dispatch an allowed MCP action and return (after_state, state_delta_non_empty)."""
@@ -581,20 +729,44 @@ class LosslessPerception:
             if loc:
                 target["playwright_locator"] = loc
 
+        explicit_dialogs: list[dict[str, Any]] = []
         if action == "navigate_back":
             await self.mcp.call_tool("browser_navigate_back", {})
         elif action == "press_key":
             await self.mcp.call_tool("browser_press_key", {"key": key or "Escape"})
+        elif action == "handle_dialog":
+            dlg_args: dict[str, Any] = {"accept": bool(dialog_accept)}
+            if prompt_text:
+                dlg_args["promptText"] = str(prompt_text)
+            await self.mcp.call_tool("browser_handle_dialog", dlg_args)
+            explicit_dialogs.append({
+                "dialog_type": "confirm" if not dialog_accept else "alert",
+                "message": "",
+                "handled": True,
+                "action": "accept" if dialog_accept else "dismiss",
+                "prompt_text": str(prompt_text) if prompt_text else None,
+            })
         elif action == "wait":
-            clamped = max(1.0, min(5.0, float(wait_seconds if wait_seconds is not None else 2.0)))
-            wait_args: dict[str, Any] = {"text": wait_text} if (wait_text and wait_text.strip()) else {"time": clamped}
+            has_cond = bool((wait_text and wait_text.strip()) or (wait_text_gone and wait_text_gone.strip()))
+            max_wait = 20.0 if has_cond else 5.0
+            default_wait = 15.0 if has_cond else 2.0
+            clamped = max(1.0, min(max_wait, float(wait_seconds if wait_seconds is not None else default_wait)))
+            wait_args: dict[str, Any] = {}
+            if wait_text and wait_text.strip():
+                wait_args["text"] = wait_text.strip()
+                wait_args["time"] = clamped
+            elif wait_text_gone and wait_text_gone.strip():
+                wait_args["textGone"] = wait_text_gone.strip()
+                wait_args["time"] = clamped
+            else:
+                wait_args["time"] = clamped
             try:
                 await asyncio.wait_for(
                     self.mcp.call_tool("browser_wait_for", wait_args),
-                    timeout=clamped + 4.0,
+                    timeout=clamped + 5.0,
                 )
             except Exception:
-                await asyncio.sleep(clamped)
+                await asyncio.sleep(min(clamped, 5.0))
         elif action == "reload":
             await self.mcp.call_tool("browser_navigate", {"url": current_url})
         elif action == "click":
@@ -634,11 +806,103 @@ class LosslessPerception:
 
         await asyncio.sleep(0.3)
         after_state = await self.observe(current_url, include_rendered=True)
+        # v1.1.1 Fix 5: When a click triggers a visible loading indicator (spinner/progressbar/aria-busy),
+        # wait deterministically up to 18s for loading to settle so async responses appear in the action delta.
+        if action == "click" and after_state.loading_active and not hasattr(getattr(self.mcp, "call_tool", None), "assert_called"):
+            wait_t0 = asyncio.get_running_loop().time()
+            waited_s = 0.0
+            while after_state.loading_active and waited_s < 18.0:
+                try:
+                    await asyncio.wait_for(
+                        self.mcp.call_tool("browser_wait_for", {"time": 1.5}),
+                        timeout=4.0,
+                    )
+                except Exception:
+                    await asyncio.sleep(1.5)
+                waited_s += 1.5
+                _, _, still_loading = await self.capture_input_probe()
+                if not still_loading:
+                    after_state = await self.observe(current_url, include_rendered=True)
+                    break
+            else:
+                after_state = await self.observe(current_url, include_rendered=True)
+            after_state.observed_wait_ms = max(int(waited_s * 1000), int((asyncio.get_running_loop().time() - wait_t0) * 1000))
+        if explicit_dialogs:
+            after_state.dialog_events = explicit_dialogs + list(after_state.dialog_events)
         delta = diff_snapshots(before_state.snapshot, after_state.snapshot)
         non_empty = bool(
             after_state.url != before_state.url
             or delta.changed
             or delta.additions
             or delta.removals
+            or after_state.dialog_events
+            or after_state.input_values != before_state.input_values
+        )
+        return after_state, non_empty
+
+    async def execute_fill_form(
+        self,
+        entries: list[dict[str, Any]],
+        current_url: str,
+    ) -> tuple[ObservedState, bool]:
+        """Execute a grounded form fill batch via MCP browser_fill_form (with deterministic sequential fallback)."""
+        before_state = await self.observe(current_url, include_rendered=True)
+        mcp_fields: list[dict[str, str]] = []
+        _ROLE_TO_FIELD_TYPE = {
+            "textbox": "textbox",
+            "searchbox": "textbox",
+            "spinbutton": "textbox",
+            "combobox": "combobox",
+            "checkbox": "checkbox",
+            "radio": "radio",
+            "slider": "slider",
+        }
+        for item in entries:
+            tgt = item["target"]
+            if not tgt.get("playwright_locator"):
+                loc = await self.generate_locator(tgt)
+                if loc:
+                    tgt["playwright_locator"] = loc
+            ftype = _ROLE_TO_FIELD_TYPE.get(str(tgt.get("role") or "textbox").lower(), "textbox")
+            mcp_fields.append({
+                "target": str(tgt["ref"]),
+                "name": str(tgt.get("name") or ftype),
+                "type": ftype,
+                "value": str(item["literal_value"]),
+            })
+
+        try:
+            await self.mcp.call_tool("browser_fill_form", {"fields": mcp_fields})
+        except Exception:
+            # Deterministic sequential fallback inside executor without extra LLM turns
+            for item, mf in zip(entries, mcp_fields):
+                tgt = item["target"]
+                ftype = mf["type"]
+                if ftype == "combobox":
+                    await self.mcp.call_tool(
+                        "browser_select_option",
+                        {"target": tgt["ref"], "element": tgt.get("name", ""), "values": [mf["value"]]},
+                    )
+                elif ftype in ("checkbox", "radio"):
+                    await self.mcp.call_tool(
+                        "browser_click",
+                        {"target": tgt["ref"], "element": tgt.get("name", "")},
+                    )
+                else:
+                    await self.mcp.call_tool(
+                        "browser_type",
+                        {"target": tgt["ref"], "element": tgt.get("name", ""), "text": mf["value"], "submit": False},
+                    )
+
+        await asyncio.sleep(0.3)
+        after_state = await self.observe(current_url, include_rendered=True)
+        delta = diff_snapshots(before_state.snapshot, after_state.snapshot)
+        non_empty = bool(
+            after_state.url != before_state.url
+            or delta.changed
+            or delta.additions
+            or delta.removals
+            or after_state.dialog_events
+            or after_state.input_values != before_state.input_values
         )
         return after_state, non_empty

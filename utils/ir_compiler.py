@@ -1252,6 +1252,11 @@ def compile_trace_to_test_plan_ir(
 
     for act in actions:
 
+        raw_act_type_pre = act.get("action", "click")
+        if isinstance(raw_act_type_pre, dict):
+            raw_act_type_pre = raw_act_type_pre.get("action", "click")
+        act_type_pre = (raw_act_type_pre or "click").strip().lower()
+
         tgt = act.get("target") or {}
         if "_evidence_context" not in tgt:
             tgt["_evidence_context"] = evidence_ctx
@@ -1261,44 +1266,30 @@ def compile_trace_to_test_plan_ir(
         role = (tgt.get("role") or "").strip()
 
         raw_name = (tgt.get("name") or "").strip()
-        if role or raw_name:
-            interacted_targets.add((role.lower(), raw_name.lower()))
-
-        prop_key = f"{role}:{raw_name}:{tgt.get('container_anchor_text', '')}:{tgt.get('playwright_locator', '')}"
-
-
-
-        if prop_key in locator_by_target_key:
-
-            prop_name = locator_by_target_key[prop_key]
-
+        if act_type_pre in ("handle_dialog", "reload", "stop", "navigate"):
+            prop_name = ""
         else:
+            if role or raw_name:
+                interacted_targets.add((role.lower(), raw_name.lower()))
 
-            base_prop = make_property_name(role, raw_name, idx)
+            prop_key = f"{role}:{raw_name}:{tgt.get('container_anchor_text', '')}:{tgt.get('playwright_locator', '')}"
 
-            prop_name = base_prop
+            if prop_key in locator_by_target_key:
+                prop_name = locator_by_target_key[prop_key]
+            else:
+                base_prop = make_property_name(role, raw_name, idx)
+                prop_name = base_prop
+                dup_c = 2
+                while prop_name in used_prop_names:
+                    prop_name = f"{base_prop}{dup_c}"
+                    dup_c += 1
+                used_prop_names.add(prop_name)
+                locator_by_target_key[prop_key] = prop_name
 
-            dup_c = 2
-
-            while prop_name in used_prop_names:
-
-                prop_name = f"{base_prop}{dup_c}"
-
-                dup_c += 1
-
-            used_prop_names.add(prop_name)
-
-            locator_by_target_key[prop_key] = prop_name
-
-
-
-            records = tgt.get("snapshot_role_records") or []
-
-            loc_ir = build_locator_chain_ir(prop_name, tgt, records)
-
-            locators.append(loc_ir)
-
-            idx += 1
+                records = tgt.get("snapshot_role_records") or []
+                loc_ir = build_locator_chain_ir(prop_name, tgt, records)
+                locators.append(loc_ir)
+                idx += 1
 
 
 
@@ -1329,6 +1320,10 @@ def compile_trace_to_test_plan_ir(
             "outcome_ids",
             "_evidence_context",
             "persistence_baseline",
+            "dialog_events",
+            "before_input_values",
+            "after_input_values",
+            "observed_wait_ms",
         }
 
         KNOWN_ACTION_FLAGS = {
@@ -1533,8 +1528,12 @@ def compile_trace_to_test_plan_ir(
     hoisted_action_steps: list[ActionStepIR] = []
     for step in raw_action_steps:
         if step.kind == ActionKind.HANDLE_DIALOG:
-            if hoisted_action_steps and hoisted_action_steps[-1].kind in (ActionKind.CLICK, ActionKind.DBLCLICK):
-                hoisted_action_steps.insert(len(hoisted_action_steps) - 1, step)
+            # Find the triggering click/dblclick immediately preceding any already-hoisted dialog steps
+            insert_at = len(hoisted_action_steps)
+            while insert_at > 0 and hoisted_action_steps[insert_at - 1].kind == ActionKind.HANDLE_DIALOG:
+                insert_at -= 1
+            if insert_at > 0 and hoisted_action_steps[insert_at - 1].kind in (ActionKind.CLICK, ActionKind.DBLCLICK):
+                hoisted_action_steps.insert(insert_at - 1, step)
             else:
                 hoisted_action_steps.append(step)
         else:
@@ -2178,9 +2177,37 @@ def compile_trace_to_test_plan_ir(
                     elif node.landmark_role and node.landmark_role in ("main", "dialog", "navigation", "region", "menu"):
                         container_scope = ContainerScopeIR(role=node.landmark_role, match_mode=MatchMode.NONE)
 
+                    _node_frames: list[FrameSelectorIR] = []
+                    _act_frame_chain = next(
+                        (list(l.frames) for l in reversed(locators) if l.frames),
+                        [],
+                    )
+                    if _act_frame_chain and label:
+                        _, _after_snap_obj = _extract_before_after_snapshots(compact_trace)
+                        _snap_for_frame = str(_after_snap_obj or compact_trace.get("final_snapshot") or (actions[-1].get("after_snapshot") if actions else "") or "")
+                        _iframe_indents: list[int] = []
+                        _found_depth = 0
+                        for _fln in _snap_for_frame.splitlines():
+                            _fstrip = _fln.lstrip()
+                            if not _fstrip:
+                                continue
+                            _findent = len(_fln) - len(_fstrip)
+                            while _iframe_indents and _iframe_indents[-1] >= _findent:
+                                _iframe_indents.pop()
+                            if re.match(r"^-\s*iframe\b", _fstrip, re.I):
+                                _iframe_indents.append(_findent)
+                                continue
+                            if label.lower() in _fstrip.lower():
+                                _found_depth = len(_iframe_indents)
+                                if _found_depth > 0:
+                                    break
+                        if _found_depth > 0:
+                            _node_frames = _act_frame_chain[:_found_depth]
+
                     if custom_regex:
                         loc_ir = LocatorChainIR(
                             property_name=prop_name,
+                            frames=_node_frames,
                             match_mode=MatchMode.REGEX,
                             value=custom_regex,
                             regex_flags="i",
@@ -2192,6 +2219,7 @@ def compile_trace_to_test_plan_ir(
                         if has_shortcut:
                             loc_ir = LocatorChainIR(
                                 property_name=prop_name,
+                                frames=_node_frames,
                                 role=role_clean,
                                 match_mode=MatchMode.REGEX,
                                 value=build_bounded_shortcut_regex(label, is_prefix=is_pref),
@@ -2201,6 +2229,7 @@ def compile_trace_to_test_plan_ir(
                         else:
                             loc_ir = LocatorChainIR(
                                 property_name=prop_name,
+                                frames=_node_frames,
                                 role=role_clean,
                                 match_mode=MatchMode.EXACT,
                                 value=node.name or label,
@@ -2211,6 +2240,7 @@ def compile_trace_to_test_plan_ir(
                             continue
                         loc_ir = LocatorChainIR(
                             property_name=prop_name,
+                            frames=_node_frames,
                             match_mode=MatchMode.TEXT_EXACT,
                             value=label,
                             container=container_scope,
@@ -2273,6 +2303,15 @@ def compile_trace_to_test_plan_ir(
                         assert_expected = None
                         assert_desc = f"Verify {label} is visible"
 
+                    _is_async_explicit = bool(
+                        re.search(r"\b(?:wait|async|asynchronous|ajax|delay|delayed|loading)\b", all_intent, re.I)
+                    )
+                    _max_wait_ms = max((int(a.get("observed_wait_ms") or 0) for a in actions if isinstance(a, dict)), default=0)
+                    _dyn_timeout_ms = (
+                        min(45_000, max(15_000, (int(-(-(_max_wait_ms * 1.5) // 1000)) * 1000) + 5_000))
+                        if _max_wait_ms > 0
+                        else (20_000 if _is_async_explicit else None)
+                    )
                     spec_flow.append(
 
                         SpecCallIR(
@@ -2294,6 +2333,8 @@ def compile_trace_to_test_plan_ir(
                                 expected_value=assert_expected,
 
                                 observed_node_id=node.node_id,
+
+                                timeout_ms=_dyn_timeout_ms if node.in_causal_delta else None,
 
                             ),
 
@@ -2678,11 +2719,167 @@ def compile_trace_to_test_plan_ir(
                     assertion_added = True
                     break
 
-    # Ensure at least one meaningful behavioral DOM assertion exists (TO_HAVE_URL alone is non-behavioral)
+    # Upgrade 4: Input-value delta checkpoints (e.g., open Shadow DOM GUID generator "" -> UUID)
     has_behavioral_assertion = any(
         c.assertion and c.assertion.kind != AssertionKind.TO_HAVE_URL
         for c in spec_flow
     )
+    if not has_behavioral_assertion:
+        _uuid_or_random_re = re.compile(
+            r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,})$",
+            re.I,
+        )
+        for act in reversed(actions):
+            if not isinstance(act, dict):
+                continue
+            b_vals = act.get("before_input_values") or {}
+            a_vals = act.get("after_input_values") or {}
+            if not isinstance(b_vals, dict) or not isinstance(a_vals, dict):
+                continue
+            changed_entry = None
+            for k, new_v in a_vals.items():
+                old_v = str(b_vals.get(k, "") or "")
+                new_s = str(new_v or "").strip()
+                if new_s and new_s != old_v and new_s != "[FILLED]":
+                    changed_entry = (str(k), old_v, new_s)
+                    break
+            if changed_entry:
+                f_key, old_v, new_s = changed_entry
+                # Match existing textbox/input locator or create a semantic textbox locator
+                val_prop = None
+                for loc in locators:
+                    if loc.role in ("textbox", "searchbox", "spinbutton") and (
+                        not loc.value or f_key.lower() in loc.value.lower() or loc.value.lower() in f_key.lower()
+                    ):
+                        val_prop = loc.property_name
+                        break
+                if not val_prop:
+                    val_prop = make_property_name("textbox", f_key or "generated_value", idx)
+                    dup_c = 2
+                    while val_prop in used_prop_names:
+                        val_prop = f"{make_property_name('textbox', f_key or 'generated_value', idx)}{dup_c}"
+                        dup_c += 1
+                    used_prop_names.add(val_prop)
+                    has_main_landmark = bool(
+                        re.search(r"^\s*-\s*main\b", str(final_snap or ""), re.M)
+                    ) if "final_snap" in locals() else False
+                    if not has_main_landmark and actions:
+                        has_main_landmark = bool(
+                            re.search(r"^\s*-\s*main\b", str(actions[-1].get("after_snapshot") or ""), re.M)
+                        )
+                    locators.append(
+                        LocatorChainIR(
+                            property_name=val_prop,
+                            role="textbox",
+                            match_mode=MatchMode.NONE if has_main_landmark else MatchMode.REGEX,
+                            value=None if has_main_landmark else ".*",
+                            nth_index=0,
+                            container=ContainerScopeIR(role="main", match_mode=MatchMode.NONE) if has_main_landmark else None,
+                        )
+                    )
+                    idx += 1
+                is_random = bool(_uuid_or_random_re.match(new_s))
+                val_cp = AssertionCheckpoint(
+                    step_id=f"step_{len(actions)}",
+                    requirement_id="O1",
+                    expected_state=f"Input '{f_key}' value updated from {old_v!r} to non-empty value",
+                    target_node_or_container=val_prop,
+                    assertion_type=AssertionKind.TO_HAVE_VALUE,
+                    expected_value="/.+/" if is_random else new_s,
+                    category=CheckpointCategory.WORKFLOW_OUTCOME,
+                    evidence=f"DOM input probe delta: {f_key}: {old_v!r} -> {new_s!r}",
+                )
+                spec_flow.append(
+                    SpecCallIR(
+                        step_type="assertion",
+                        assertion=AssertionIR(
+                            obligation_id="O1",
+                            provenance=ProvenanceTag.EXPLICIT_INTENT,
+                            description=f"Verify input '{f_key}' has generated value",
+                            kind=AssertionKind.TO_HAVE_VALUE,
+                            target_property=val_prop,
+                            expected_value=None if is_random else new_s,
+                            expected_regex_pattern=".+" if is_random else None,
+                            expected_regex_flags="",
+                            checkpoint=val_cp,
+                        ),
+                    )
+                )
+                has_behavioral_assertion = True
+                break
+
+    # v1.1.2 Fix 3: Ablatable dialog-outcome checkpoint when native JS dialog(s) are the observable workflow outcome
+    if not has_behavioral_assertion:
+        observed_dlg_msgs: list[str] = []
+        for act in actions:
+            if not isinstance(act, dict):
+                continue
+            for d_ev in (act.get("dialog_events") or []):
+                if isinstance(d_ev, dict):
+                    msg = str(d_ev.get("message") or "").strip()
+                    if msg and msg not in observed_dlg_msgs:
+                        observed_dlg_msgs.append(msg)
+        if observed_dlg_msgs or any(s.kind == ActionKind.HANDLE_DIALOG for s in action_steps):
+            target_dlg_msg = observed_dlg_msgs[-1] if observed_dlg_msgs else ""
+            norm_dlg_regex = None
+            if target_dlg_msg:
+                # Normalize volatile tokens (UUIDs, ISO/slash dates, timestamps, numbers/IDs, weekday/month names)
+                _tok_placeholders: list[tuple[str, str]] = []
+
+                def _ph(rx: str) -> str:
+                    tag = chr(ord("A") + (len(_tok_placeholders) % 26)) * 2 + chr(ord("A") + (len(_tok_placeholders) // 26))
+                    key = f"__VRX{tag}__"
+                    _tok_placeholders.append((key, rx))
+                    return key
+
+                _masked = target_dlg_msg
+                _masked = re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", lambda _: _ph(r"[0-9a-f-]+"), _masked, flags=re.I)
+                _masked = re.sub(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b", lambda _: _ph(r"[\d/-]+"), _masked)
+                _masked = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", lambda _: _ph(r"[\d:]+"), _masked)
+                _masked = re.sub(r"\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|January|February|March|April|May|June|July|August|September|October|November|December)\b", lambda _: _ph(r"\w+"), _masked, flags=re.I)
+                _masked = re.sub(r"\d+", lambda _: _ph(r"\d+"), _masked)
+                _escaped = re.escape(_masked)
+                _escaped = re.sub(r"(?:\\\s|\\n|\\r|\\t)+", r"\\s+", _escaped)
+                for _k, _rx in _tok_placeholders:
+                    _escaped = _escaped.replace(re.escape(_k), _rx)
+                norm_dlg_regex = _escaped
+            dlg_cp = AssertionCheckpoint(
+                step_id=f"step_{len(actions)}",
+                requirement_id="O1",
+                expected_state=(
+                    f"Handled native dialog message matching /{norm_dlg_regex}/i"
+                    if norm_dlg_regex
+                    else "Handled native browser dialog"
+                ),
+                target_node_or_container="dialogMessages",
+                assertion_type=AssertionKind.TO_CONTAIN_DIALOG_MESSAGE,
+                expected_value=target_dlg_msg or None,
+                category=CheckpointCategory.WORKFLOW_OUTCOME,
+                evidence=f"Observed native dialog(s): {observed_dlg_msgs[:3]}",
+            )
+            spec_flow.append(
+                SpecCallIR(
+                    step_type="assertion",
+                    assertion=AssertionIR(
+                        obligation_id="O1",
+                        provenance=ProvenanceTag.EXPLICIT_INTENT,
+                        description=(
+                            f"Verify handled dialog message {target_dlg_msg!r}"
+                            if target_dlg_msg
+                            else "Verify native dialog was handled"
+                        ),
+                        kind=AssertionKind.TO_CONTAIN_DIALOG_MESSAGE,
+                        expected_value=target_dlg_msg or None,
+                        expected_regex_pattern=norm_dlg_regex,
+                        expected_regex_flags="i",
+                        checkpoint=dlg_cp,
+                    ),
+                )
+            )
+            has_behavioral_assertion = True
+            assertion_added = True
+
+    # Ensure at least one meaningful behavioral DOM assertion exists (TO_HAVE_URL alone is non-behavioral)
     if locators and not has_behavioral_assertion:
         _substantive_roles = ("heading", "status", "alert", "paragraph", "text", "generic", "link", "cell")
         _act_labels_low = {
@@ -2690,6 +2887,10 @@ def compile_trace_to_test_plan_ir(
             for loc in locators
             if loc.property_name in clicked_props and loc.value
         }
+        _b_url, _a_url = _extract_before_after_urls(compact_trace, base_url)
+        _url_transitioned = bool(
+            _b_url and _a_url and _b_url.rstrip("/") != _a_url.rstrip("/")
+        )
         _best_cand = None
         for pass_delta in (True, False):
             for c in sorted(
@@ -2702,6 +2903,9 @@ def compile_trace_to_test_plan_ir(
                 if pass_delta and not c.in_causal_delta:
                     continue
                 if c.role not in _substantive_roles:
+                    continue
+                # Upgrade 4 + v1.1.1 Fix 5: Ban ALL unchanged pre-action static text/heading nodes on same-URL workflows
+                if not c.in_causal_delta and not _url_transitioned and c.role in ("heading", "paragraph", "text", "generic", "statictext"):
                     continue
                 cand_txt = (c.exact_text or c.name or "").strip()
                 if not cand_txt or not _is_valid_text_assertion_candidate(cand_txt):
@@ -2717,7 +2921,7 @@ def compile_trace_to_test_plan_ir(
 
         if _best_cand:
             c_node, c_txt = _best_cand
-            c_role = c_node.role if c_node.role not in ("text", "generic") else None
+            c_role = c_node.role if c_node.role not in ("text", "generic", "paragraph") else None
             c_prop = make_property_name(c_role or "text", c_txt, idx)
             dup_c = 2
             while c_prop in used_prop_names:
@@ -2727,9 +2931,33 @@ def compile_trace_to_test_plan_ir(
             c_scope = None
             if c_node.landmark_role and c_node.landmark_role in ("main", "dialog", "navigation", "region", "menu"):
                 c_scope = ContainerScopeIR(role=c_node.landmark_role, match_mode=MatchMode.NONE)
+            c_frames: list[FrameSelectorIR] = []
+            _fb_act_frames = next((list(l.frames) for l in reversed(locators) if l.frames), [])
+            if _fb_act_frames and c_txt:
+                _, _fb_after_snap = _extract_before_after_snapshots(compact_trace)
+                _snap_for_fb = str(_fb_after_snap or compact_trace.get("final_snapshot") or (actions[-1].get("after_snapshot") if actions else "") or "")
+                _fb_indents: list[int] = []
+                _fb_depth = 0
+                for _fln in _snap_for_fb.splitlines():
+                    _fstrip = _fln.lstrip()
+                    if not _fstrip:
+                        continue
+                    _findent = len(_fln) - len(_fstrip)
+                    while _fb_indents and _fb_indents[-1] >= _findent:
+                        _fb_indents.pop()
+                    if re.match(r"^-\s*iframe\b", _fstrip, re.I):
+                        _fb_indents.append(_findent)
+                        continue
+                    if c_txt.lower() in _fstrip.lower():
+                        _fb_depth = len(_fb_indents)
+                        if _fb_depth > 0:
+                            break
+                if _fb_depth > 0:
+                    c_frames = _fb_act_frames[:_fb_depth]
             locators.append(
                 LocatorChainIR(
                     property_name=c_prop,
+                    frames=c_frames,
                     role=c_role,
                     match_mode=MatchMode.EXACT if c_role else MatchMode.TEXT_EXACT,
                     value=c_node.name or c_txt if c_role else c_txt,
@@ -2737,6 +2965,15 @@ def compile_trace_to_test_plan_ir(
                 )
             )
             idx += 1
+            _is_async_wait_workflow = bool(
+                re.search(r"\b(?:wait|async|asynchronous|ajax|delay|delayed|loading)\b", all_intent, re.I)
+            )
+            _fb_max_wait_ms = max((int(a.get("observed_wait_ms") or 0) for a in actions if isinstance(a, dict)), default=0)
+            _fb_dyn_timeout_ms = (
+                min(45_000, max(15_000, (int(-(-(_fb_max_wait_ms * 1.5) // 1000)) * 1000) + 5_000))
+                if _fb_max_wait_ms > 0
+                else (20_000 if _is_async_wait_workflow else None)
+            )
             spec_flow.append(
                 SpecCallIR(
                     step_type="assertion",
@@ -2748,6 +2985,7 @@ def compile_trace_to_test_plan_ir(
                         target_property=c_prop,
                         expected_value=c_txt,
                         observed_node_id=c_node.node_id,
+                        timeout_ms=_fb_dyn_timeout_ms if c_node.in_causal_delta else None,
                     ),
                 )
             )
@@ -3080,9 +3318,16 @@ def compile_trace_to_test_plan_ir(
             _act_name = (
                 _act_obj.get("action") if isinstance(_act_obj, dict) else str(_act_obj or "")
             ).strip().lower()
+            _is_type_submit = bool(
+                _raw_act.get("submit")
+                or (_act_obj.get("submit") if isinstance(_act_obj, dict) else False)
+            )
             _consumed = 1
-            if (
+            if _act_name in ("wait_for", "wait", "snapshot", "reload", "navigate"):
+                _consumed = 0
+            elif (
                 _act_name == "type"
+                and _is_type_submit
                 and _step_cursor + 1 < len(action_steps)
                 and action_steps[_step_cursor].kind == ActionKind.FILL
                 and action_steps[_step_cursor + 1].kind == ActionKind.PRESS
@@ -3101,13 +3346,34 @@ def compile_trace_to_test_plan_ir(
             _tgt_name = str(_tgt.get("name") or "").strip()
 
             # 1. Payload creation checkpoint (submitted payload or newly rendered listitem/row, not plain form-field typing)
-            if not _is_auth_trace and _step_slice and _step_slice[0].kind == ActionKind.FILL:
-                _f_val = (_step_slice[0].default_test_value or "").strip()
+            _is_fill_or_submit_press = bool(
+                _step_slice
+                and (
+                    _step_slice[0].kind == ActionKind.FILL
+                    or (
+                        _step_slice[0].kind == ActionKind.PRESS
+                        and _step_end >= 2
+                        and action_steps[_step_end - 2].kind == ActionKind.FILL
+                    )
+                )
+            )
+            if not _is_auth_trace and _is_fill_or_submit_press:
+                _f_val = (
+                    (_step_slice[0].default_test_value or "").strip()
+                    if _step_slice[0].kind == ActionKind.FILL
+                    else (action_steps[_step_end - 2].default_test_value or "").strip()
+                )
                 _submitted_or_rendered = (
                     _consumed == 2
+                    or _step_slice[0].kind == ActionKind.PRESS
                     or bool(re.search(rf"-\s+(?:listitem|row|cell)\b[^\n]*{re.escape(_f_val)}", _a_snap, re.I))
                 )
-                if _submitted_or_rendered and len(_f_val) >= 4 and _f_val.lower() not in _b_snap.lower() and _f_val.lower() in _a_snap.lower():
+                _already_in_b = (
+                    _f_val.lower() in _b_snap.lower()
+                    if _step_slice[0].kind == ActionKind.FILL
+                    else bool(re.search(rf"-\s+(?:listitem|row|cell|text)\b[^\n]*{re.escape(_f_val)}", _b_snap, re.I))
+                )
+                if _submitted_or_rendered and len(_f_val) >= 4 and not _already_in_b and _f_val.lower() in _a_snap.lower():
                     _created_payloads.append(_f_val)
                     _cp_prop = make_property_name("text", f"created {_f_val}", idx)
                     _dup_cp = 2
@@ -3151,28 +3417,49 @@ def compile_trace_to_test_plan_ir(
             if _tgt_role in ("checkbox", "switch", "radio") and _tgt_name:
                 _chk_re = re.compile(rf"-\s+{re.escape(_tgt_role)}\s+\"{re.escape(_tgt_name)}\"[^\n]*\[checked\]", re.I)
                 if not _chk_re.search(_b_snap) and _chk_re.search(_a_snap):
-                    _chk_prop = _step_slice[0].target_property
-                    _interleaved_points.append((
-                        _step_end,
-                        AssertionIR(
-                            obligation_id="O1",
-                            provenance=ProvenanceTag.EXPLICIT_INTENT,
-                            description=f"Verify {_tgt_name!r} is checked",
-                            kind=AssertionKind.TO_BE_CHECKED,
-                            target_property=_chk_prop,
-                            checkpoint=AssertionCheckpoint(
-                                step_id=f"step_{_r_idx + 1}",
-                                requirement_id="O1",
-                                expected_state=f"{_tgt_role} {_tgt_name!r} transitioned to checked=True",
-                                target_node_or_container=f"{_tgt_role}:{_tgt_name}",
-                                assertion_type=AssertionKind.TO_BE_CHECKED,
-                                expected_value="true",
-                                category=CheckpointCategory.STATE_TRANSITION,
-                                evidence=f"{_tgt_role} {_tgt_name!r} gained [checked] in snapshot after step {_r_idx + 1}",
+                    # v1.1.4 Fix 2: Bind strictly to a checkbox/switch/radio locator (never by raw index offset)
+                    _chk_prop = None
+                    _chk_step_end = _step_end
+                    if _step_slice:
+                        _cand_prop = _step_slice[0].target_property
+                        _cand_loc = loc_by_prop.get(_cand_prop)
+                        if _cand_loc is not None and (_cand_loc.role or "").lower() in ("checkbox", "switch", "radio"):
+                            _chk_prop = _cand_prop
+                    if _chk_prop is None:
+                        for _si, _st in enumerate(action_steps):
+                            if _st.kind not in (ActionKind.CLICK, ActionKind.CHECK, ActionKind.UNCHECK):
+                                continue
+                            _sloc = loc_by_prop.get(_st.target_property)
+                            if (
+                                _sloc is not None
+                                and (_sloc.role or "").lower() == _tgt_role
+                                and (not _tgt_name or (_sloc.value or "").strip().lower() == _tgt_name.lower())
+                            ):
+                                _chk_prop = _st.target_property
+                                _chk_step_end = _si + 1
+                                break
+                    if _chk_prop is not None:
+                        _interleaved_points.append((
+                            _chk_step_end,
+                            AssertionIR(
+                                obligation_id="O1",
+                                provenance=ProvenanceTag.EXPLICIT_INTENT,
+                                description=f"Verify {_tgt_name!r} is checked",
+                                kind=AssertionKind.TO_BE_CHECKED,
+                                target_property=_chk_prop,
+                                checkpoint=AssertionCheckpoint(
+                                    step_id=f"step_{_r_idx + 1}",
+                                    requirement_id="O1",
+                                    expected_state=f"{_tgt_role} {_tgt_name!r} transitioned to checked=True",
+                                    target_node_or_container=f"{_tgt_role}:{_tgt_name}",
+                                    assertion_type=AssertionKind.TO_BE_CHECKED,
+                                    expected_value="true",
+                                    category=CheckpointCategory.STATE_TRANSITION,
+                                    evidence=f"{_tgt_role} {_tgt_name!r} gained [checked] in snapshot after step {_r_idx + 1}",
+                                ),
                             ),
-                        ),
-                    ))
-                    continue
+                        ))
+                        continue
 
             # 3. Filter/view transition checkpoint (filtered view preserves matching created item)
             if (
@@ -3742,22 +4029,47 @@ def build_locator_chain_ir(
                 value=label,
                 nth_index=int(target.get("observed_index") or 0) if int(target.get("observed_count") or 1) > 1 else None,
             )
-        landmark = target.get("landmark") or {}
+        # v1.1.3 Fix 3: Prefer nearest unique label-bearing container (e.g., table row with adjacent label cell)
+        container = target.get("container") or {}
         scope = None
-        if isinstance(landmark, dict) and landmark.get("role"):
-            scope = ContainerScopeIR(
-                role=landmark["role"],
-                match_mode=MatchMode.EXACT,
-                name=landmark.get("name") or None,
+        if isinstance(container, dict) and container.get("role") and container.get("anchor"):
+            c_role = str(container["role"]).strip().lower()
+            c_anchor = str(container["anchor"]).strip()
+            if c_role in ("row", "listitem", "region", "group", "article", "dialog") and c_anchor:
+                scope = ContainerScopeIR(
+                    role=c_role,
+                    match_mode=MatchMode.NONE,
+                    has_text=c_anchor,
+                )
+        if scope is None:
+            landmark = target.get("landmark") or {}
+            if isinstance(landmark, dict) and landmark.get("role"):
+                scope = ContainerScopeIR(
+                    role=landmark["role"],
+                    match_mode=MatchMode.EXACT,
+                    name=landmark.get("name") or None,
+                )
+        obs_idx_val = int(target.get("observed_index") or 0)
+        obs_cnt_val = int(target.get("observed_count") or 1)
+        if scope is not None:
+            return LocatorChainIR(
+                property_name=property_name,
+                frames=frames,
+                container=scope,
+                role=role,
+                match_mode=MatchMode.NONE,
+                value=None,
+                nth_index=obs_idx_val if obs_cnt_val > 1 else None,
             )
+        # v1.1.4 Fix 1: Fail closed under AST Rule 13 when an unnamed control lacks a genuine narrow container.
         return LocatorChainIR(
             property_name=property_name,
             frames=frames,
-            container=scope,
+            container=None,
             role=role,
             match_mode=MatchMode.NONE,
             value=None,
-            nth_index=int(target.get("observed_index") or 0) if int(target.get("observed_count") or 1) > 1 else None,
+            nth_index=obs_idx_val if obs_cnt_val > 1 else None,
         )
 
     if not role or role in ("generic", "text") or (not raw_name and not target.get("placeholder") and not target.get("dom_text")):

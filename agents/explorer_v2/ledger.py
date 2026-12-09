@@ -143,6 +143,9 @@ class MilestoneTracker:
         before_fp: StateFingerprint,
         after_fp: StateFingerprint,
         input_text: str = "",
+        dialog_events: Optional[list[dict[str, Any]]] = None,
+        before_input_values: Optional[dict[str, str]] = None,
+        after_input_values: Optional[dict[str, str]] = None,
     ) -> str:
         from agents.explorer_v2.perception import diff_control_states
 
@@ -155,10 +158,25 @@ class MilestoneTracker:
         before_snap_low = (before_snapshot or "").lower()
         after_url_low = (after_url or "").lower()
         quoted_tokens = [q.strip().lower() for q in re.findall(r"""["']([^"'\n]{2,80})["']""", m.clause) if q.strip()]
+        dlg_text = " ".join(str(d.get("message") or "") for d in (dialog_events or [])).strip()
+        dlg_low = dlg_text.lower()
+        input_delta_hit = bool(
+            before_input_values is not None
+            and after_input_values is not None
+            and any(before_input_values.get(k, "") != v for k, v in after_input_values.items())
+        )
         token_hit = any(
-            t in tgt_name or t in tgt_anchor or t in after_url_low
+            t in tgt_name or t in tgt_anchor or t in after_url_low or (dlg_low and t in dlg_low)
             for t in m.expected_tokens
         )
+
+        # Native browser dialog evidence satisfies dialog/submit/create/generic milestones
+        if dialog_events:
+            if m.kind in ("submit", "generic", "input") and (
+                token_hit
+                or any(kw in m.clause.lower() for kw in ("dialog", "alert", "confirm", "accept", "dismiss", "customer", "account", "create", "add", "submit"))
+            ):
+                return f"handled native dialog ({dialog_events[0].get('dialog_type', 'alert')}): {dlg_text[:100]!r}"
 
         if m.kind == "input":
             if action != "type":
@@ -249,7 +267,7 @@ class MilestoneTracker:
             return ""
 
         # generic milestone
-        if fp_changed and (token_hit or len(m.expected_tokens) == 0 or url_changed):
+        if (fp_changed or input_delta_hit) and (token_hit or len(m.expected_tokens) == 0 or url_changed or input_delta_hit):
             return f"{action} on {target.get('name', '')!r} changed page state"
         return ""
 
@@ -267,6 +285,9 @@ class MilestoneTracker:
         before_fp: StateFingerprint,
         after_fp: StateFingerprint,
         input_text: str = "",
+        dialog_events: Optional[list[dict[str, Any]]] = None,
+        before_input_values: Optional[dict[str, str]] = None,
+        after_input_values: Optional[dict[str, str]] = None,
     ) -> list[str]:
         """Evaluate pending milestones against observed post-action evidence; returns newly satisfied IDs."""
         newly_satisfied: list[str] = []
@@ -288,6 +309,9 @@ class MilestoneTracker:
                 before_fp=before_fp,
                 after_fp=after_fp,
                 input_text=input_text,
+                dialog_events=dialog_events,
+                before_input_values=before_input_values,
+                after_input_values=after_input_values,
             )
             if ev:
                 m.status = "satisfied"
@@ -402,6 +426,15 @@ def compute_state_fingerprint(
     )
 
 
+class FormFieldEntry(BaseModel):
+    """Grounded single field entry for batched fill_form execution."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    target_id: int
+    value: str
+
+
 class ExplorerV2Decision(BaseModel):
     """Structured turn decision combining Browser-Use evidence state and Magentic-One ledger."""
 
@@ -413,13 +446,20 @@ class ExplorerV2Decision(BaseModel):
     is_request_satisfied: bool = False
     is_progress_being_made: bool = True
     is_in_loop: bool = False
-    action: Literal["click", "hover", "type", "select", "press_key", "wait", "navigate_back", "reload", "finish", "stop", "gap"]
+    action: Literal[
+        "click", "hover", "type", "select", "fill_form", "handle_dialog",
+        "press_key", "wait", "navigate_back", "reload", "finish", "stop", "gap",
+    ]
     target_id: Optional[int] = None
     text: Optional[str] = None
     option_value: Optional[str] = None
+    fields: Optional[list[FormFieldEntry]] = None
     key: Optional[str] = None
     wait_seconds: Optional[float] = None
     wait_text: Optional[str] = None
+    wait_text_gone: Optional[str] = None
+    dialog_accept: Optional[bool] = None
+    prompt_text: Optional[str] = None
     submit: bool = False
     success: Optional[bool] = None
     reason: str = Field(min_length=1)
@@ -536,7 +576,7 @@ class ProgressLedger:
         stalled = False
         if decision.is_in_loop:
             stalled = True
-        elif executed_action not in ("type", "select"):
+        elif executed_action not in ("type", "select", "fill_form", "handle_dialog"):
             if decision.evaluation_previous_goal == "failed":
                 stalled = True
             elif not effective_changed and executed_action in ("click", "hover", "navigate_back", "reload"):

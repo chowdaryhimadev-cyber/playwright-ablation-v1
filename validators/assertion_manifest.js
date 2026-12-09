@@ -9,7 +9,7 @@ const stateMatchers = new Set([
   'toHaveAttribute', 'toHaveCSS', 'toHaveJSProperty', 'toBeChecked',
   'toBeDisabled', 'toBeEnabled', 'toBeHidden', 'toBeVisible', 'toHaveScreenshot',
   'toBe', 'toBeCloseTo', 'toEqual', 'toStrictEqual', 'toBeGreaterThan', 'toBeGreaterThanOrEqual',
-  'toBeLessThan', 'toBeLessThanOrEqual', 'toContain', 'toMatchObject',
+  'toBeLessThan', 'toBeLessThanOrEqual', 'toContain', 'toContainEqual', 'toMatch', 'toMatchObject',
   'toHaveLength',
 ]);
 

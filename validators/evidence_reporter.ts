@@ -78,22 +78,25 @@ export default class EvidenceReporter implements Reporter {
     const assertions: ExecutionEntry['assertions'] = [];
     const failedActions: ExecutionEntry['failed_actions'] = [];
     let unmatched = 0;
-    const visit = (steps: TestStep[], traceId: string | null = null, pollParent: AssertionEntry | null = null): void => {
+    // Outer expect.poll steps already attested against the manifest. Playwright emits the internal
+    // polling attempts as descendant `expect` steps without a source location, so membership is
+    // decided structurally via TestStep.parent rather than by title or line/column strings.
+    const attestedPolls = new Set<TestStep>();
+    const insideAttestedPoll = (step: TestStep): boolean => {
+      for (let ancestor = step.parent; ancestor; ancestor = ancestor.parent)
+        if (attestedPolls.has(ancestor)) return true;
+      return false;
+    };
+    const visit = (steps: TestStep[], traceId: string | null = null): void => {
       for (const step of steps) {
         const traced = step.category === 'test.step'
           ? /^qa-action:([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/.exec(step.title) : null;
         const currentTrace = traced ? traced[1] : traceId;
-        const pollInternal = step.category === 'expect' && pollParent?.poll && pollParent.await_start
-          && step.location && path.resolve(step.location.file) === file
-          && step.location.line === pollParent.await_start.line && step.location.column === pollParent.await_start.column
-          && step.title === `Expect "${pollParent.matcher}"`;
-        if (pollInternal) {
+        if (step.category === 'expect' && insideAttestedPoll(step)) {
           // Native polling attempts belong to the already-attested outer assertion.
-          // Any further expectations remain independently inspected.
           visit(step.steps, currentTrace);
           continue;
         }
-        let childPoll: AssertionEntry | null = null;
         if (step.category === 'pw:api' && step.error && step.location) {
           const actionFile = path.resolve(step.location.file);
           const sourceHash = this.closures.get(file)?.files[actionFile];
@@ -107,14 +110,14 @@ export default class EvidenceReporter implements Reporter {
           if (matching.length !== 1) unmatched += 1;
           else {
             const assertion = matching[0];
-            if (assertion.poll && step.title === `Expect "poll ${assertion.matcher}"`) childPoll = assertion;
+            if (assertion.poll && step.title === `Expect "poll ${assertion.matcher}"`) attestedPolls.add(step);
             assertions.push({ matcher: assertion.matcher,
               meaningful: assertion.meaningful && assertion.awaited,
               provenance: assertion.provenance, failed: Boolean(step.error),
               line: location!.line, column: location!.column });
           }
         }
-        visit(step.steps, currentTrace, childPoll);
+        visit(step.steps, currentTrace);
       }
     };
     visit(result.steps);

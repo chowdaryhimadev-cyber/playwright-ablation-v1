@@ -60,6 +60,37 @@ _COUPLED_ACTION_TIMEOUT_RE = re.compile(
     r"(?:locator\.(?:click|hover|fill|selectOption|check|press):.*(?:Test timeout of \d+ms exceeded|Timeout \d+ms exceeded)|Test timeout of \d+ms exceeded)",
     re.I,
 )
+_LOCATOR_ACTION_TIMEOUT_RE = re.compile(
+    r"locator\.(?:click|hover|fill|selectOption|check|press|waitFor):.*(?:Test timeout of \d+ms exceeded|Timeout \d+ms exceeded)",
+    re.I,
+)
+_SPEC_EXPECT_TIMEOUT_RE = re.compile(r"timeout\s*:\s*(\d+)")
+
+
+def compute_ablation_test_timeout_ms(spec_code: str) -> int:
+    """Compute Playwright test timeout for ablation with headroom above any spec expect timeout."""
+    max_expect_ms = max(
+        (int(m.group(1)) for m in _SPEC_EXPECT_TIMEOUT_RE.finditer(spec_code or "")),
+        default=0,
+    )
+    return max(45_000, max_expect_ms + 20_000)
+
+
+def classify_ablation_outcome(returncode: int, combined_output: str) -> tuple[str, bool]:
+    """Return (verdict, coupled_action_timeout) distinguishing genuine expect() timeouts from infra/coupled errors."""
+    if returncode == 0:
+        return "SURVIVED", False
+    if _INFRA_ERROR_RE.search(combined_output):
+        return "ERROR", False
+    has_assertion_fail = bool(_ASSERTION_FAIL_RE.search(combined_output))
+    has_locator_action_timeout = bool(_LOCATOR_ACTION_TIMEOUT_RE.search(combined_output))
+    if has_assertion_fail and not has_locator_action_timeout:
+        return "KILLED", False
+    if _COUPLED_ACTION_TIMEOUT_RE.search(combined_output):
+        return "ERROR", True
+    if any(tok in combined_output for tok in ("expect(", "toBe", "toHave", "toContain", "toMatch")):
+        return "KILLED", False
+    return "ERROR", False
 _DEST_URL_REGEX_RE = re.compile(r"toHaveURL\(\s*/((?:\\/|[^/\n])+)/[a-z]*\s*\)")
 _DEST_URL_STR_RE = re.compile(r"toHaveURL\(\s*['\"]([^'\"]+)['\"]\s*\)")
 _ASSERTION_FAIL_RE = re.compile(
@@ -325,11 +356,12 @@ def _execute_single_ablation(
 
         cfg_file = stage_root / "playwright.ablation.config.mjs"
         test_dir_rel = "output/tests" if spec_path.parent.name == "tests" else "."
+        abl_test_timeout_ms = compute_ablation_test_timeout_ms(ablated_spec)
         cfg_file.write_text(
             f"import {{ defineConfig }} from '@playwright/test';\n"
             f"export default defineConfig({{\n"
             f"  testDir: {test_dir_rel!r},\n"
-            f"  timeout: 15000,\n"
+            f"  timeout: {abl_test_timeout_ms},\n"
             f"  use: {{ headless: true }},\n"
             f"}});\n",
             encoding="utf-8",
@@ -350,6 +382,7 @@ def _execute_single_ablation(
             "--reporter=line",
             "--retries=0",
         ]
+        effective_subproc_timeout = max(timeout_seconds, int(abl_test_timeout_ms / 1000) + 30)
         proc = subprocess.run(
             cmd,
             cwd=str(repo_root),
@@ -358,22 +391,14 @@ def _execute_single_ablation(
             encoding="utf-8",
             errors="replace",
             env=env,
-            timeout=timeout_seconds,
+            timeout=effective_subproc_timeout,
         )
         combined_output = (proc.stdout + "\n" + proc.stderr).strip()
         ablated_passed = proc.returncode == 0
         infra_error = (not ablated_passed) and bool(_INFRA_ERROR_RE.search(combined_output))
-        coupled_timeout = (not ablated_passed) and (not infra_error) and bool(_COUPLED_ACTION_TIMEOUT_RE.search(combined_output))
+        verdict, coupled_timeout = classify_ablation_outcome(proc.returncode, combined_output)
         failed_cond = "" if ablated_passed else extract_failed_assertion(combined_output)
-        workflow_failure = bool(
-            (not ablated_passed)
-            and (not infra_error)
-            and (not coupled_timeout)
-            and (
-                bool(failed_cond)
-                or any(tok in combined_output for tok in ("expect(", "toBe", "toHave", "toContain"))
-            )
-        )
+        workflow_failure = verdict == "KILLED"
 
         if infra_error or coupled_timeout:
             return {
@@ -390,7 +415,6 @@ def _execute_single_ablation(
                 "returncode": proc.returncode,
                 "output": f"{'Coupled-action dependency timeout' if coupled_timeout else 'Infrastructure/browser-launch failure'} during ablated run: {combined_output[-1000:]}",
             }
-        verdict = "SURVIVED" if ablated_passed else ("KILLED" if workflow_failure else "ERROR")
         return {
             "verdict": verdict,
             "ablation_mode": mode,

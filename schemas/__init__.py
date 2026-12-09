@@ -81,13 +81,25 @@ class MilestoneState(BaseModel):
     evidence: str = ""
 
 
+class DialogState(BaseModel):
+    """Structured evidence for a native browser dialog (alert/confirm/prompt) handled during exploration."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    dialog_type: Literal["alert", "confirm", "prompt", "beforeunload"] = "alert"
+    message: str = ""
+    handled: bool = True
+    action: Literal["accept", "dismiss"] = "accept"
+    prompt_text: Optional[str] = None
+
+
 class WorkflowActionPlan(BaseModel):
 
     """Model selects an observed control, never executable code or a locator."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    action: Literal["click", "hover", "type", "select", "press_key", "reload", "navigate_back", "stop", "gap"]
+    action: Literal["click", "hover", "type", "select", "press_key", "reload", "navigate_back", "handle_dialog", "stop", "gap"]
 
     observation_mode: Literal["interactive", "read_only"] = "interactive"
 
@@ -108,6 +120,10 @@ class WorkflowActionPlan(BaseModel):
     text: str = ""
 
     key: Optional[str] = None
+
+    dialog_action: Optional[Literal["accept", "dismiss"]] = None
+
+    prompt_text: Optional[str] = None
 
     credential_env: Optional[Literal['TEST_USERNAME', 'TEST_PASSWORD']] = None
 
@@ -176,6 +192,14 @@ class WorkflowActionObservation(BaseModel):
     before_rendered: str = ""
 
     after_rendered: str = ""
+
+    dialog_events: List[DialogState] = Field(default_factory=list)
+
+    before_input_values: Dict[str, str] = Field(default_factory=dict)
+
+    after_input_values: Dict[str, str] = Field(default_factory=dict)
+
+    observed_wait_ms: int = 0
 
 
 

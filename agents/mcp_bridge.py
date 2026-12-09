@@ -310,15 +310,32 @@ class PlaywrightMCPBridge:
             "evaluate": "browser_evaluate",
             "click": "browser_click",
             "type": "browser_type",
+            "handle_dialog": "browser_handle_dialog",
+            "wait_for": "browser_wait_for",
+            "fill_form": "browser_fill_form",
             "storage_state": "browser_storage_state",
             "set_storage_state": "browser_set_storage_state",
         }
         tool_name = tool_aliases.get(tool_name, tool_name)
 
-        # 2. Parameter normalization for browser_click and browser_type
+        # 2. Parameter normalization for browser_click, browser_type, browser_handle_dialog, browser_wait_for
         if tool_name in ["browser_click", "browser_type"]:
             if "selector" in args and "target" not in args:
                 args["target"] = args.pop("selector")
+        elif tool_name == "browser_handle_dialog":
+            args["accept"] = bool(args.get("accept", True))
+            if "prompt_text" in args and "promptText" not in args:
+                pt = args.pop("prompt_text")
+                if pt:
+                    args["promptText"] = str(pt)
+            if args.get("promptText") is None:
+                args.pop("promptText", None)
+        elif tool_name == "browser_wait_for":
+            if "time" in args and args["time"] is not None:
+                args["time"] = max(0.5, min(20.0, float(args["time"])))
+            for k in ("text", "textGone"):
+                if k in args and not (isinstance(args[k], str) and args[k].strip()):
+                    args.pop(k, None)
 
         # 3. Parameter normalization and syntax protection for browser_evaluate
         elif tool_name == "browser_evaluate":
