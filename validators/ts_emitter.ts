@@ -170,11 +170,19 @@ export interface LocatorChainIR {
 
 
 
+    | "test_id"
+
+
+
     | "none";
 
 
 
   value?: string | null;
+
+
+
+  exact?: boolean | null;
 
 
 
@@ -681,7 +689,9 @@ function buildLocatorExpression(loc: LocatorChainIR): string {
 
 
 
-      expr += `.getByRole(${JSON.stringify(loc.role!)}, { name: ${JSON.stringify(loc.value!)}, exact: true })`;
+      expr += loc.exact === false
+        ? `.getByRole(${JSON.stringify(loc.role!)}, { name: ${JSON.stringify(loc.value!)} })`
+        : `.getByRole(${JSON.stringify(loc.role!)}, { name: ${JSON.stringify(loc.value!)}, exact: true })`;
 
 
 
@@ -739,7 +749,9 @@ function buildLocatorExpression(loc: LocatorChainIR): string {
 
 
 
-      expr += `.getByPlaceholder(${JSON.stringify(loc.value!)}, { exact: true })`;
+      expr += loc.exact === false
+        ? `.getByPlaceholder(${JSON.stringify(loc.value!)})`
+        : `.getByPlaceholder(${JSON.stringify(loc.value!)}, { exact: true })`;
 
 
 
@@ -751,7 +763,21 @@ function buildLocatorExpression(loc: LocatorChainIR): string {
 
 
 
-      expr += `.getByLabel(${JSON.stringify(loc.value!)}, { exact: true })`;
+      expr += loc.exact === false
+        ? `.getByLabel(${JSON.stringify(loc.value!)})`
+        : `.getByLabel(${JSON.stringify(loc.value!)}, { exact: true })`;
+
+
+
+      break;
+
+
+
+    case "test_id":
+
+
+
+      expr += `.getByTestId(${JSON.stringify(loc.value!)})`;
 
 
 

@@ -1333,6 +1333,7 @@ def compile_trace_to_test_plan_ir(
             "destination", "destination_target", "to_target", "source", "target_destination",
             "contenteditable", "is_contenteditable",
             "frames", "frame_chain", "frame_path", "frame_index", "iframe_id", "playwright_locator",
+            "captured_locator", "captured_locator_count", "captured_locator_verified",
             "exact_match", "landmark", "snapshot_role_records", "context_index", "observed_index",
             "id", "input_id", "credential_env", "text_source", "shadow_id", "cursor_id",
             "parent_role", "frame_url", "coordinates", "button", "modifiers"
@@ -3807,6 +3808,31 @@ def build_locator_chain_ir(
       5. Fall back to trace-recorded observed_index ONLY if still ambiguous inside the same container.
 
     """
+
+    # v1.2 Step 1: Authoritative live captured_locator fast path (verified count() === 1 at capture time)
+    _cap_ver_raw = target.get("captured_locator_verified")
+    _cap_ver = _cap_ver_raw is True or (isinstance(_cap_ver_raw, str) and _cap_ver_raw.strip().lower() == "true")
+    _cap_cnt_raw = target.get("captured_locator_count")
+    _cap_cnt = (
+        _cap_cnt_raw
+        if (isinstance(_cap_cnt_raw, int) and not isinstance(_cap_cnt_raw, bool))
+        else (int(_cap_cnt_raw.strip()) if isinstance(_cap_cnt_raw, str) and _cap_cnt_raw.strip().isdigit() else None)
+    )
+    if (
+        _cap_ver
+        and _cap_cnt == 1
+        and isinstance(target.get("captured_locator"), str)
+        and target["captured_locator"].strip()
+    ):
+        from utils.locator_parser import parse_raw_locator_expr, parsed_to_locator_chain_ir, strip_trailing_index
+
+        _parsed_live = parse_raw_locator_expr(target["captured_locator"].strip())
+        if _parsed_live is not None and not _parsed_live.is_naked_interactive_role:
+            return parsed_to_locator_chain_ir(
+                strip_trailing_index(_parsed_live),
+                property_name,
+                locator_source="live_captured",
+            )
 
     raw_frame_entries = target.get("frames") or target.get("frame_chain") or []
     frames: list[FrameSelectorIR] = []

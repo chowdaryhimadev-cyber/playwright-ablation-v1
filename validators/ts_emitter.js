@@ -78,7 +78,9 @@ function buildLocatorExpression(loc) {
             expr += `.getByRole(${JSON.stringify(loc.role)})`;
             break;
         case "exact":
-            expr += `.getByRole(${JSON.stringify(loc.role)}, { name: ${JSON.stringify(loc.value)}, exact: true })`;
+            expr += loc.exact === false
+                ? `.getByRole(${JSON.stringify(loc.role)}, { name: ${JSON.stringify(loc.value)} })`
+                : `.getByRole(${JSON.stringify(loc.role)}, { name: ${JSON.stringify(loc.value)}, exact: true })`;
             break;
         case "anchored_badge_regex":
             expr += `.getByRole(${JSON.stringify(loc.role)}, { name: ${buildAnchoredBadgeRegexLiteral(loc.value)} })`;
@@ -98,10 +100,17 @@ function buildLocatorExpression(loc) {
             expr += `.getByText(${JSON.stringify(loc.value)})`;
             break;
         case "placeholder_exact":
-            expr += `.getByPlaceholder(${JSON.stringify(loc.value)}, { exact: true })`;
+            expr += loc.exact === false
+                ? `.getByPlaceholder(${JSON.stringify(loc.value)})`
+                : `.getByPlaceholder(${JSON.stringify(loc.value)}, { exact: true })`;
             break;
         case "label_exact":
-            expr += `.getByLabel(${JSON.stringify(loc.value)}, { exact: true })`;
+            expr += loc.exact === false
+                ? `.getByLabel(${JSON.stringify(loc.value)})`
+                : `.getByLabel(${JSON.stringify(loc.value)}, { exact: true })`;
+            break;
+        case "test_id":
+            expr += `.getByTestId(${JSON.stringify(loc.value)})`;
             break;
     }
     if (typeof loc.nth_index === "number") {

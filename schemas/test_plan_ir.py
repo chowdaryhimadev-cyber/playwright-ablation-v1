@@ -53,6 +53,7 @@ class MatchMode(str, Enum):
     TEXT_SUBSTRING = "text_substring"            # getByText('...', { exact: false })
     PLACEHOLDER_EXACT = "placeholder_exact"      # getByPlaceholder('...', { exact: true })
     LABEL_EXACT = "label_exact"                  # getByLabel('...', { exact: true })
+    TEST_ID = "test_id"                          # getByTestId('...')
     NONE = "none"                                # getByRole(role) — ONLY valid inside a ContainerScopeIR
 
 
@@ -107,11 +108,13 @@ class LocatorChainIR(BaseModel):
     role: Optional[str] = None
     match_mode: MatchMode = MatchMode.EXACT
     value: Optional[str] = None
+    exact: Optional[bool] = None
     regex_flags: str = "i"
     nth_index: Optional[int] = Field(default=None, ge=0)
     is_collection_container: bool = False
     is_zero_box_wrapper: bool = False
     collection_item_role: Optional[Literal["listitem", "row", "treeitem", "gridcell"]] = None
+    locator_source: Literal["live_captured", "offline_fallback"] = "offline_fallback"
 
     @model_validator(mode="after")
     def enforce_locator_invariants(self) -> LocatorChainIR:
@@ -130,6 +133,7 @@ class LocatorChainIR(BaseModel):
             MatchMode.TEXT_SUBSTRING,
             MatchMode.PLACEHOLDER_EXACT,
             MatchMode.LABEL_EXACT,
+            MatchMode.TEST_ID,
         ):
             if not self.value or not self.value.strip():
                 raise ValueError(f"match_mode={self.match_mode.value!r} requires a non-empty value")

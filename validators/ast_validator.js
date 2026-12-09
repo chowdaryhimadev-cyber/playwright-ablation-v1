@@ -1065,8 +1065,7 @@ class AstValidator {
           const stmtText = stmt ? stmt.getText() : call.getText();
           const hasContainerAnchor = /\.filter\(\s*\{\s*hasText:/.test(stmtText) ||
                                      (expr.isKind(SyntaxKind.PropertyAccessExpression) &&
-                                      !['page', 'this.page', 'this.root', 'this'].includes(expr.getExpression().getText())) ||
-                                     (['combobox', 'spinbutton', 'slider'].includes(roleLower) && /\.nth\(|\.first\(/.test(stmtText));
+                                      !['page', 'this.page', 'this.root', 'this'].includes(expr.getExpression().getText()));
           if (!hasContainerAnchor) {
             this.addViolation(
               13,

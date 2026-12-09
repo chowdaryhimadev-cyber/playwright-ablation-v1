@@ -519,7 +519,7 @@ class LosslessPerception:
             }
             if container_anc and container_anc[1] and container_anc[1].lower() != name.lower():
                 ctrl_entry["container_anchor_text"] = container_anc[1]
-                if obs_cnt > 1:
+                if obs_cnt > 1 or container_anc[0] in ("row", "listitem", "region", "group", "article", "dialog"):
                     ctrl_entry["container"] = {"role": container_anc[0], "anchor": container_anc[1]}
             elif obs_cnt > 1:
                 # Generic card/sibling context hint for duplicate controls inside non-landmark containers
@@ -699,11 +699,107 @@ class LosslessPerception:
             text = text.strip().strip("`").strip()
             if text.startswith("page."):
                 text = text[len("page."):]
-            if text.startswith(("getBy", "locator(")) and len(text) < 240:
+            if text.startswith(("getBy", "locator(", "frameLocator(")) and len(text) < 240:
                 return text
         except Exception:
             pass
         return ""
+
+    async def verify_locator_uniqueness(self, canonical_expr: str) -> Optional[int]:
+        """Verify live Playwright strict-mode count() for a parser-validated canonical locator expression."""
+        if not canonical_expr:
+            return None
+        code = f"async (page) => {{ return await page.{canonical_expr}.count(); }}"
+        try:
+            raw = await asyncio.wait_for(
+                self.mcp.call_tool("browser_run_code_unsafe", {"code": code}),
+                timeout=5.0,
+            )
+            text = str(raw)
+            if "### Result" in text:
+                text = text.split("### Result", 1)[-1].split("### Ran", 1)[0].strip()
+            m_int = re.search(r"-?\d+", text.strip())
+            if m_int:
+                val = int(m_int.group(0))
+                return val if val >= 0 else None
+        except Exception:
+            pass
+        return None
+
+    async def capture_and_verify_locator(self, target: dict[str, Any]) -> bool:
+        """Capture live Playwright locator, strip .first()/.nth(), scope naked interactive roles, and verify count() === 1."""
+        from utils.locator_parser import (
+            attach_narrow_container,
+            parse_raw_locator_expr,
+            serialize_parsed_locator,
+            strip_trailing_index,
+        )
+
+        raw = str(target.get("playwright_locator") or "").strip()
+        if not raw:
+            raw = await self.generate_locator(target)
+            if raw:
+                target["playwright_locator"] = raw
+        if not raw:
+            target["captured_locator_verified"] = False
+            target["captured_locator_count"] = None
+            return False
+
+        parsed = parse_raw_locator_expr(raw)
+        if parsed is None:
+            target["captured_locator_verified"] = False
+            target["captured_locator_count"] = None
+            return False
+
+        # Mandatory Fix 1: always evaluate count() on the un-indexed base locator (no .first()/.nth() illusion)
+        base = strip_trailing_index(parsed)
+
+        c_dict = target.get("container") if isinstance(target.get("container"), dict) else {}
+        c_role = str(c_dict.get("role") or "").strip().lower()
+        c_anchor = str(c_dict.get("anchor") or target.get("container_anchor_text") or "").strip()
+
+        # Mandatory Fix 3: two-step parsing before Rule 13 — scope naked interactive roles to a narrow container live
+        if base.is_naked_interactive_role:
+            scoped = attach_narrow_container(base, c_role, c_anchor) if (c_role and c_anchor) else None
+            if scoped is None:
+                target["captured_locator_verified"] = False
+                target["captured_locator_count"] = None
+                return False
+            canonical = serialize_parsed_locator(scoped, include_index=False)
+            cnt = await self.verify_locator_uniqueness(canonical)
+            if cnt == 1:
+                target["captured_locator"] = canonical
+                target["captured_locator_count"] = 1
+                target["captured_locator_verified"] = True
+                return True
+            target["captured_locator_verified"] = False
+            target["captured_locator_count"] = cnt
+            return False
+
+        # Mandatory Fix 2: canonical serialization (json.dumps + exact-flag parity) before live count() check
+        canonical = serialize_parsed_locator(base, include_index=False)
+        cnt = await self.verify_locator_uniqueness(canonical)
+        if cnt == 1:
+            target["captured_locator"] = canonical
+            target["captured_locator_count"] = 1
+            target["captured_locator_verified"] = True
+            return True
+
+        # If ambiguous (count > 1), attempt a single narrow-container scoping pass while browser is open
+        if cnt is not None and cnt > 1 and c_role and c_anchor:
+            scoped = attach_narrow_container(base, c_role, c_anchor)
+            if scoped is not None:
+                scoped_canonical = serialize_parsed_locator(scoped, include_index=False)
+                scnt = await self.verify_locator_uniqueness(scoped_canonical)
+                if scnt == 1:
+                    target["captured_locator"] = scoped_canonical
+                    target["captured_locator_count"] = 1
+                    target["captured_locator_verified"] = True
+                    return True
+
+        target["captured_locator_verified"] = False
+        target["captured_locator_count"] = cnt
+        return False
 
     async def execute_action(
         self,
@@ -724,10 +820,8 @@ class LosslessPerception:
     ) -> tuple[ObservedState, bool]:
         """Dispatch an allowed MCP action and return (after_state, state_delta_non_empty)."""
         before_state = await self.observe(current_url, include_rendered=True)
-        if action in ("click", "hover", "type", "select") and not target.get("playwright_locator"):
-            loc = await self.generate_locator(target)
-            if loc:
-                target["playwright_locator"] = loc
+        if action in ("click", "hover", "type", "select") and not target.get("captured_locator_verified"):
+            await self.capture_and_verify_locator(target)
 
         explicit_dialogs: list[dict[str, Any]] = []
         if action == "navigate_back":
@@ -859,10 +953,8 @@ class LosslessPerception:
         }
         for item in entries:
             tgt = item["target"]
-            if not tgt.get("playwright_locator"):
-                loc = await self.generate_locator(tgt)
-                if loc:
-                    tgt["playwright_locator"] = loc
+            if not tgt.get("captured_locator_verified"):
+                await self.capture_and_verify_locator(tgt)
             ftype = _ROLE_TO_FIELD_TYPE.get(str(tgt.get("role") or "textbox").lower(), "textbox")
             mcp_fields.append({
                 "target": str(tgt["ref"]),
