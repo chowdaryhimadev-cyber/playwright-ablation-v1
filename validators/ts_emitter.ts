@@ -1479,19 +1479,20 @@ export function emitFromTestPlanIR(
 
   const runtimeVars = ir.runtime_vars || [];
   if (runtimeVars.some((rv) => rv.source === "unique_value")) {
-    specLines.push("const runId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;");
+    specLines.push("const runId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;");
   }
   for (const rv of runtimeVars) {
     if (rv.source === "unique_value") {
       const pref = (rv.prefix || "qa").replace(/[^a-zA-Z0-9_-]/g, "") || "qa";
+      const alnumPref = (rv.prefix || "qa").toLowerCase().replace(/[^a-z0-9]/g, "") || "qa";
       if (rv.unique_shape === "email") {
-        specLines.push(`const ${rv.var_name} = \`${pref}_\${runId}@example.test\`;`);
+        specLines.push(`const ${rv.var_name} = \`${alnumPref}\${runId}@example.test\`;`);
       } else if (rv.unique_shape === "slug") {
         specLines.push(`const ${rv.var_name} = \`${pref}-\${runId}\`;`);
       } else if (rv.unique_shape === "text") {
         specLines.push(`const ${rv.var_name} = \`${pref}_item_\${runId}\`;`);
       } else {
-        specLines.push(`const ${rv.var_name} = \`${pref}_user_\${runId}\`;`);
+        specLines.push(`const ${rv.var_name} = \`${alnumPref}user\${runId}\`;`);
       }
     } else if (rv.source === "external_fixture" && rv.env_var) {
       if (rv.required !== false) {

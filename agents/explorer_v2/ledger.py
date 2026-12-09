@@ -498,13 +498,14 @@ class ExplorerV2Decision(BaseModel):
     is_in_loop: bool = False
     action: Literal[
         "click", "hover", "type", "select", "fill_form", "handle_dialog",
-        "press_key", "wait", "navigate_back", "reload", "finish", "stop", "gap",
+        "press_key", "wait", "search_snapshot", "navigate_back", "reload", "finish", "stop", "gap",
     ]
     target_id: Optional[int] = None
     text: Optional[str] = None
     option_value: Optional[str] = None
     fields: Optional[list[FormFieldEntry]] = None
     key: Optional[str] = None
+    search_query: Optional[str] = None
     wait_seconds: Optional[float] = None
     wait_text: Optional[str] = None
     wait_text_gone: Optional[str] = None

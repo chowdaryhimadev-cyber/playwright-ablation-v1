@@ -23,6 +23,7 @@ from agents.explorer_v2.perception import (
     compact_delta_summary,
     extract_input_values,
     is_same_origin,
+    search_snapshot_raw,
 )
 from agents.explorer_v2.tool_guards import ToolGuards
 from schemas import DialogState, WorkflowActionPlan, WorkflowActionObservation
@@ -52,12 +53,13 @@ Return a JSON object matching `ExplorerV2Decision`:
 - `is_request_satisfied`: boolean (true ONLY when every requested outcome is observed)
 - `is_progress_being_made`: boolean (true when advancing toward the goal, false if unchanged/blocked)
 - `is_in_loop`: boolean (true if repeating the same dead-end path)
-- `action`: "click" | "hover" | "type" | "select" | "fill_form" | "handle_dialog" | "press_key" | "wait" | "navigate_back" | "reload" | "stop" | "finish" | "gap"
+- `action`: "click" | "hover" | "type" | "select" | "fill_form" | "handle_dialog" | "press_key" | "wait" | "search_snapshot" | "navigate_back" | "reload" | "stop" | "finish" | "gap"
 - `target_id`: integer ID from `controls` (required for click/hover/type/select; optional for press_key; must NOT have `disabled: true`)
 - `text`: string value for `type` (use exact entry from `input_values` when provided)
 - `option_value`: string value for `select`
 - `fields`: list of `{"target_id": int, "value": str}` for `fill_form` (fill fields only; never include submit buttons)
 - `key`: key name for `press_key` (e.g., "Escape", "Enter", "Tab")
+- `search_query`: keyword to search the full AX snapshot when a needed item/button is missing from `controls` (`action: "search_snapshot"`)
 - `wait_seconds`: float (1.0 to 5.0 for plain wait; up to 20.0 when `wait_text` or `wait_text_gone` is set)
 - `wait_text`: optional text to wait for when `action` is `wait`
 - `wait_text_gone`: optional loading text to wait to disappear when `action` is `wait`
@@ -115,8 +117,8 @@ class FlowExplorerV2Runner:
         is_reg_workflow = bool(re.search(r"\b(?:register|registration|sign\s*up|create\s+(?:an?\s+)?(?:account|user|customer))\b", intent, re.I))
         synthetic_reg_hint = (
             {
-                "username": f"qa_user_{run_hex}",
-                "email": f"qa_user_{run_hex}@example.test",
+                "username": f"qauser{run_hex}",
+                "email": f"qauser{run_hex}@example.test",
                 "password": f"QaPass!{run_hex}",
             }
             if is_reg_workflow
@@ -139,6 +141,13 @@ class FlowExplorerV2Runner:
         feedback = ""
         last_action_delta = ""
         handled_dialogs_history: list[dict[str, str]] = []
+        locked_submit_keys: set[tuple[str, str]] = set()
+        locked_submit_block_counts: dict[tuple[str, str], int] = {}
+        inert_clicks: set[tuple[str, str]] = set()
+        inert_block_counts: dict[tuple[str, str], int] = {}
+        search_counts_by_fp: dict[str, int] = {}
+        promoted_controls_fp: str = ""
+        promoted_controls: list[dict[str, Any]] = []
         is_reload_workflow = bool(re.search(r"\b(?:reload|refresh|persist|persistence)\b", intent, re.I))
         loop_clock = asyncio.get_running_loop()
         loop_start_t = loop_clock.time()
@@ -159,6 +168,18 @@ class FlowExplorerV2Runner:
                     if elapsed_t >= float(timeout_s) and (now_t - last_progress_t > 45.0 or ledger.n_stalls > 0):
                         raise TimeoutError()
                     llm_turns += 1
+                    cur_fp = compute_state_fingerprint(state.url, state.snapshot, state.controls)
+                    if promoted_controls_fp and promoted_controls_fp != cur_fp.digest:
+                        promoted_controls_fp = ""
+                        promoted_controls = []
+                    if promoted_controls:
+                        existing_refs = {str(c.get("ref") or "") for c in state.controls}
+                        for pc in promoted_controls:
+                            if str(pc.get("ref") or "") not in existing_refs:
+                                entry = dict(pc)
+                                entry["id"] = len(state.controls)
+                                state.controls.append(entry)
+                                existing_refs.add(str(pc.get("ref") or ""))
                     delivery_only = actions_executed >= max_actions
                     all_milestones_satisfied = bool(milestone_tracker.milestones) and not milestone_tracker.pending_milestones()
                     exec_history: list[str] = []
@@ -321,6 +342,55 @@ class FlowExplorerV2Runner:
                         )
                         continue
 
+                    if decision.action == "search_snapshot":
+                        q = (decision.search_query or decision.text or "").strip()
+                        s_cnt = search_counts_by_fp.get(cur_fp.digest, 0) + 1
+                        search_counts_by_fp[cur_fp.digest] = s_cnt
+                        if s_cnt >= 3:
+                            ledger.n_stalls += 1
+                            ledger.mark_terminal(
+                                "completed",
+                                goal_achieved=False,
+                                reason=f"search_snapshot limit reached on unchanged state at '{state.url}'.",
+                                is_request_satisfied=False,
+                            )
+                            break
+                        if not q:
+                            feedback = "search_snapshot requires a non-empty `search_query` keyword."
+                            continue
+                        matches = search_snapshot_raw(state.snapshot, q, max_results=12)
+                        if matches:
+                            promoted_controls_fp = cur_fp.digest
+                            existing_refs = {str(c.get("ref") or "") for c in state.controls}
+                            for m in matches:
+                                if m["ref"] and m["ref"] not in existing_refs and m["role"] in ("generic", "button", "link", "menuitem", "tab", "textbox"):
+                                    promoted_controls.append({
+                                        "id": len(state.controls) + len(promoted_controls),
+                                        "ref": m["ref"],
+                                        "role": m["role"] or "generic",
+                                        "name": m["name"] or m["role"] or "control",
+                                        "disabled": False,
+                                        "state": "{}",
+                                        "url": "",
+                                        "observed_count": "1",
+                                        "observed_index": "0",
+                                        "context_count": "1",
+                                        "context_index": "0",
+                                        "field": "{}",
+                                        "credential_context": "False",
+                                    })
+                            summary_lines = [
+                                f"ref={m['ref']} role={m['role']} name={m['name']!r} ({m['parent_context']})"
+                                for m in matches[:8]
+                            ]
+                            feedback = (
+                                f"SEARCH_SNAPSHOT_RESULTS for {q!r}: " + "; ".join(summary_lines)
+                                + ". Matching clickable items have been added to `controls` for this page state."
+                            )
+                        else:
+                            feedback = f"SEARCH_SNAPSHOT_RESULTS for {q!r}: no matching nodes found in snapshot."
+                        continue
+
                     if decision.action == "fill_form":
                         raw_fields = list(decision.fields or [])
                         if not raw_fields:
@@ -471,6 +541,11 @@ class FlowExplorerV2Runner:
                                 "action": d_ev.action,
                                 "message": d_ev.message,
                             })
+                        locked_submit_keys.clear()
+                        locked_submit_block_counts.clear()
+                        _norm_fill_url = ToolGuards.normalize_url(state.url)
+                        for _sk in [k for k in guards._attempt_counts if k and k[0] == _norm_fill_url and len(k) > 1 and k[1] == "click"]:
+                            guards._attempt_counts.pop(_sk, None)
                         state = after_state
                         step_msg = ledger.record_step_outcome(
                             decision,
@@ -515,6 +590,47 @@ class FlowExplorerV2Runner:
                         target = dict(state.controls[decision.target_id])
 
                     before_fp = compute_state_fingerprint(state.url, state.snapshot, state.controls)
+                    _tgt_ref = str(target.get("ref") or "")
+                    _norm_cur_url = ToolGuards.normalize_url(state.url)
+
+                    # v1.2.1 Phase 1: Validation-error submit lock
+                    if decision.action == "click" and (_norm_cur_url, _tgt_ref) in locked_submit_keys:
+                        _lkey = (_norm_cur_url, _tgt_ref)
+                        locked_submit_block_counts[_lkey] = locked_submit_block_counts.get(_lkey, 0) + 1
+                        ledger.n_stalls += 1
+                        if locked_submit_block_counts[_lkey] >= 2:
+                            ledger.mark_terminal(
+                                "completed",
+                                goal_achieved=False,
+                                reason=f"Repeated locked submit click on '{target.get('name', '')}' without modifying any form input.",
+                                is_request_satisfied=False,
+                            )
+                            break
+                        feedback = (
+                            f"VALIDATION_ERROR_SUBMIT_LOCKED: Control '{target.get('name', '')}' is locked because the previous "
+                            "submission failed validation. Modify at least one form field before clicking Submit again."
+                        )
+                        continue
+
+                    # v1.2.1 Phase 1: Attempt-1 inert-click guard
+                    if decision.action == "click" and (before_fp.digest, _tgt_ref) in inert_clicks:
+                        _ikey = (before_fp.digest, _tgt_ref)
+                        inert_block_counts[_ikey] = inert_block_counts.get(_ikey, 0) + 1
+                        ledger.n_stalls += 1
+                        if inert_block_counts[_ikey] >= 2:
+                            ledger.mark_terminal(
+                                "completed",
+                                goal_achieved=False,
+                                reason=f"Repeated inert click on '{target.get('name', '')}' with unchanged page state.",
+                                is_request_satisfied=False,
+                            )
+                            break
+                        feedback = (
+                            f"INERT_CLICK_BLOCKED_ON_SAME_STATE: Clicking '{target.get('name', '')}' already produced zero state change "
+                            "on this exact page state. Choose a different control or call action='search_snapshot' with a keyword."
+                        )
+                        continue
+
                     guard = guards.before_tool_call(
                         decision.action,
                         target,
@@ -763,6 +879,16 @@ class FlowExplorerV2Runner:
                             actions_executed += 1
                     state = after_state
 
+                    if decision.action in ("type", "select") or ToolGuards.normalize_url(after_state.url) != _norm_cur_url:
+                        locked_submit_keys.clear()
+                        locked_submit_block_counts.clear()
+                        for _sk in [k for k in guards._attempt_counts if k and k[0] == _norm_cur_url and len(k) > 1 and k[1] == "click"]:
+                            guards._attempt_counts.pop(_sk, None)
+                        _norm_fill_url = ToolGuards.normalize_url(state.url)
+                        for _sk in [k for k in guards._attempt_counts if k and k[0] == _norm_fill_url and len(k) > 1 and k[1] == "click"]:
+                            guards._attempt_counts.pop(_sk, None)
+                        locked_submit_block_counts.clear()
+
                     step_msg = ledger.record_step_outcome(
                         decision,
                         decision.action,
@@ -778,6 +904,35 @@ class FlowExplorerV2Runner:
                             is_request_satisfied=False,
                         )
                         break
+
+                    # v1.2.1 Phase 1: Post-click validation-error lock & Attempt-1 inert-click tracking
+                    if decision.action == "click":
+                        _val_msgs = list((after_state.validation_messages or {}).values())
+                        if not _val_msgs and ToolGuards.normalize_url(after_state.url) == _norm_cur_url:
+                            _b_lines_set = {ln.strip() for ln in (before_snapshot or "").splitlines() if ln.strip()}
+                            for _aln in (after_state.snapshot or "").splitlines():
+                                _ast = _aln.strip()
+                                if _ast and _ast not in _b_lines_set and re.search(r"(?:^-\s*alert\b|invalid\s+username|already\s+exists|must\s+be\s+between|error)", _ast, re.I):
+                                    _val_msgs.append(_ast[:160])
+                        if _val_msgs and ToolGuards.normalize_url(after_state.url) == _norm_cur_url:
+                            locked_submit_keys.add((_norm_cur_url, _tgt_ref))
+                            step_msg = (
+                                f"VALIDATION_ERROR_SUBMIT_LOCKED: Submission failed with error: \"{'; '.join(_val_msgs[:2])}\". "
+                                f"Control '{target.get('name', '')}' is locked until you modify at least one form field."
+                            )
+                        elif (
+                            after_fp == before_fp
+                            and after_state.url == before_url
+                            and not after_state.dialog_events
+                            and not after_state.validation_messages
+                            and _tgt_ref
+                        ):
+                            inert_clicks.add((before_fp.digest, _tgt_ref))
+                            step_msg = (
+                                f"INERT_CLICK_BLOCKED_ON_SAME_STATE: Clicking '{target.get('name', '')}' produced zero state change. "
+                                "Do NOT click it again on this page state—choose another control or call action='search_snapshot'."
+                            )
+
                     if step_msg:
                         feedback = step_msg
 

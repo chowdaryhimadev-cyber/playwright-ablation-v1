@@ -267,6 +267,52 @@ def compact_delta_summary(
     return summary[:max_chars]
 
 
+def search_snapshot_raw(snapshot: str, query: str, max_results: int = 12) -> list[dict[str, str]]:
+    """Search the full unpruned AX snapshot for nodes matching `query` with ref, role, name, and parent context."""
+    q = (query or "").strip().lower()
+    if not q or not snapshot:
+        return []
+    matches: list[dict[str, str]] = []
+    ancestors: list[tuple[int, str]] = []
+    for raw_ln in snapshot.splitlines():
+        if not raw_ln.strip() or raw_ln.lstrip().startswith(("### ", "```", "- Page ")):
+            continue
+        indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+        stripped = raw_ln.strip()
+        while ancestors and ancestors[-1][0] >= indent:
+            ancestors.pop()
+        if q in stripped.lower():
+            m_ref = re.search(r"\[ref=([^\]]+)\]", stripped)
+            if m_ref:
+                m_rn = re.match(r"^-\s+(?:'([^']+)'|([a-zA-Z0-9_-]+))(?:\s+\"([^\"]*)\")?", stripped)
+                role = ""
+                name = ""
+                if m_rn:
+                    if m_rn.group(1):
+                        m_inner = re.match(r"^([a-zA-Z0-9_-]+)\s+\"([^\"]*)\"", m_rn.group(1))
+                        if m_inner:
+                            role, name = m_inner.group(1), m_inner.group(2)
+                    else:
+                        role = m_rn.group(2) or ""
+                        name = m_rn.group(3) or ""
+                if not name and ":" in stripped:
+                    name = stripped.split(":", 1)[-1].strip()[:80]
+                parent_ctx = " > ".join(p[1] for p in ancestors[-2:])
+                matches.append({
+                    "ref": m_ref.group(1).strip(),
+                    "role": role.lower(),
+                    "name": name.strip(),
+                    "line": re.sub(r"\s*\[ref=[^\]]+\]", "", stripped)[:120],
+                    "parent_context": parent_ctx[:120],
+                })
+                if len(matches) >= max_results:
+                    break
+        clean_anc = re.sub(r"\s*\[ref=[^\]]+\]", "", stripped)[:60]
+        if clean_anc:
+            ancestors.append((indent, clean_anc))
+    return matches
+
+
 def extract_input_values(intent: str) -> list[dict[str, Any]]:
     """Extract candidate input values from the workflow intent and test env."""
     from utils.workflow_grounding import numeric_input_goals
@@ -371,11 +417,16 @@ class LosslessPerception:
         from agents.flow_explorer import AXTreeParser
 
         cursor_pointer_refs: set[str] = set()
+        tabindex_refs: set[str] = set()
         for line in (snapshot or "").splitlines():
+            m_ref = re.search(r"\[ref=([^\]]+)\]", line)
+            if not m_ref:
+                continue
+            r_id = m_ref.group(1).strip()
             if "[cursor=pointer]" in line:
-                m_ref = re.search(r"\[ref=([^\]]+)\]", line)
-                if m_ref:
-                    cursor_pointer_refs.add(m_ref.group(1).strip())
+                cursor_pointer_refs.add(r_id)
+            if "[tabindex=" in line:
+                tabindex_refs.add(r_id)
 
         parser = AXTreeParser()
         standard_nodes: list[tuple[Any, str, str, str, bool, str, Optional[tuple[str, str]]]] = []
@@ -462,10 +513,23 @@ class LosslessPerception:
                         else raw_url
                     )
                     standard_nodes.append((node, role, name or role, ref, disabled, resolved_url, container_anc))
-            elif role == "generic" and ref and ref in cursor_pointer_refs and not disabled:
-                g_name = _generic_label(node)
-                if g_name and len(g_name) <= 80 and not _has_interactive_child_with_name(node, g_name):
-                    generic_nodes.append((node, "generic", g_name, ref, False, "", container_anc))
+            elif role == "generic" and ref and not disabled and len(generic_nodes) < 30:
+                explicit_name = _clean_text(
+                    getattr(node, "effective_name", None)
+                    or getattr(node, "name", "")
+                    or attrs.get("aria-label")
+                    or ""
+                )
+                has_interactivity = ref in cursor_pointer_refs or ref in tabindex_refs
+                has_explicit_name = bool(
+                    explicit_name
+                    and 2 <= len(explicit_name) <= 60
+                    and re.search(r"[a-zA-Z]{2,}", explicit_name)
+                )
+                if has_interactivity or has_explicit_name:
+                    g_name = _generic_label(node)
+                    if g_name and len(g_name) <= 80 and not _has_interactive_child_with_name(node, g_name):
+                        generic_nodes.append((node, "generic", g_name, ref, False, "", container_anc))
 
             for child in getattr(node, "children", []) or []:
                 _visit(child, next_anc)
@@ -778,6 +842,25 @@ class LosslessPerception:
                     target["captured_locator_verified"] = False
                     target["captured_locator_count"] = cnt
                     return False
+            # v1.2.1 Refinement 1: Named clickable generic without narrow container -> try getByLabel then getByText live
+            if tgt_role == "generic" and real_name:
+                from utils.ir_compiler import extract_frames_from_playwright_locator
+
+                lead_frames = tuple(extract_frames_from_playwright_locator(raw)) if raw else ()
+                for cand_method in ("getByLabel", "getByText"):
+                    cand_parsed = ParsedLocator(
+                        frames=lead_frames,
+                        method=cand_method,  # type: ignore[arg-type]
+                        value=real_name,
+                        exact=True,
+                    )
+                    canonical = serialize_parsed_locator(cand_parsed, include_index=False)
+                    cnt = await self.verify_locator_uniqueness(canonical)
+                    if cnt == 1:
+                        target["captured_locator"] = canonical
+                        target["captured_locator_count"] = 1
+                        target["captured_locator_verified"] = True
+                        return True
             target["captured_locator_verified"] = False
             target["captured_locator_count"] = None
             return False
