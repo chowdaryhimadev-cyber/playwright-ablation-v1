@@ -729,6 +729,8 @@ class LosslessPerception:
     async def capture_and_verify_locator(self, target: dict[str, Any]) -> bool:
         """Capture live Playwright locator, strip .first()/.nth(), scope naked interactive roles, and verify count() === 1."""
         from utils.locator_parser import (
+            NARROW_SEMANTIC_CONTAINERS,
+            ParsedLocator,
             attach_narrow_container,
             parse_raw_locator_expr,
             serialize_parsed_locator,
@@ -740,23 +742,48 @@ class LosslessPerception:
             raw = await self.generate_locator(target)
             if raw:
                 target["playwright_locator"] = raw
-        if not raw:
-            target["captured_locator_verified"] = False
-            target["captured_locator_count"] = None
-            return False
 
-        parsed = parse_raw_locator_expr(raw)
+        c_dict = target.get("container") if isinstance(target.get("container"), dict) else {}
+        c_role = str(c_dict.get("role") or "").strip().lower()
+        c_anchor = str(c_dict.get("anchor") or target.get("container_anchor_text") or "").strip()
+
+        parsed = parse_raw_locator_expr(raw) if raw else None
         if parsed is None:
+            # v1.2 Polish: When browser_generate_locator returns raw CSS (or empty) for an input
+            # inside a narrow semantic container (e.g. table row with sibling label cell), synthesize
+            # a Rule 13-compliant container-scoped locator and verify count() === 1 live.
+            tgt_role = str(target.get("role") or "").strip().lower()
+            tgt_name = str(target.get("name") or "").strip()
+            real_name = tgt_name if (tgt_name and tgt_name.lower() != tgt_role) else None
+            if tgt_role and c_role in NARROW_SEMANTIC_CONTAINERS and c_anchor:
+                from utils.ir_compiler import extract_frames_from_playwright_locator
+
+                lead_frames = tuple(extract_frames_from_playwright_locator(raw)) if raw else ()
+                synth_base = ParsedLocator(
+                    frames=lead_frames,
+                    method="getByRole",
+                    role=tgt_role,
+                    value=real_name,
+                    exact=bool(real_name),
+                )
+                scoped = attach_narrow_container(synth_base, c_role, c_anchor)
+                if scoped is not None:
+                    canonical = serialize_parsed_locator(scoped, include_index=False)
+                    cnt = await self.verify_locator_uniqueness(canonical)
+                    if cnt == 1:
+                        target["captured_locator"] = canonical
+                        target["captured_locator_count"] = 1
+                        target["captured_locator_verified"] = True
+                        return True
+                    target["captured_locator_verified"] = False
+                    target["captured_locator_count"] = cnt
+                    return False
             target["captured_locator_verified"] = False
             target["captured_locator_count"] = None
             return False
 
         # Mandatory Fix 1: always evaluate count() on the un-indexed base locator (no .first()/.nth() illusion)
         base = strip_trailing_index(parsed)
-
-        c_dict = target.get("container") if isinstance(target.get("container"), dict) else {}
-        c_role = str(c_dict.get("role") or "").strip().lower()
-        c_anchor = str(c_dict.get("anchor") or target.get("container_anchor_text") or "").strip()
 
         # Mandatory Fix 3: two-step parsing before Rule 13 — scope naked interactive roles to a narrow container live
         if base.is_naked_interactive_role:

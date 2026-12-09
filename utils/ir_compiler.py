@@ -1276,12 +1276,16 @@ def compile_trace_to_test_plan_ir(
             if role or raw_name:
                 interacted_targets.add((role.lower(), raw_name.lower()))
 
-            prop_key = f"{role}:{raw_name}:{tgt.get('container_anchor_text', '')}:{tgt.get('playwright_locator', '')}"
+            prop_key = f"{role}:{raw_name}:{tgt.get('container_anchor_text', '')}:{tgt.get('captured_locator', '')}:{tgt.get('playwright_locator', '')}"
 
             if prop_key in locator_by_target_key:
                 prop_name = locator_by_target_key[prop_key]
             else:
-                base_prop = make_property_name(role, raw_name, idx)
+                _c_obj = tgt.get("container") if isinstance(tgt.get("container"), dict) else {}
+                _prop_label = raw_name
+                if not _prop_label or _prop_label.lower() == role.lower():
+                    _prop_label = str(tgt.get("container_anchor_text") or _c_obj.get("anchor") or "").strip()
+                base_prop = make_property_name(role, _prop_label, idx)
                 prop_name = base_prop
                 dup_c = 2
                 while prop_name in used_prop_names:
@@ -2927,8 +2931,16 @@ def compile_trace_to_test_plan_ir(
             has_behavioral_assertion = True
             assertion_added = True
 
-    # Ensure at least one meaningful behavioral DOM assertion exists (TO_HAVE_URL alone is non-behavioral)
-    if locators and not has_behavioral_assertion:
+    # Ensure at least one meaningful EXPLICIT_INTENT O1 behavioral DOM assertion exists (O2 readback must never shadow O1)
+    _has_explicit_o1 = any(
+        c.step_type == "assertion"
+        and c.assertion is not None
+        and c.assertion.obligation_id == "O1"
+        and c.assertion.provenance == ProvenanceTag.EXPLICIT_INTENT
+        for c in spec_flow
+    )
+    _o1_requested = bool(workflow_outcomes)
+    if locators and (not has_behavioral_assertion or (_o1_requested and not _has_explicit_o1)):
         _substantive_roles = ("heading", "status", "alert", "paragraph", "text", "generic", "link", "cell")
         _act_labels_low = {
             (loc.value or "").lower()
@@ -2945,6 +2957,7 @@ def compile_trace_to_test_plan_ir(
                 causal_candidates,
                 key=lambda x: (
                     0 if x.in_causal_delta else 1,
+                    0 if re.search(r"\b(?:welcome|created|success(?:ful(?:ly)?)?|confirmed|thank\s+you)\b", (x.exact_text or x.name or ""), re.I) else 1,
                     0 if x.role in ("heading", "status", "alert") else 1,
                 ),
             ):
