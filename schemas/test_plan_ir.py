@@ -174,6 +174,38 @@ class ActionRole(str, Enum):
     SCAFFOLDING = "scaffolding"
 
 
+class ValueSourceKind(str, Enum):
+    LITERAL = "literal"
+    UNIQUE_VALUE = "unique_value"
+    EXTERNAL_FIXTURE = "external_fixture"
+
+
+class UniqueValueShape(str, Enum):
+    USERNAME = "username"
+    EMAIL = "email"
+    SLUG = "slug"
+    TEXT = "text"
+
+
+class RuntimeVarIR(BaseModel):
+    """Spec-level runtime variable declaration (unique_value or external_fixture)."""
+    var_name: str = Field(..., pattern=r"^[a-z][a-zA-Z0-9]*$")
+    source: Literal["unique_value", "external_fixture"]
+    unique_shape: Optional[UniqueValueShape] = None
+    prefix: str = "qa"
+    env_var: Optional[str] = Field(default=None, pattern=r"^[A-Z][A-Z0-9_]*$")
+    required: bool = True
+    fallback_value: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _validate_runtime_var(self) -> RuntimeVarIR:
+        if self.source == "unique_value" and self.unique_shape is None:
+            self.unique_shape = UniqueValueShape.USERNAME
+        if self.source == "external_fixture" and not self.env_var:
+            raise ValueError("external_fixture RuntimeVarIR requires env_var")
+        return self
+
+
 class ActionStepIR(BaseModel):
     """Single deterministic user action inside a POM method."""
     kind: ActionKind
@@ -187,6 +219,7 @@ class ActionStepIR(BaseModel):
     dialog_prompt_text: Optional[str] = None
     requires_frame_hydration_guard: bool = False
     action_role: ActionRole = ActionRole.BUSINESS_MUTATION
+    value_source: ValueSourceKind = ValueSourceKind.LITERAL
     ablated: bool = False
     route_url: Optional[str] = None
 
@@ -273,6 +306,9 @@ class AssertionIR(BaseModel):
     negated: bool = False
     target_property: Optional[str] = None
     expected_value: Optional[str] = None
+    expected_var_name: Optional[str] = None
+    expected_prefix: Optional[str] = None
+    expected_suffix: Optional[str] = None
     expected_regex_pattern: Optional[str] = None
     expected_regex_flags: str = "i"
     min_count: Optional[int] = Field(default=None, ge=1)
@@ -289,6 +325,7 @@ class SpecCallIR(BaseModel):
     url_path: Optional[str] = None
     pom_method: Optional[str] = None
     pom_args: list[str] = Field(default_factory=list)
+    pom_var_args: list[Optional[str]] = Field(default_factory=list)
     assertion: Optional[AssertionIR] = None
 
 
@@ -300,6 +337,7 @@ class TestPlanIR(BaseModel):
     pom_instance_name: str = Field(..., pattern=r"^[a-z][a-zA-Z0-9]*Page$")
     test_title: str
     base_url_fallback: str = "/"
+    runtime_vars: list[RuntimeVarIR] = Field(default_factory=list)
     locators: list[LocatorChainIR]
     methods: list[PomMethodIR]
     spec_flow: list[SpecCallIR]
@@ -333,16 +371,25 @@ class TestPlanIR(BaseModel):
                     if locator_map[step.destination_property].frames:
                         step.requires_frame_hydration_guard = True
 
+        var_names = {rv.var_name for rv in self.runtime_vars}
+        if len(var_names) != len(self.runtime_vars):
+            raise ValueError("Duplicate var_name entries in TestPlanIR.runtime_vars")
+
         has_assertion = False
         for call in self.spec_flow:
             if call.step_type == "pom_call":
                 if not call.pom_method or call.pom_method not in method_map:
                     raise ValueError(f"Spec calls undefined POM method {call.pom_method!r}")
+                for vn in call.pom_var_args:
+                    if vn is not None and vn not in var_names:
+                        raise ValueError(f"Spec call references undeclared runtime var {vn!r}")
             elif call.step_type == "assertion":
                 has_assertion = True
                 if not call.assertion:
                     raise ValueError("step_type='assertion' requires an AssertionIR payload")
                 a = call.assertion
+                if a.expected_var_name and a.expected_var_name not in var_names:
+                    raise ValueError(f"Assertion {a.obligation_id} references undeclared runtime var {a.expected_var_name!r}")
                 if a.kind not in (AssertionKind.TO_HAVE_URL, AssertionKind.TO_CONTAIN_DIALOG_MESSAGE):
                     if not a.target_property or a.target_property not in locator_map:
                         raise ValueError(f"Assertion {a.obligation_id} references unknown locator {a.target_property!r}")

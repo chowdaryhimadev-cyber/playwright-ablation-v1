@@ -24,8 +24,11 @@ from schemas.test_plan_ir import (
     MatchMode,
     PomMethodIR,
     ProvenanceTag,
+    RuntimeVarIR,
     SpecCallIR,
     TestPlanIR,
+    UniqueValueShape,
+    ValueSourceKind,
 )
 
 
@@ -3756,12 +3759,190 @@ def compile_trace_to_test_plan_ir(
     if not final_locators and deduped_locators:
         final_locators = deduped_locators
 
+    # v1.2 Step 3: Bind typed unique_value & external_fixture runtime variables across module trace
+    _final_loc_by_prop = {l.property_name: l for l in final_locators}
+    _reg_context_haystack = " ".join([
+        all_intent,
+        base_url,
+        str(compact_trace.get("initial_snapshot") or "")[:2000],
+        " ".join(
+            str((a.get("target") or {}).get("name") or "")
+            for a in actions
+            if isinstance(a, dict)
+        ),
+    ])
+    _is_registration_ctx = bool(
+        re.search(
+            r"\b(?:register|sign\s*up|create\s+account|new\s+account|create\s+user|join|enroll)\b",
+            _reg_context_haystack,
+            re.I,
+        )
+    )
+    _EXTERNAL_FIXTURE_PATTERNS = (
+        (r"\b(?:otp|one[- ]time|2fa|mfa|verification\s*code|auth\s*code)\b", "otpCode", "QA_OTP_CODE"),
+        (r"\b(?:api\s*key|secret\s*key|access\s*token)\b", "apiKey", "QA_API_KEY"),
+        (r"\b(?:promo\s*code|coupon(?:\s*code)?|voucher)\b", "promoCode", "QA_PROMO_CODE"),
+    )
+    runtime_vars: list[RuntimeVarIR] = []
+    _used_var_names: set[str] = set()
+    _value_to_var: dict[str, str] = {}
+    _var_source_map: dict[str, ValueSourceKind] = {}
+
+    def _alloc_var_name(base_name: str) -> str:
+        cand = base_name
+        n = 2
+        while cand in _used_var_names:
+            cand = f"{base_name}{n}"
+            n += 1
+        _used_var_names.add(cand)
+        return cand
+
+    for _m in methods:
+        for _st in _m.steps:
+            if _st.kind not in (ActionKind.FILL, ActionKind.PRESS_SEQUENTIALLY):
+                continue
+            _obs_val = (_st.default_test_value or "").strip()
+            if not _obs_val:
+                continue
+            # Mandatory Fix 4: Module-scoped value_to_var reuse across paired fields and multi-step flows
+            if _obs_val in _value_to_var:
+                _existing_vn = _value_to_var[_obs_val]
+                _st.input_param_name = _existing_vn
+                _st.value_source = _var_source_map[_existing_vn]
+                continue
+
+            _loc_obj = _final_loc_by_prop.get(_st.target_property)
+            _field_hint = " ".join([
+                _st.target_property or "",
+                (_loc_obj.value or "") if _loc_obj else "",
+                (_loc_obj.container.has_text or "") if (_loc_obj and _loc_obj.container) else "",
+            ])
+
+            # 1. Check external_fixture (OTP / 2FA / API key / promo code)
+            _ext_matched = False
+            for _pat, _vbase, _env_name in _EXTERNAL_FIXTURE_PATTERNS:
+                if re.search(_pat, _field_hint, re.I):
+                    _vn = _alloc_var_name(_vbase)
+                    runtime_vars.append(
+                        RuntimeVarIR(
+                            var_name=_vn,
+                            source="external_fixture",
+                            env_var=_env_name,
+                            required=True,
+                        )
+                    )
+                    _st.input_param_name = _vn
+                    _st.value_source = ValueSourceKind.EXTERNAL_FIXTURE
+                    _var_source_map[_vn] = ValueSourceKind.EXTERNAL_FIXTURE
+                    if len(_obs_val) >= 4:
+                        _value_to_var[_obs_val] = _vn
+                    _ext_matched = True
+                    break
+            if _ext_matched:
+                continue
+
+            # 2. Check unique_value (strictly registration/creation context + unique identifier field, never login-only or password)
+            if (
+                _is_registration_ctx
+                and _st.action_role != ActionRole.LOGIN_SETUP
+                and not re.search(r"\b(?:pass(?:word|code)?|pwd)\b", _field_hint, re.I)
+                and re.search(r"\b(?:user\s*name|email|e-?mail|handle|login\s*id|slug)\b", _field_hint, re.I)
+            ):
+                if re.search(r"\b(?:email|e-?mail)\b", _field_hint, re.I) or "@" in _obs_val:
+                    _shape = UniqueValueShape.EMAIL
+                    _vbase = "uniqueEmail"
+                elif re.search(r"\bslug\b", _field_hint, re.I):
+                    _shape = UniqueValueShape.SLUG
+                    _vbase = "uniqueSlug"
+                else:
+                    _shape = UniqueValueShape.USERNAME
+                    _vbase = "uniqueUsername"
+                _vn = _alloc_var_name(_vbase)
+                runtime_vars.append(
+                    RuntimeVarIR(
+                        var_name=_vn,
+                        source="unique_value",
+                        unique_shape=_shape,
+                        prefix="qa",
+                    )
+                )
+                _st.input_param_name = _vn
+                _st.value_source = ValueSourceKind.UNIQUE_VALUE
+                _var_source_map[_vn] = ValueSourceKind.UNIQUE_VALUE
+                if len(_obs_val) >= 4:
+                    _value_to_var[_obs_val] = _vn
+
+    if runtime_vars:
+        # Synchronize PomMethodIR.params and SpecCallIR.pom_var_args
+        _method_params_map: dict[str, list[str]] = {}
+        for _m in methods:
+            _seen_p: list[str] = list(_m.params)
+            for _st in _m.steps:
+                if _st.input_param_name and _st.input_param_name not in _seen_p:
+                    _seen_p.append(_st.input_param_name)
+            _m.params = _seen_p
+            _method_params_map[_m.method_name] = _seen_p
+
+        # Generalize any locator in final_locators that hardcoded a one-time exploration literal
+        for _tloc in final_locators:
+            if _tloc.value:
+                for _obs_lit, _vn in _value_to_var.items():
+                    if len(_obs_lit) >= 4 and _obs_lit in _tloc.value:
+                        _tpos = _tloc.value.find(_obs_lit)
+                        _tpref = re.escape(_tloc.value[:_tpos])
+                        _tsuff = re.escape(_tloc.value[_tpos + len(_obs_lit):])
+                        _tloc.match_mode = MatchMode.REGEX
+                        _tloc.value = f"^{_tpref}\\S+{_tsuff}$"
+                        _tloc.regex_flags = "i"
+                        _tloc.exact = None
+                        break
+
+        for _call in filtered_spec_flow:
+            if _call.step_type == "pom_call" and _call.pom_method:
+                _mp = _method_params_map.get(_call.pom_method, [])
+                if _mp:
+                    _call.pom_args = [""] * len(_mp)
+                    _call.pom_var_args = list(_mp)
+            elif _call.step_type == "assertion" and _call.assertion:
+                _a = _call.assertion
+                _ev = _a.expected_value or ""
+                if _ev and not _a.expected_var_name:
+                    for _obs_lit, _vn in _value_to_var.items():
+                        if _ev == _obs_lit or (len(_obs_lit) >= 4 and _obs_lit in _ev):
+                            _pos = _ev.find(_obs_lit)
+                            _pref = _ev[:_pos]
+                            _suff = _ev[_pos + len(_obs_lit):]
+                            _a.expected_var_name = _vn
+                            _a.expected_prefix = _pref or None
+                            _a.expected_suffix = _suff or None
+                            _a.expected_value = None
+                            if _obs_lit in (_a.description or ""):
+                                _a.description = _a.description.replace(_obs_lit, f"${{{_vn}}}")
+                            if _a.checkpoint:
+                                if _a.checkpoint.expected_value and _obs_lit in _a.checkpoint.expected_value:
+                                    _a.checkpoint.expected_value = _a.checkpoint.expected_value.replace(_obs_lit, f"${{{_vn}}}")
+                                if _obs_lit in (_a.checkpoint.expected_state or ""):
+                                    _a.checkpoint.expected_state = _a.checkpoint.expected_state.replace(_obs_lit, f"${{{_vn}}}")
+                            # Generalize target locator if it hardcoded the one-time exploration literal
+                            if _a.target_property and _a.target_property in _final_loc_by_prop:
+                                _tloc = _final_loc_by_prop[_a.target_property]
+                                if _tloc.value and _obs_lit in _tloc.value:
+                                    _tpos = _tloc.value.find(_obs_lit)
+                                    _tpref = re.escape(_tloc.value[:_tpos])
+                                    _tsuff = re.escape(_tloc.value[_tpos + len(_obs_lit):])
+                                    _tloc.match_mode = MatchMode.REGEX
+                                    _tloc.value = f"^{_tpref}\\S+{_tsuff}$"
+                                    _tloc.regex_flags = "i"
+                                    _tloc.exact = None
+                            break
+
     return TestPlanIR(
         module_name=clean_module,
         pom_class_name=pom_class,
         pom_instance_name=pom_instance,
         test_title=clean_title,
         base_url_fallback=base_url,
+        runtime_vars=runtime_vars,
         locators=final_locators,
         methods=methods,
         spec_flow=filtered_spec_flow,

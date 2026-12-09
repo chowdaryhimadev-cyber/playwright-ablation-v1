@@ -51,6 +51,7 @@ _BUSINESS_CLICK_PROP_RE = re.compile(
 _INFRA_ERROR_RE = re.compile(
     r"(?:browserType\.launch|Executable doesn't exist|Host system is missing dependencies|"
     r"No tests found|Cannot find module|SyntaxError|ReferenceError:\s*require is not defined|"
+    r"Missing required external fixture env var:|"
     r"Please run the following command to download new browsers|"
     r"Target page, context or browser has been closed|Browser closed|"
     r"ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ECONNREFUSED|net::ERR_|"
