@@ -404,3 +404,262 @@ def test_v1_2_1_genuine_dead_end_page_still_fails_closed_as_gap(monkeypatch):
         )
     )
     assert result["status"] == "gap"
+
+
+def test_v1_2_1_post_submit_skips_filled_input_delta_o1_and_emits_alert_confirmation():
+    """Test 8: Filled input + submit navigation does NOT emit stale input toHaveValue O1; O1 binds to new post-submit alert."""
+    from utils.ir_compiler import compile_trace_to_test_plan_ir
+
+    s_before = (
+        "### Page\n- Page URL: https://example.com/register\n- Page Title: Register\n"
+        "- main:\n"
+        "  - textbox \"Username\" [ref=e1]\n"
+        "  - button \"Register\" [ref=e2]\n"
+    )
+    s_typed = (
+        "### Page\n- Page URL: https://example.com/register\n- Page Title: Register\n"
+        "- main:\n"
+        "  - textbox \"Username\" [ref=e1]: qauserabc123\n"
+        "  - button \"Register\" [ref=e2]\n"
+    )
+    s_after = (
+        "### Page\n- Page URL: https://example.com/login\n- Page Title: Login\n"
+        "- main:\n"
+        "  - alert:\n"
+        "    - text: Successfully registered, you can log in now.\n"
+        "  - textbox \"Username\" [ref=e3]\n"
+        "  - button \"Login\" [ref=e4]\n"
+    )
+
+    trace = {
+        "status": "observed",
+        "entry_url": "https://example.com/register",
+        "final_url": "https://example.com/login",
+        "snapshots": {"initial": s_before, "final": s_after},
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "type", "text": "qauserabc123", "outcome_ids": ["O1"]},
+                "target": {
+                    "role": "textbox",
+                    "name": "Username",
+                    "ref": "e1",
+                    "captured_locator": 'getByRole("textbox", { name: "Username" })',
+                    "captured_locator_count": 1,
+                    "captured_locator_verified": True,
+                },
+                "before_url": "https://example.com/register",
+                "after_url": "https://example.com/register",
+                "before_snapshot": s_before,
+                "after_snapshot": s_typed,
+                "before_input_values": {"Username": ""},
+                "after_input_values": {"Username": "qauserabc123"},
+            },
+            {
+                "sequence": 1,
+                "action": {"action": "click", "submit": True, "outcome_ids": ["O1"]},
+                "target": {
+                    "role": "button",
+                    "name": "Register",
+                    "ref": "e2",
+                    "captured_locator": 'getByRole("button", { name: "Register" })',
+                    "captured_locator_count": 1,
+                    "captured_locator_verified": True,
+                },
+                "before_url": "https://example.com/register",
+                "after_url": "https://example.com/login",
+                "before_snapshot": s_typed,
+                "after_snapshot": s_after,
+                "before_input_values": {"Username": "qauserabc123"},
+                "after_input_values": {},
+            },
+        ],
+    }
+
+    ir = compile_trace_to_test_plan_ir(
+        module_name="https://example.com/register",
+        class_name="RegisterPage",
+        test_title="FR-V121-T8: Register and verify confirmation alert.",
+        compact_trace=trace,
+        workflow_outcomes=[{"outcome_id": "O1", "requested": "Register a new user, submit the form, and verify registration succeeds.", "assertion_required": True}],
+        base_url="https://example.com/register",
+    )
+    assertions = [sc.assertion for sc in ir.spec_flow if sc.step_type == "assertion" and sc.assertion]
+    assert not any(
+        a.kind.value == "toHaveValue" and "username" in a.target_property.lower()
+        for a in assertions
+    ), f"Must not emit stale username toHaveValue after submit: {assertions}"
+    assert any(
+        a.provenance.value == "EXPLICIT_INTENT"
+        and a.obligation_id == "O1"
+        and "Successfully registered" in str(a.expected_value or "")
+        for a in assertions
+    ), f"Expected O1 EXPLICIT_INTENT assertion on confirmation alert, got: {assertions}"
+
+
+def test_v1_2_1_non_submit_clicks_with_hidden_or_preexisting_validation_do_not_lock(monkeypatch):
+    """Test 9: Non-submit clicks (Espresso, Proceed to checkout) with pre-existing/hidden validation_messages do NOT trigger VALIDATION_ERROR_SUBMIT_LOCKED."""
+    from agents.explorer_v2.runner import FlowExplorerV2Runner
+
+    async def _fast_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    s_menu = (
+        "### Page\n- Page URL: https://example.com/cart\n- Page Title: Cart\n"
+        "- main:\n"
+        "  - generic \"Espresso\" [ref=e1]: espresso\n"
+        "  - button \"Proceed to checkout\" [ref=e2]\n"
+    )
+    s_added = (
+        "### Page\n- Page URL: https://example.com/cart\n- Page Title: Cart\n"
+        "- main:\n"
+        "  - generic \"Espresso\" [ref=e1]: espresso\n"
+        "  - button \"Proceed to checkout (1)\" [ref=e2]\n"
+    )
+    s_modal = (
+        "### Page\n- Page URL: https://example.com/cart\n- Page Title: Cart\n"
+        "- main:\n"
+        "  - generic \"Espresso\" [ref=e1]: espresso\n"
+        "  - button \"Proceed to checkout (1)\" [ref=e2]\n"
+        "- dialog \"Payment details\" [ref=e3]:\n"
+        "  - textbox \"Name\" [ref=e4]\n"
+        "  - button \"Submit\" [ref=e5]\n"
+    )
+    s_filled = s_modal.replace('- textbox "Name" [ref=e4]', '- textbox "Name" [ref=e4]: Alice')
+    s_paid = (
+        "### Page\n- Page URL: https://example.com/cart\n- Page Title: Cart\n"
+        "- main:\n"
+        "  - status [ref=e6]: Thank you for your purchase.\n"
+    )
+
+    class _CartMCP:
+        def __init__(self) -> None:
+            self.stage = "menu"
+
+        async def call_tool(self, name: str, args: dict) -> str:
+            if name == "browser_click":
+                tgt = str(args.get("target") or "")
+                if tgt == "e1":
+                    self.stage = "added"
+                elif tgt == "e2":
+                    self.stage = "modal"
+                elif tgt == "e5":
+                    self.stage = "paid"
+                return "Clicked"
+            if name == "browser_type":
+                self.stage = "filled"
+                return "Typed"
+            if name == "browser_snapshot":
+                if self.stage == "added":
+                    return s_added
+                if self.stage == "modal":
+                    return s_modal
+                if self.stage == "filled":
+                    return s_filled
+                if self.stage == "paid":
+                    return s_paid
+                return s_menu
+            if name == "browser_evaluate":
+                fn = str(args.get("function") or "")
+                if "validationMessage" in fn:
+                    if self.stage in ("filled", "paid"):
+                        return '### Result\n{"values": {"Name": "Alice"}, "invalid": {}, "loading": false}'
+                    return '### Result\n{"values": {}, "invalid": {"Name": "Please fill out this field."}, "loading": false}'
+                return "true"
+            return ""
+
+    prompts_seen: list[str] = []
+    decisions = iter([
+        {"action": "click", "target_id": 1, "reason": "Add Espresso", "goal_achieved": False},
+        {"action": "click", "target_id": 0, "reason": "Open checkout modal", "goal_achieved": False},
+        {"action": "type", "target_id": 1, "text": "Alice", "reason": "Fill Name", "goal_achieved": False},
+        {"action": "click", "target_id": 2, "reason": "Submit order", "goal_achieved": False},
+        {"action": "finish", "reason": "Purchase confirmed", "goal_achieved": True, "is_request_satisfied": True},
+    ])
+
+    async def _dec(prompt: str, _schema: dict) -> dict:
+        prompts_seen.append(prompt)
+        return next(decisions)
+
+    result = asyncio.run(
+        FlowExplorerV2Runner(_CartMCP(), "https://example.com/cart", decision_fn=_dec).run(
+            "https://example.com/cart",
+            "Add an Espresso, proceed to payment, fill Name, submit order, and verify thank you confirmation.",
+        )
+    )
+    assert result["status"] == "observed", f"Expected observed, got {result.get('status')} | gap={result.get('gap')} | last_prompt={prompts_seen[-1][-400:] if prompts_seen else ''}"
+    assert not any("VALIDATION_ERROR_SUBMIT_LOCKED" in p for p in prompts_seen)
+
+
+def test_v1_2_1_new_visible_validation_after_submit_still_locks_and_unlocks(monkeypatch):
+    """Test 10: Genuine NEW visible validation_messages after a submit click still triggers VALIDATION_ERROR_SUBMIT_LOCKED and unlocks on edit."""
+    from agents.explorer_v2.runner import FlowExplorerV2Runner
+
+    monkeypatch.delenv("TEST_USERNAME", raising=False)
+
+    async def _fast_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    s_form = (
+        "### Page\n- Page URL: https://example.com/register\n- Page Title: Register\n"
+        "- main:\n  - textbox \"Username\" [ref=e1]\n  - button \"Register\" [ref=e2]\n"
+    )
+    s_done = (
+        "### Page\n- Page URL: https://example.com/success\n- Page Title: Registered\n"
+        "- main:\n  - heading \"Welcome\" [ref=e3]\n"
+    )
+
+    class _ValMCP:
+        def __init__(self) -> None:
+            self.stage = "init"
+            self.clicks = 0
+
+        async def call_tool(self, name: str, args: dict) -> str:
+            if name == "browser_type":
+                self.stage = "fixed" if str(args.get("text") or "") == "qauserok" else "bad"
+                return "Typed"
+            if name == "browser_click":
+                self.clicks += 1
+                self.stage = "done" if self.stage == "fixed" else "err"
+                return "Clicked"
+            if name == "browser_snapshot":
+                return s_done if self.stage == "done" else s_form
+            if name == "browser_evaluate":
+                fn = str(args.get("function") or "")
+                if "validationMessage" in fn:
+                    if self.stage == "err":
+                        return '### Result\n{"values": {"Username": ""}, "invalid": {"Username": "Please fill out this field."}, "loading": false}'
+                    if self.stage == "fixed":
+                        return '### Result\n{"values": {"Username": "qauserok"}, "invalid": {}, "loading": false}'
+                    return '### Result\n{"values": {"Username": ""}, "invalid": {}, "loading": false}'
+                return "true"
+            return ""
+
+    mcp = _ValMCP()
+    prompts_seen: list[str] = []
+    decisions = iter([
+        {"action": "click", "target_id": 1, "reason": "Submit empty form", "goal_achieved": False},
+        {"action": "click", "target_id": 1, "reason": "Repeat locked submit", "goal_achieved": False},
+        {"action": "type", "target_id": 0, "text": "qauserok", "reason": "Fill valid username", "goal_achieved": False},
+        {"action": "click", "target_id": 1, "reason": "Submit fixed form", "goal_achieved": False},
+        {"action": "finish", "reason": "Done", "goal_achieved": True, "is_request_satisfied": True},
+    ])
+
+    async def _dec(prompt: str, _schema: dict) -> dict:
+        prompts_seen.append(prompt)
+        return next(decisions)
+
+    result = asyncio.run(
+        FlowExplorerV2Runner(mcp, "https://example.com/register", decision_fn=_dec).run(
+            "https://example.com/register",
+            "Register a new user, submit the form, and verify registration succeeds.",
+        )
+    )
+    assert result["status"] == "observed", f"Expected observed, got {result.get('status')} | gap={result.get('gap')} | last_prompt={prompts_seen[-1][-400:] if prompts_seen else ''}"
+    assert mcp.clicks == 2
+    assert any("VALIDATION_ERROR_SUBMIT_LOCKED" in p for p in prompts_seen)
+

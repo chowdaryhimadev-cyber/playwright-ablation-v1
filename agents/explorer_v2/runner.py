@@ -678,6 +678,8 @@ class FlowExplorerV2Runner:
                     before_rendered = state.rendered_text
                     before_url = state.url
                     before_inputs = dict(state.input_values)
+                    before_controls = list(state.controls or [])
+                    before_validation_messages = dict(state.validation_messages or {})
                     try:
                         after_state, delta_non_empty = await perception.execute_action(
                             decision.action,
@@ -905,17 +907,45 @@ class FlowExplorerV2Runner:
                         )
                         break
 
-                    # v1.2.1 Phase 1: Post-click validation-error lock & Attempt-1 inert-click tracking
+                    # v1.2.1 Phase 1 + Hotfix: Post-click visible/new validation-error submit lock & Attempt-1 inert-click tracking
                     if decision.action == "click":
-                        _val_msgs = list((after_state.validation_messages or {}).values())
+                        _before_input_refs = {
+                            str(c.get("ref") or "")
+                            for c in before_controls
+                            if c.get("role") in ("textbox", "combobox", "spinbutton")
+                        }
+                        _after_input_refs = {
+                            str(c.get("ref") or "")
+                            for c in (after_state.controls or [])
+                            if c.get("role") in ("textbox", "combobox", "spinbutton")
+                        }
+                        _opened_new_inputs = bool(_after_input_refs - _before_input_refs)
+                        _tgt_name_str = str(target.get("name") or "")
+                        _is_submit_like = bool(
+                            decision.submit
+                            or re.search(
+                                r"\b(?:submit|register|sign\s*up|create|save|confirm|place\s*order|complete|pay|send|apply|login|log\s*in|sign\s*in|finish|update)\b",
+                                _tgt_name_str,
+                                re.I,
+                            )
+                            or (re.search(r"\bcheckout\b", _tgt_name_str, re.I) and not _opened_new_inputs)
+                        )
+                        _before_val_set = {str(v) for v in before_validation_messages.values() if v}
+                        _val_msgs = [
+                            str(v)
+                            for v in (after_state.validation_messages or {}).values()
+                            if v and str(v) not in _before_val_set
+                        ]
                         if not _val_msgs and ToolGuards.normalize_url(after_state.url) == _norm_cur_url:
                             _b_lines_set = {ln.strip() for ln in (before_snapshot or "").splitlines() if ln.strip()}
                             for _aln in (after_state.snapshot or "").splitlines():
                                 _ast = _aln.strip()
                                 if _ast and _ast not in _b_lines_set and re.search(r"(?:^-\s*alert\b|invalid\s+username|already\s+exists|must\s+be\s+between|error)", _ast, re.I):
                                     _val_msgs.append(_ast[:160])
-                        if _val_msgs and ToolGuards.normalize_url(after_state.url) == _norm_cur_url:
+                        if _is_submit_like and not _opened_new_inputs and _val_msgs and ToolGuards.normalize_url(after_state.url) == _norm_cur_url:
                             locked_submit_keys.add((_norm_cur_url, _tgt_ref))
+                            if ledger.n_stalls > 0 and not delta_non_empty:
+                                ledger.n_stalls -= 1
                             step_msg = (
                                 f"VALIDATION_ERROR_SUBMIT_LOCKED: Submission failed with error: \"{'; '.join(_val_msgs[:2])}\". "
                                 f"Control '{target.get('name', '')}' is locked until you modify at least one form field."
@@ -924,7 +954,7 @@ class FlowExplorerV2Runner:
                             after_fp == before_fp
                             and after_state.url == before_url
                             and not after_state.dialog_events
-                            and not after_state.validation_messages
+                            and not _val_msgs
                             and _tgt_ref
                         ):
                             inert_clicks.add((before_fp.digest, _tgt_ref))

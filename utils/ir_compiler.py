@@ -2781,8 +2781,31 @@ def compile_trace_to_test_plan_ir(
             r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,})$",
             re.I,
         )
-        for act in reversed(actions):
+        for rev_offset, act in enumerate(reversed(actions)):
             if not isinstance(act, dict):
+                continue
+            act_obj = act.get("action") if isinstance(act.get("action"), dict) else {}
+            act_kind = str(act_obj.get("action") or act.get("action") or "").strip().lower()
+            if act_kind in ("type", "fill_form", "select"):
+                continue
+            orig_idx = len(actions) - 1 - rev_offset
+            has_later_submit_or_nav = False
+            for later in actions[orig_idx + 1:]:
+                if not isinstance(later, dict):
+                    continue
+                if str(later.get("before_url") or "") != str(later.get("after_url") or ""):
+                    has_later_submit_or_nav = True
+                    break
+                l_act = later.get("action") if isinstance(later.get("action"), dict) else {}
+                l_tgt = later.get("target") if isinstance(later.get("target"), dict) else {}
+                if bool(l_act.get("submit")) or re.search(
+                    r"\b(?:submit|register|sign\s*up|create|save|confirm|place\s*order|complete|checkout|pay|login|log\s*in|sign\s*in)\b",
+                    str(l_tgt.get("name") or ""),
+                    re.I,
+                ):
+                    has_later_submit_or_nav = True
+                    break
+            if has_later_submit_or_nav:
                 continue
             b_vals = act.get("before_input_values") or {}
             a_vals = act.get("after_input_values") or {}
