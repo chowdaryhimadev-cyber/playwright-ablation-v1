@@ -13,7 +13,6 @@ from agents.explorer_v2.tool_guards import GuardDecision, ToolGuards
 from schemas import MilestoneState
 from utils.outcome_tracker import OutcomeTracker
 
-
 _VOLATILE_AX_ATTR_RE = re.compile(r"\s*\[(?:ref|cursor|box)=[^\]]+\]")
 _MODAL_ROLES = frozenset({"dialog", "alertdialog"})
 _CONTAINER_ROLES = frozenset({"table", "grid", "list", "listitem", "row", "region", "status", "alert"})
@@ -35,16 +34,23 @@ _MILESTONE_STOPWORDS = frozenset({
 def _classify_milestone_kind(clause: str) -> Literal[
     "input", "toggle", "filter", "hover", "delete", "navigate", "add_cart", "submit", "generic"
 ]:
-    low = clause.lower()
+    low = clause.lower().strip()
     if re.search(r"\b(?:delete|remove)\b", low):
         return "delete"
     if re.search(r"\b(?:hover|reveal)\b", low):
         return "hover"
+    # Terminal submission / checkout / order confirmation intent takes precedence over checkbox toggle
+    if re.search(
+        r"\b(?:checkout|submit|log\s*in|sign\s*in|save|place\s+order|confirm\s+order|complete\s+(?:the\s+)?(?:checkout|order|purchase|form))\b",
+        low,
+    ):
+        return "submit"
+    # Explicit typing into a filter/search box (e.g. "Type pixel into the task filter input")
+    # must classify as "input" rather than click-only "filter"
+    if re.match(r"^\s*(?:type|enter|fill)\b", low):
+        return "input"
     if re.search(r"\b(?:filter|sort)\b", low):
         return "filter"
-    # Terminal submission / checkout / order confirmation intent takes precedence over checkbox toggle
-    if re.search(r"\b(?:checkout|submit|log\s*in|sign\s*in|save|place\s+order|confirm\s+order|complete\s+(?:the\s+)?(?:checkout|order|purchase|form))\b", low):
-        return "submit"
     if re.search(r"\b(?:mark|complete|completed|toggle|uncheck|check\s+(?:the\s+)?(?:box|checkbox))\b", low):
         return "toggle"
     if re.search(r"\b(?:add\b.*\bcart|add\s+to\s+cart|select\s+and\s+add)\b", low):
@@ -79,7 +85,6 @@ def decompose_workflow_milestones(workflow: str) -> list[MilestoneState]:
 
     masked = re.sub(r"""["'][^"'\n]+["']""", _mask, workflow)
     raw_clauses = re.split(r"\s*(?:->|→|;|,|\band\s+then\b|\bthen\b|\band\b)\s*", masked, flags=re.I)
-
     milestones: list[MilestoneState] = []
     for idx, raw in enumerate(raw_clauses):
         clause = raw.strip().rstrip(".")
@@ -148,27 +153,41 @@ class MilestoneTracker:
         before_input_values: Optional[dict[str, str]] = None,
         after_input_values: Optional[dict[str, str]] = None,
         after_validation_messages: Optional[dict[str, str]] = None,
+        transient_events: Optional[list[dict[str, Any]]] = None,
     ) -> str:
         from agents.explorer_v2.perception import diff_control_states
 
         fp_changed = after_fp != before_fp
-        url_changed = ToolGuards.normalize_url(after_url) != ToolGuards.normalize_url(before_url) or after_url != before_url
+        url_changed = (
+            ToolGuards.normalize_url(after_url) != ToolGuards.normalize_url(before_url)
+            or after_url != before_url
+        )
         tgt_role = str(target.get("role") or "").strip().lower()
         tgt_name = str(target.get("name") or "").strip().lower()
         tgt_anchor = str(target.get("container_anchor_text") or "").strip().lower()
         after_snap_low = (after_snapshot or "").lower()
         before_snap_low = (before_snapshot or "").lower()
         after_url_low = (after_url or "").lower()
-        quoted_tokens = [q.strip().lower() for q in re.findall(r"""["']([^"'\n]{2,80})["']""", m.clause) if q.strip()]
+        quoted_tokens = [
+            q.strip().lower() for q in re.findall(r"""["']([^"'\n]{2,80})["']""", m.clause) if q.strip()
+        ]
         dlg_text = " ".join(str(d.get("message") or "") for d in (dialog_events or [])).strip()
         dlg_low = dlg_text.lower()
+        toast_text = " ".join(str(t.get("text") or "") for t in (transient_events or [])).strip()
+        toast_low = toast_text.lower()
+        after_vals_low = " ".join(str(v) for v in (after_input_values or {}).values()).lower()
         input_delta_hit = bool(
             before_input_values is not None
             and after_input_values is not None
             and any(before_input_values.get(k, "") != v for k, v in after_input_values.items())
         )
         token_hit = any(
-            t in tgt_name or t in tgt_anchor or t in after_url_low or (dlg_low and t in dlg_low)
+            t in tgt_name
+            or t in tgt_anchor
+            or t in after_url_low
+            or (dlg_low and t in dlg_low)
+            or (toast_low and t in toast_low)
+            or (after_vals_low and t in after_vals_low)
             for t in m.expected_tokens
         )
 
@@ -176,36 +195,97 @@ class MilestoneTracker:
         if dialog_events:
             if m.kind in ("submit", "generic", "input") and (
                 token_hit
-                or any(kw in m.clause.lower() for kw in ("dialog", "alert", "confirm", "accept", "dismiss", "customer", "account", "create", "add", "submit"))
+                or any(
+                    kw in m.clause.lower()
+                    for kw in (
+                        "dialog",
+                        "alert",
+                        "confirm",
+                        "accept",
+                        "dismiss",
+                        "customer",
+                        "account",
+                        "create",
+                        "add",
+                        "submit",
+                    )
+                )
             ):
                 return f"handled native dialog ({dialog_events[0].get('dialog_type', 'alert')}): {dlg_text[:100]!r}"
 
         if m.kind == "input":
-            if action != "type":
+            if action not in ("type", "fill_form"):
                 return ""
             in_low = (input_text or "").strip().lower()
-            if in_low and (in_low in after_snap_low or in_low in after_url_low):
+            if in_low and (
+                in_low in after_snap_low or in_low in after_url_low or in_low in after_vals_low
+            ):
                 return f"typed payload {input_text!r} observed in post-action state"
-            if quoted_tokens and any(qt in after_snap_low or qt in after_url_low for qt in quoted_tokens):
-                return f"typed expected value observed in post-action state"
+            if quoted_tokens and any(
+                qt in after_snap_low or qt in after_url_low or qt in after_vals_low
+                for qt in quoted_tokens
+            ):
+                return "typed expected value observed in post-action state"
+            if input_delta_hit:
+                return f"live input value updated for {target.get('name', 'input')!r}"
             if fp_changed:
                 return f"type into {target.get('name', 'input')!r} changed page fingerprint"
             return ""
 
         if m.kind == "toggle":
+            wants_uncheck = bool(re.search(r"\b(?:uncheck|deselect|turn\s+off|disable)\b", m.clause, re.I))
+            wants_check = (not wants_uncheck) and bool(
+                re.search(r"\b(?:check|mark|complete|completed|select|enable)\b", m.clause, re.I)
+            )
             diffs = diff_control_states(before_controls, after_controls)
-            for d in diffs:
-                if d.get("attribute") == "checked":
-                    return f"{d['role']} {d['name']!r} checked {d['before']} -> {d['after']}"
-            if action == "click" and tgt_role in ("checkbox", "radio", "switch") and fp_changed:
-                return f"toggled {tgt_role} {target.get('name', '')!r} with fingerprint transition"
+            checked_diffs = [d for d in diffs if d.get("attribute") == "checked"]
+            for d in checked_diffs:
+                before_val = d.get("before")
+                after_val = d.get("after")
+                if wants_uncheck and not (before_val is True and after_val is False):
+                    continue
+                if wants_check and not (before_val is False and after_val is True):
+                    continue
+                return f"{d['role']} {d['name']!r} checked {before_val} -> {after_val}"
+            if checked_diffs or wants_check or wants_uncheck:
+                return ""
+            if action == "click" and tgt_role in ("checkbox", "radio", "switch") and (
+                fp_changed or input_delta_hit
+            ):
+                return f"toggled {tgt_role} {target.get('name', '')!r} with state transition"
+            # Support clipped React checkboxes activated via visible wrapper/label
+            if (
+                action == "click"
+                and tgt_role in ("generic", "label")
+                and (input_delta_hit or (fp_changed and token_hit))
+            ):
+                return f"toggled via visible wrapper {target.get('name', '')!r} with state transition"
             return ""
 
         if m.kind == "filter":
-            if action not in ("click", "select"):
+            if action not in ("click", "select", "type", "press_key"):
                 return ""
-            if (url_changed or after_fp.container_state_hash != before_fp.container_state_hash or after_fp.ax_structure_hash != before_fp.ax_structure_hash) and (
-                token_hit or tgt_role in ("link", "tab", "button", "combobox")
+            if action == "type":
+                in_low = (input_text or "").strip().lower()
+                if (
+                    (in_low and (in_low in after_snap_low or in_low in after_vals_low))
+                    or input_delta_hit
+                    or fp_changed
+                ):
+                    return f"filtered via live input {target.get('name', 'input')!r} ({input_text!r})"
+                return ""
+            state_shifted = (
+                url_changed
+                or after_fp.container_state_hash != before_fp.container_state_hash
+                or after_fp.ax_structure_hash != before_fp.ax_structure_hash
+                or after_fp.control_states_hash != before_fp.control_states_hash
+                or input_delta_hit
+            )
+            if state_shifted and (
+                token_hit
+                or input_delta_hit
+                or tgt_role
+                in ("link", "tab", "button", "combobox", "checkbox", "radio", "switch", "generic", "label")
             ):
                 return f"filter/view transition via {target.get('name', action)!r} ({after_url})"
             return ""
@@ -214,7 +294,11 @@ class MilestoneTracker:
             if action != "hover":
                 return ""
             before_names = {(c.get("role"), c.get("name")) for c in before_controls}
-            new_ctrls = [c.get("name") for c in after_controls if (c.get("role"), c.get("name")) not in before_names]
+            new_ctrls = [
+                c.get("name")
+                for c in after_controls
+                if (c.get("role"), c.get("name")) not in before_names
+            ]
             if new_ctrls:
                 return f"hover revealed control(s): {', '.join(str(n) for n in new_ctrls[:3])}"
             if fp_changed:
@@ -224,10 +308,8 @@ class MilestoneTracker:
         if m.kind == "delete":
             if action != "click":
                 return ""
-            # Verify removal from DOM/controls or explicit delete/remove control shrinking state
             removed_payload = any(
-                qt in before_snap_low and qt not in after_snap_low
-                for qt in quoted_tokens
+                qt in before_snap_low and qt not in after_snap_low for qt in quoted_tokens
             )
             if removed_payload:
                 return "deleted target payload removed from post-action snapshot"
@@ -246,6 +328,7 @@ class MilestoneTracker:
                 after_fp.modal_state_hash != before_fp.modal_state_hash
                 or after_fp.container_state_hash != before_fp.container_state_hash
                 or after_fp.control_states_hash != before_fp.control_states_hash
+                or after_fp.ax_structure_hash != before_fp.ax_structure_hash
                 or url_changed
             )
             if state_updated and (token_hit or "cart" in tgt_name or "add" in tgt_name):
@@ -264,7 +347,7 @@ class MilestoneTracker:
         if m.kind == "submit":
             if action not in ("click", "type"):
                 return ""
-            # Mandatory Fix 1: fail-closed guard on inline/HTML5 validation errors MUST run before token_hit
+            # Fail-closed guard on inline/HTML5 validation errors MUST run before token_hit
             if after_validation_messages and not url_changed:
                 return ""
             if (url_changed or fp_changed) and (token_hit or url_changed):
@@ -287,10 +370,14 @@ class MilestoneTracker:
                         m_bt and m_at and m_bt.group(1).strip() != m_at.group(1).strip()
                     )
                     b_tb = sum(
-                        1 for c in before_controls if str(c.get("role") or "").lower() in ("textbox", "searchbox", "spinbutton")
+                        1
+                        for c in before_controls
+                        if str(c.get("role") or "").lower() in ("textbox", "searchbox", "spinbutton")
                     ) or len(re.findall(r"-\s+(?:textbox|searchbox|spinbutton)\b", before_snap_low))
                     a_tb = sum(
-                        1 for c in after_controls if str(c.get("role") or "").lower() in ("textbox", "searchbox", "spinbutton")
+                        1
+                        for c in after_controls
+                        if str(c.get("role") or "").lower() in ("textbox", "searchbox", "spinbutton")
                     ) or len(re.findall(r"-\s+(?:textbox|searchbox|spinbutton)\b", after_snap_low))
                     form_cleared = b_tb > 0 and a_tb < b_tb
                     b_lines = {
@@ -301,21 +388,47 @@ class MilestoneTracker:
                     new_lines_text = "\n".join(
                         _VOLATILE_AX_ATTR_RE.sub("", ln).strip()
                         for ln in (after_snapshot or "").splitlines()
-                        if ln.strip() and _VOLATILE_AX_ATTR_RE.sub("", ln).strip().lower() not in b_lines
+                        if ln.strip()
+                        and _VOLATILE_AX_ATTR_RE.sub("", ln).strip().lower() not in b_lines
                     )
+                    _confirm_re = r"\b(?:created|success(?:ful(?:ly)?)?|welcome|confirmed|thanks|thank\s+you|submitted|saved|complete(?:d)?)\b"
                     new_confirm = bool(
-                        re.search(
-                            r"\b(?:created|success(?:ful(?:ly)?)?|welcome|confirmed|thank\s+you|submitted|saved|complete(?:d)?)\b",
-                            new_lines_text,
-                            re.I,
-                        )
+                        re.search(_confirm_re, new_lines_text, re.I)
+                        or (toast_text and re.search(_confirm_re, toast_text, re.I))
                     )
-                    if title_changed or form_cleared or new_confirm:
+                    modal_closed = bool(before_fp.modal_state_hash and after_fp.modal_state_hash != before_fp.modal_state_hash)
+                    values_cleared = bool(
+                        before_input_values
+                        and any(str(v).strip() for v in before_input_values.values())
+                        and after_input_values is not None
+                        and not any(str(v).strip() for v in after_input_values.values())
+                    )
+                    if title_changed or form_cleared or modal_closed or values_cleared or new_confirm:
                         return f"same-URL postback completed via {target.get('name', action)!r} -> {after_url}"
             return ""
 
-        # generic milestone
-        if (fp_changed or input_delta_hit) and (token_hit or len(m.expected_tokens) == 0 or url_changed or input_delta_hit):
+        # Generic milestone (also supports async content arriving after a wait)
+        if action == "wait":
+            if fp_changed and (
+                token_hit
+                or len(m.expected_tokens) == 0
+                or any(t in after_snap_low and t not in before_snap_low for t in m.expected_tokens)
+            ):
+                return f"async page state settled after wait at {after_url}"
+            return ""
+
+        if (
+            toast_text
+            and not after_validation_messages
+            and toast_low not in before_snap_low
+            and (token_hit or fp_changed)
+            and not re.search(r"\b(?:error|failed|invalid|required)\b", toast_low)
+        ):
+            return f"transient confirmation toast observed: {toast_text[:100]!r}"
+
+        if (fp_changed or input_delta_hit) and (
+            token_hit or len(m.expected_tokens) == 0 or url_changed or input_delta_hit
+        ):
             return f"{action} on {target.get('name', '')!r} changed page state"
         return ""
 
@@ -337,14 +450,18 @@ class MilestoneTracker:
         before_input_values: Optional[dict[str, str]] = None,
         after_input_values: Optional[dict[str, str]] = None,
         after_validation_messages: Optional[dict[str, str]] = None,
+        transient_events: Optional[list[dict[str, Any]]] = None,
+        max_matches: int = 8,
     ) -> list[str]:
         """Evaluate pending milestones against observed post-action evidence; returns newly satisfied IDs."""
         newly_satisfied: list[str] = []
-        # Evaluate the earliest pending milestone (and allow at most one adjacent follow-on if a single action satisfied both)
         checked = 0
+        toggle_satisfied_count = 0
         for m in self.milestones:
             if m.status != "pending":
                 continue
+            if m.kind == "toggle" and toggle_satisfied_count >= 1:
+                break
             ev = self._evidence_for_milestone(
                 m,
                 action=action,
@@ -362,13 +479,16 @@ class MilestoneTracker:
                 before_input_values=before_input_values,
                 after_input_values=after_input_values,
                 after_validation_messages=after_validation_messages,
+                transient_events=transient_events,
             )
             if ev:
                 m.status = "satisfied"
                 m.evidence = ev
                 newly_satisfied.append(m.id)
                 checked += 1
-                if checked >= 2:
+                if m.kind == "toggle":
+                    toggle_satisfied_count += 1
+                if checked >= max_matches:
                     break
             else:
                 # Preserve milestone ordering: stop at first unsatisfied milestone
@@ -378,7 +498,7 @@ class MilestoneTracker:
 
 @dataclass(frozen=True)
 class StateFingerprint:
-    """State-aware page fingerprint distinguishing genuine DOM/modal/control transitions from stalls."""
+    """State-aware page fingerprint distinguishing genuine DOM/modal/control/input transitions from stalls."""
 
     url: str
     ax_structure_hash: str
@@ -386,6 +506,7 @@ class StateFingerprint:
     modal_state_hash: str
     container_state_hash: str
     digest: str
+    input_values_hash: str = ""
 
 
 def _short_sha256(payload: str) -> str:
@@ -396,8 +517,10 @@ def compute_state_fingerprint(
     url: str,
     snapshot: str,
     controls: Optional[list[dict[str, Any]]] = None,
+    *,
+    input_values: Optional[dict[str, str]] = None,
 ) -> StateFingerprint:
-    """Compute a deterministic state-aware fingerprint from URL, AX structure, control states, modals, and containers."""
+    """Compute a deterministic state-aware fingerprint from URL, AX structure, control states, modals, containers, and live inputs."""
     from agents.flow_explorer import AXTreeParser
 
     norm_url = ToolGuards.normalize_url(url)
@@ -413,15 +536,18 @@ def compute_state_fingerprint(
     ax_structure_hash = _short_sha256("\n".join(norm_lines))
 
     # 2. Interactive control states (counts + checked/disabled/expanded/selected)
+    def _tri(v: Any) -> int:
+        return -1 if v is None else int(bool(v))
+
     ctrl_list = controls or []
     ctrl_tuples = sorted(
         (
             str(c.get("role") or ""),
             str(c.get("name") or ""),
-            c.get("checked"),
+            _tri(c.get("checked")),
             bool(c.get("disabled", False)),
-            c.get("expanded"),
-            c.get("selected"),
+            _tri(c.get("expanded")),
+            _tri(c.get("selected")),
             str(c.get("container_anchor_text") or ""),
         )
         for c in ctrl_list
@@ -463,9 +589,18 @@ def compute_state_fingerprint(
     modal_state_hash = _short_sha256("\n".join(sorted(modal_entries)))
     container_state_hash = _short_sha256("\n".join(container_entries))
 
-    digest = _short_sha256(
+    # 5. Live DOM input values hash (captures controlled/masked inputs not echoed into AX lines)
+    input_values_hash = ""
+    if input_values:
+        input_values_hash = _short_sha256(json.dumps(input_values, sort_keys=True, default=str))
+
+    digest_payload = (
         f"{norm_url}|{ax_structure_hash}|{control_states_hash}|{modal_state_hash}|{container_state_hash}"
     )
+    if input_values_hash:
+        digest_payload = f"{digest_payload}|{input_values_hash}"
+    digest = _short_sha256(digest_payload)
+
     return StateFingerprint(
         url=norm_url,
         ax_structure_hash=ax_structure_hash,
@@ -473,6 +608,7 @@ def compute_state_fingerprint(
         modal_state_hash=modal_state_hash,
         container_state_hash=container_state_hash,
         digest=digest,
+        input_values_hash=input_values_hash,
     )
 
 
@@ -480,7 +616,6 @@ class FormFieldEntry(BaseModel):
     """Grounded single field entry for batched fill_form execution."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
-
     target_id: int
     value: str
 
@@ -489,7 +624,6 @@ class ExplorerV2Decision(BaseModel):
     """Structured turn decision combining Browser-Use evidence state and Magentic-One ledger."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
-
     evaluation_previous_goal: Literal["success", "failed", "unknown"] = "unknown"
     memory: str = ""
     goal_achieved: bool = False
@@ -497,14 +631,29 @@ class ExplorerV2Decision(BaseModel):
     is_progress_being_made: bool = True
     is_in_loop: bool = False
     action: Literal[
-        "click", "hover", "type", "select", "fill_form", "handle_dialog",
-        "press_key", "wait", "search_snapshot", "navigate_back", "reload", "finish", "stop", "gap",
+        "click",
+        "hover",
+        "type",
+        "select",
+        "fill_form",
+        "handle_dialog",
+        "press_key",
+        "scroll",
+        "wait",
+        "search_snapshot",
+        "navigate_back",
+        "reload",
+        "finish",
+        "stop",
+        "gap",
     ]
     target_id: Optional[int] = None
     text: Optional[str] = None
     option_value: Optional[str] = None
     fields: Optional[list[FormFieldEntry]] = None
     key: Optional[str] = None
+    scroll_direction: Optional[Literal["down", "up"]] = None
+    scroll_amount: Optional[int] = None
     search_query: Optional[str] = None
     wait_seconds: Optional[float] = None
     wait_text: Optional[str] = None
@@ -519,8 +668,18 @@ class ExplorerV2Decision(BaseModel):
 class ProgressLedger:
     """Tracks stall counts, state-aware fingerprints, bounded waits, and fail-closed observation status."""
 
-    def __init__(self, *, max_consecutive_waits: int = 2) -> None:
+    def __init__(
+        self,
+        *,
+        max_consecutive_waits: int = 2,
+        max_stalls: int = 2,
+        reset_stalls_on_progress: bool = False,
+        max_wait_seconds_unchanged: float = 20.0,
+    ) -> None:
         self.n_stalls: int = 0
+        self.max_stalls: int = max(2, int(max_stalls))
+        self.reset_stalls_on_progress: bool = bool(reset_stalls_on_progress)
+        self.max_wait_seconds_unchanged: float = max(5.0, float(max_wait_seconds_unchanged))
         self.terminal_status: Literal["completed", "max_steps", "timeout", "error"] = "completed"
         self.goal_achieved: bool = False
         self.gap_reason: str = ""
@@ -530,23 +689,47 @@ class ProgressLedger:
         self.last_fingerprint: Optional[StateFingerprint] = None
         self.consecutive_waits: int = 0
         self.max_consecutive_waits: int = max(1, int(max_consecutive_waits))
+        self._unchanged_wait_seconds: float = 0.0
         self._cross_origin_blocks: int = 0
+
+    def _decay_stalls_on_progress(self) -> None:
+        if self.reset_stalls_on_progress:
+            self.n_stalls = 0
+        else:
+            self.n_stalls = max(0, self.n_stalls - 1)
 
     def record_wait_outcome(
         self,
         before_fp: StateFingerprint,
         after_fp: StateFingerprint,
+        *,
+        wait_seconds: float = 0.0,
+        async_busy: bool = False,
     ) -> Optional[str]:
         """Evaluate a wait action using state-aware fingerprints and bound consecutive unchanged waits."""
         self.last_fingerprint = after_fp
         if after_fp != before_fp:
             self.consecutive_waits = 0
-            self.n_stalls = max(0, self.n_stalls - 1)
+            self._unchanged_wait_seconds = 0.0
+            self._decay_stalls_on_progress()
             return None
 
         self.consecutive_waits += 1
+        self._unchanged_wait_seconds += max(0.0, float(wait_seconds or 0.0))
+
+        # When a real spinner or in-flight fetch/XHR is active, allow bounded async polling up to 20s
+        if (
+            async_busy
+            and self._unchanged_wait_seconds < self.max_wait_seconds_unchanged
+            and self.consecutive_waits < max(self.max_consecutive_waits, 6)
+        ):
+            return (
+                "An async network request or loading indicator is still active; "
+                "continue waiting (with wait_text or wait_seconds up to 5.0) until content finishes loading."
+            )
+
         self.n_stalls += 1
-        if self.consecutive_waits >= self.max_consecutive_waits or self.n_stalls >= 2:
+        if self.consecutive_waits >= self.max_consecutive_waits or self.n_stalls >= self.max_stalls:
             self.gap_reason = (
                 f"Bounded wait limit reached ({self.consecutive_waits} consecutive waits) "
                 f"with unchanged page state fingerprint at '{after_fp.url}'."
@@ -563,7 +746,7 @@ class ProgressLedger:
         if guard.code == "CROSS_ORIGIN_BLOCKED":
             self._cross_origin_blocks += 1
             if self._cross_origin_blocks >= 2:
-                self.n_stalls = max(self.n_stalls, 2)
+                self.n_stalls = max(self.n_stalls, self.max_stalls)
                 self.gap_reason = guard.message
                 return "TERMINATE_GAP"
             return (
@@ -573,7 +756,7 @@ class ProgressLedger:
             )
         if guard.code in ("REPEAT_CYCLE_WARNING", "REPEAT_CYCLE_BLOCKED", "DISABLED_TARGET"):
             self.n_stalls += 1
-        if guard.code == "REPEAT_CYCLE_BLOCKED" or self.n_stalls >= 2:
+        if guard.code == "REPEAT_CYCLE_BLOCKED" or self.n_stalls >= self.max_stalls:
             self.gap_reason = guard.message
             return "TERMINATE_GAP"
         if guard.code == "REPEAT_CYCLE_WARNING":
@@ -588,13 +771,14 @@ class ProgressLedger:
     def record_tool_error(self, error_msg: str) -> str:
         """Record a recoverable MCP tool execution error; returns 'TERMINATE_GAP' or steering text."""
         self.n_stalls += 1
-        if self.n_stalls >= 2:
+        if self.n_stalls >= self.max_stalls:
             self.gap_reason = error_msg
             return "TERMINATE_GAP"
         return (
             f"The previous browser action was blocked by a runtime error: {error_msg}. "
-            "Inspect the refreshed snapshot—you may dismiss an overlay with press_key (key='Escape') "
-            "or click a visible close control, choose another enabled control, navigate_back, or reload."
+            "Do NOT repeat the exact same failing target—inspect the refreshed snapshot and error cause: "
+            "try the visible label/wrapper control, scroll into view, dismiss an overlay with press_key (key='Escape'), "
+            "choose another enabled control, navigate_back, or report gap."
         )
 
     def record_step_outcome(
@@ -607,17 +791,16 @@ class ProgressLedger:
         after_fp: Optional[StateFingerprint] = None,
     ) -> Optional[str]:
         """Update stall ledger after an action executes.
-
         Fresh `type` and `select` actions never increment `n_stalls` on an empty AX delta.
         When state fingerprints are provided, same-URL DOM/modal/control/container transitions count as progress.
-        Returns 'TERMINATE_GAP' when stalled >= 2, steering text when stalled == 1, or None.
+        Returns 'TERMINATE_GAP' when stalled >= max_stalls, steering text when stalled >= 1, or None.
         """
         if decision.memory:
             self.last_memory = decision.memory
         self.last_request_satisfied = decision.is_request_satisfied
         if executed_action != "wait":
             self.consecutive_waits = 0
-
+            self._unchanged_wait_seconds = 0.0
         if before_fp is not None and after_fp is not None:
             self.last_fingerprint = after_fp
             effective_changed = after_fp != before_fp
@@ -636,19 +819,19 @@ class ProgressLedger:
         if stalled:
             self.n_stalls += 1
         elif effective_changed:
-            self.n_stalls = max(0, self.n_stalls - 1)
+            self._decay_stalls_on_progress()
 
-        if self.n_stalls >= 2:
+        if self.n_stalls >= self.max_stalls:
             self.gap_reason = (
                 f"Exploration stalled with unchanged page state fingerprint at '{after_fp.url}'."
                 if after_fp is not None
                 else "Exploration stalled with no progress across multiple steps."
             )
             return "TERMINATE_GAP"
-        if self.n_stalls == 1:
+        if self.n_stalls >= 1 and stalled:
             return (
                 "Previous step made no progress or appeared to loop; "
-                "do not repeat it—choose a different enabled control, navigate_back, or report gap."
+                "do not repeat it—choose a different enabled control, scroll, navigate_back, or report gap."
             )
         return None
 
@@ -678,10 +861,11 @@ class ProgressLedger:
     ) -> tuple[Literal["observed", "read_only_observed", "baseline_only", "gap"], str]:
         """Fail-closed mapping from ledger state to workflow_observations status and gap reason."""
         unfulfilled = [
-            o.outcome_id for o in outcome_tracker.outcomes
+            o.outcome_id
+            for o in outcome_tracker.outcomes
             if o.assertion_required and o.status == "pending"
         ]
-        if self.n_stalls >= 2:
+        if self.n_stalls >= self.max_stalls:
             return "gap", self.gap_reason or "Exploration stalled repeatedly without progress."
         if self.terminal_status != "completed":
             return "gap", self.gap_reason or f"Exploration ended with terminal status '{self.terminal_status}'."

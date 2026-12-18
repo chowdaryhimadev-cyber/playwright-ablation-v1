@@ -30,6 +30,8 @@ from schemas.test_plan_ir import (
     UniqueValueShape,
     ValueSourceKind,
 )
+from utils.ablation_hardener import SnapshotDeltaOracle
+from utils.pipeline_contracts import AblationHardeningContext
 
 
 _STRUCTURAL_HEADER_ROLES = frozenset({
@@ -447,7 +449,7 @@ def parse_snapshot_nodes(snapshot_yaml: str) -> list[dict]:
             current_landmark_name = lm_name
 
         # Match text or generic value nodes: - text: ... or - generic [ref=...]: ... or - paragraph [ref=...]: ...
-        val_m = re.match(r'^\s*-\s*(?:text|generic|paragraph|heading)(?:\s*\[[^\]]+\])?:\s*(.+)$', line)
+        val_m = re.match(r'^\s*-\s*(?:text|generic|paragraph|heading|status|alert)(?:\s*\[[^\]]+\])?:\s*(.+)$', line)
         if val_m:
             val = val_m.group(1).strip().strip('"\'')
             min_len = 1 if semantic_stack else 2
@@ -1172,6 +1174,8 @@ def compile_trace_to_test_plan_ir(
 
     base_url: str = "/",
 
+    ablation_feedback: AblationHardeningContext | None = None,
+
 ) -> TestPlanIR:
 
     from schemas.test_plan_ir import (
@@ -1331,6 +1335,8 @@ def compile_trace_to_test_plan_ir(
             "dialog_events",
             "before_input_values",
             "after_input_values",
+            "before_control_states",
+            "after_control_states",
             "observed_wait_ms",
         }
 
@@ -1344,7 +1350,7 @@ def compile_trace_to_test_plan_ir(
             "captured_locator", "captured_locator_count", "captured_locator_verified",
             "exact_match", "landmark", "snapshot_role_records", "context_index", "observed_index",
             "id", "input_id", "credential_env", "text_source", "shadow_id", "cursor_id",
-            "parent_role", "frame_url", "coordinates", "button", "modifiers"
+            "parent_role", "frame_url", "coordinates", "button", "modifiers", "transient_events"
         }
 
         ALLOWED_TRACE_KEYS = KNOWN_ACTION_FLAGS | TRACE_METADATA_KEYS
@@ -1909,6 +1915,7 @@ def compile_trace_to_test_plan_ir(
             snaps_list = []
         initial_snap = compact_trace.get("initial_snapshot") or (snaps_list[0] if snaps_list else (actions[0].get("before_snapshot") if actions else ""))
         final_snap = snaps_list[-1] if snaps_list else (actions[-1].get("after_snapshot") or actions[-1].get("before_snapshot") if actions else "")
+        delta_oracle = SnapshotDeltaOracle(str(initial_snap or ""), str(final_snap or ""))
         pre_nodes_for_rollup = parse_snapshot_nodes(str(initial_snap or ""))
         pre_ancestor_child: dict[tuple[str, str], str] = {
             (n["ancestor_role"], n["ancestor_name"]): n["exact_text"]
@@ -1986,17 +1993,61 @@ def compile_trace_to_test_plan_ir(
                 select_steps = [a for a in action_steps if a.kind == ActionKind.SELECT_OPTION and a.default_test_value]
                 if select_steps:
                     oid = outcome.get("outcome_id") or outcome.get("id") or f"O{obs_idx}"
-                    for sel_step in select_steps:
+                    _raw_select_acts = [
+                        a for a in actions
+                        if isinstance(a, dict)
+                        and (
+                            (isinstance(a.get("action"), dict) and a["action"].get("action") == "select")
+                            or a.get("action") == "select"
+                        )
+                    ]
+                    for _s_idx, sel_step in enumerate(select_steps):
+                        _expected_dom_val = sel_step.default_test_value
+                        _raw_sa = _raw_select_acts[_s_idx] if _s_idx < len(_raw_select_acts) else (_raw_select_acts[-1] if _raw_select_acts else None)
+                        if isinstance(_raw_sa, dict):
+                            _sa_before_cs = _raw_sa.get("before_control_states") or []
+                            _sa_after_cs = _raw_sa.get("after_control_states") or []
+                            _sa_b_by_key = {
+                                str(c.get("key") or ""): c
+                                for c in _sa_before_cs
+                                if isinstance(c, dict) and c.get("key")
+                            }
+                            _resolved_from_cs = None
+                            for _ac in _sa_after_cs:
+                                if not isinstance(_ac, dict) or _ac.get("role") not in ("combobox", "listbox"):
+                                    continue
+                                _dv = str(_ac.get("dom_value") or "").strip()
+                                _sl = str(_ac.get("selected_label") or "").strip()
+                                _bc = _sa_b_by_key.get(str(_ac.get("key") or "")) or {}
+                                _bdv = str(_bc.get("dom_value") or "").strip()
+                                if _dv and (
+                                    (_sl and _sl.lower() == str(sel_step.default_test_value).strip().lower())
+                                    or _dv == str(sel_step.default_test_value).strip()
+                                    or (_dv != _bdv)
+                                ):
+                                    _resolved_from_cs = _dv
+                                    break
+                            if _resolved_from_cs:
+                                _expected_dom_val = _resolved_from_cs
+                            else:
+                                _sa_bv = _raw_sa.get("before_input_values") or {}
+                                _sa_av = _raw_sa.get("after_input_values") or {}
+                                if isinstance(_sa_bv, dict) and isinstance(_sa_av, dict):
+                                    for _k, _nv in _sa_av.items():
+                                        _nvs = str(_nv or "").strip()
+                                        if _nvs and _nvs != str(_sa_bv.get(_k, "") or "").strip():
+                                            _expected_dom_val = _nvs
+                                            break
                         spec_flow.append(
                             SpecCallIR(
                                 step_type="assertion",
                                 assertion=AssertionIR(
                                     obligation_id=oid if re.match(r"^O\d+$", str(oid)) else f"O{obs_idx}",
                                     provenance=ProvenanceTag.EXPLICIT_INTENT,
-                                    description=f"Verify selected option value {sel_step.default_test_value!r}",
+                                    description=f"Verify selected option value {_expected_dom_val!r}",
                                     kind=AssertionKind.TO_HAVE_VALUE,
                                     target_property=sel_step.target_property,
-                                    expected_value=sel_step.default_test_value,
+                                    expected_value=_expected_dom_val,
                                 ),
                             )
                         )
@@ -2191,7 +2242,7 @@ def compile_trace_to_test_plan_ir(
                     if len(val) >= 3 and val.lower() not in stop_words and any(w in val.lower() for w in scope_lower.split() if len(w) >= 4 and w not in stop_words):
                         matched_nodes.append((c, val))
 
-            # Deduplicate matched nodes: prefer interactive role (e.g. menuitem) over generic/text for same label
+            # Deduplicate matched nodes: prefer delta-grounded and interactive roles over generic/text for same label
             label_to_best_node = {}
             for node, label in matched_nodes:
                 match_key = label[0] if isinstance(label, tuple) else label
@@ -2199,9 +2250,46 @@ def compile_trace_to_test_plan_ir(
                     label_to_best_node[match_key] = (node, label)
                 else:
                     curr_node, _ = label_to_best_node[match_key]
-                    if curr_node.role in ("text", "generic") and node.role not in ("text", "generic"):
+                    if (not curr_node.in_causal_delta and node.in_causal_delta) or (
+                        curr_node.role in ("text", "generic") and node.role not in ("text", "generic")
+                    ):
                         label_to_best_node[match_key] = (node, label)
             unique_matched = list(label_to_best_node.values())
+
+            # Prefer delta-grounded assertions over unchanged pre-existing headings when post-action changes exist
+            if unique_matched and action_steps:
+                _has_post_action_delta = bool(
+                    changed_text_deltas
+                    or any(a.get("transient_events") for a in actions if isinstance(a, dict))
+                    or any(
+                        a.get("after_control_states")
+                        and a.get("before_control_states") != a.get("after_control_states")
+                        for a in actions
+                        if isinstance(a, dict)
+                    )
+                    or any(
+                        str(a.get("before_url") or "") != str(a.get("after_url") or "")
+                        for a in actions
+                        if isinstance(a, dict)
+                    )
+                    or any(
+                        c.in_causal_delta and not delta_oracle.is_preexisting_node(c.role, c.exact_text or c.name)
+                        for c in causal_candidates
+                    )
+                )
+                if _has_post_action_delta:
+                    unique_matched = [
+                        (node, label_data)
+                        for node, label_data in unique_matched
+                        if not (
+                            node.role == "heading"
+                            and not node.in_causal_delta
+                            and delta_oracle.is_preexisting_node(
+                                "heading",
+                                label_data[0] if isinstance(label_data, tuple) else label_data,
+                            )
+                        )
+                    ]
 
             if unique_matched:
                 for node, label_data in unique_matched:
@@ -2470,6 +2558,11 @@ def compile_trace_to_test_plan_ir(
                         target_lm in ("contentinfo", "banner") and not any(p in scope_lower for p in ("footer", "banner", "header"))
                     ):
                         prop_name = make_property_name("text", grounded_target, idx)
+                        if action_steps and (
+                            delta_oracle.is_preexisting_node(target_role, grounded_target)
+                            or (ablation_feedback and ablation_feedback.is_property_excluded(prop_name))
+                        ):
+                            continue
 
                         container_scope = None
                         if target_lm and target_lm in ("main", "dialog", "navigation", "region", "menu"):
@@ -2521,7 +2614,17 @@ def compile_trace_to_test_plan_ir(
         )
         if not is_auth_form:
             for act_step in action_steps:
-                if act_step.kind == ActionKind.FILL and act_step.default_test_value and len(act_step.default_test_value) >= 4:
+                if act_step.kind == ActionKind.FILL and act_step.default_test_value and (
+                    len(act_step.default_test_value) >= 4
+                    or (
+                        len(act_step.default_test_value.strip()) >= 1
+                        and delta_oracle.should_use_value_readback(
+                            value=act_step.default_test_value,
+                            target_property=act_step.target_property,
+                            was_created_earlier=False,
+                        )
+                    )
+                ):
                     val = act_step.default_test_value
                     val_low = val.lower()
                     in_final = (val_low in final_snap_lower) if final_snap_lower else True
@@ -2529,43 +2632,166 @@ def compile_trace_to_test_plan_ir(
                     if not in_final and not was_created_earlier:
                         continue
                     if not any(c.assertion and (c.assertion.expected_value == val or (c.assertion.target_property and "readback" in c.assertion.target_property)) for c in spec_flow):
-                        cap = act_step.target_property[0].upper() + act_step.target_property[1:]
-                        readback_prop = f"readback{cap}"
-                        dup_c = 2
-                        while readback_prop in used_prop_names:
-                            readback_prop = f"readback{cap}{dup_c}"
-                            dup_c += 1
-                        used_prop_names.add(readback_prop)
-                        locators.append(
-                            LocatorChainIR(
-                                property_name=readback_prop,
-                                match_mode=MatchMode.TEXT_SUBSTRING,
-                                value=val,
-                                nth_index=0,
-                            )
+                        use_value_check = delta_oracle.should_use_value_readback(
+                            value=val,
+                            target_property=act_step.target_property,
+                            was_created_earlier=was_created_earlier,
                         )
-                        if not in_final and was_created_earlier:
-                            rb_kind = AssertionKind.NOT_TO_BE_VISIBLE
-                            rb_desc = f"Verify deleted payload {val!r} is no longer visible"
+                        if use_value_check and in_final:
+                            spec_flow.append(
+                                SpecCallIR(
+                                    step_type="assertion",
+                                    assertion=AssertionIR(
+                                        obligation_id=f"O{obs_idx}",
+                                        provenance=ProvenanceTag.OBSERVED_OUTCOME,
+                                        description=f"Persistence readback: verify input {act_step.target_property} retains {val!r}",
+                                        kind=AssertionKind.TO_HAVE_VALUE,
+                                        target_property=act_step.target_property,
+                                        expected_value=val,
+                                    ),
+                                )
+                            )
                         else:
-                            rb_kind = AssertionKind.TO_BE_VISIBLE
-                            rb_desc = f"Persistence readback: verify payload {val!r} rendered in destination view"
+                            cap = act_step.target_property[0].upper() + act_step.target_property[1:]
+                            readback_prop = f"readback{cap}"
+                            dup_c = 2
+                            while readback_prop in used_prop_names:
+                                readback_prop = f"readback{cap}{dup_c}"
+                                dup_c += 1
+                            used_prop_names.add(readback_prop)
+                            locators.append(
+                                LocatorChainIR(
+                                    property_name=readback_prop,
+                                    match_mode=MatchMode.TEXT_SUBSTRING,
+                                    value=val,
+                                    nth_index=0,
+                                )
+                            )
+                            if not in_final and was_created_earlier:
+                                rb_kind = AssertionKind.NOT_TO_BE_VISIBLE
+                                rb_desc = f"Verify deleted payload {val!r} is no longer visible"
+                            else:
+                                rb_kind = AssertionKind.TO_BE_VISIBLE
+                                rb_desc = f"Persistence readback: verify payload {val!r} rendered in destination view"
+                            spec_flow.append(
+                                SpecCallIR(
+                                    step_type="assertion",
+                                    assertion=AssertionIR(
+                                        obligation_id=f"O{obs_idx}",
+                                        provenance=ProvenanceTag.OBSERVED_OUTCOME,
+                                        description=rb_desc,
+                                        kind=rb_kind,
+                                        target_property=readback_prop,
+                                    ),
+                                )
+                            )
+                        obs_idx += 1
+                        assertion_added = True
+                        if not changed_text_deltas:
+                            verified_phrase_added = True
+
+        if ablation_feedback and getattr(ablation_feedback, "differential_witnesses", ()):
+            for w in ablation_feedback.differential_witnesses:
+                w_kind = str(w.get("kind") or "")
+                w_role = str(w.get("target_role") or "")
+                w_name = str(w.get("target_name") or "")
+                w_val = str(w.get("expected_value") or "")
+                w_prop = str(w.get("target_property") or "")
+                if w_kind == "to_have_url" and w_val:
+                    if not any(c.assertion and c.assertion.kind == AssertionKind.TO_HAVE_URL and c.assertion.expected_value == w_val for c in spec_flow):
                         spec_flow.append(
                             SpecCallIR(
                                 step_type="assertion",
                                 assertion=AssertionIR(
                                     obligation_id=f"O{obs_idx}",
-                                    provenance=ProvenanceTag.OBSERVED_OUTCOME,
-                                    description=rb_desc,
-                                    kind=rb_kind,
-                                    target_property=readback_prop,
+                                    provenance=ProvenanceTag.STATE_TRANSITION,
+                                    description=f"Pin URL transition to {w_val!r}",
+                                    kind=AssertionKind.TO_HAVE_URL,
+                                    expected_value=w_val,
                                 ),
                             )
                         )
                         obs_idx += 1
                         assertion_added = True
-                        if not changed_text_deltas:
-                            verified_phrase_added = True
+                    continue
+
+                if w_kind in ("to_have_value", "to_be_checked"):
+                    matched_step = next(
+                        (
+                            a for a in action_steps
+                            if a.target_property and (
+                                a.target_property == w_prop
+                                or (w_name and w_name.lower() in a.target_property.lower())
+                            )
+                        ),
+                        None,
+                    )
+                    pin_prop = matched_step.target_property if matched_step else w_prop
+                    if not pin_prop and w_name:
+                        pin_prop = _allocate_locator_for_target(
+                            {"role": w_role or "textbox", "name": w_name},
+                            default_role_hint=w_role or "textbox",
+                        )
+                    if pin_prop:
+                        ak = AssertionKind.TO_HAVE_VALUE if w_kind == "to_have_value" else AssertionKind.TO_BE_CHECKED
+                        if not any(c.assertion and c.assertion.kind == ak and c.assertion.target_property == pin_prop for c in spec_flow):
+                            spec_flow.append(
+                                SpecCallIR(
+                                    step_type="assertion",
+                                    assertion=AssertionIR(
+                                        obligation_id=f"O{obs_idx}",
+                                        provenance=ProvenanceTag.STATE_TRANSITION,
+                                        description=f"Pin differential state for {pin_prop}",
+                                        kind=ak,
+                                        target_property=pin_prop,
+                                        expected_value=w_val if ak == AssertionKind.TO_HAVE_VALUE else None,
+                                    ),
+                                )
+                            )
+                            obs_idx += 1
+                            assertion_added = True
+                    continue
+
+                if w_kind in ("not_to_be_visible", "to_contain_text") and (w_name or w_val):
+                    text_target = w_name or w_val
+                    ak = AssertionKind.NOT_TO_BE_VISIBLE if w_kind == "not_to_be_visible" else AssertionKind.TO_CONTAIN_TEXT
+                    if any(
+                        c.assertion and c.assertion.kind == ak and (c.assertion.expected_value == text_target or text_target.lower() in (c.assertion.description or "").lower())
+                        for c in spec_flow
+                    ):
+                        continue
+                    base_p = make_property_name(w_role or "text", text_target, idx)
+                    pin_p = base_p
+                    dup_i = 2
+                    while pin_p in used_prop_names:
+                        pin_p = f"{base_p}{dup_i}"
+                        dup_i += 1
+                    used_prop_names.add(pin_p)
+                    idx += 1
+                    locators.append(
+                        LocatorChainIR(
+                            property_name=pin_p,
+                            match_mode=MatchMode.TEXT_SUBSTRING,
+                            value=text_target,
+                            nth_index=0,
+                        )
+                    )
+                    spec_flow.append(
+                        SpecCallIR(
+                            step_type="assertion",
+                            assertion=AssertionIR(
+                                obligation_id=f"O{obs_idx}",
+                                provenance=ProvenanceTag.STATE_TRANSITION,
+                                description=f"Pin differential witness {text_target!r}",
+                                kind=ak,
+                                target_property=pin_p,
+                                expected_value=text_target if ak == AssertionKind.TO_CONTAIN_TEXT else None,
+                            ),
+                        )
+                    )
+                    obs_idx += 1
+                    assertion_added = True
+                    verified_phrase_added = True
 
 
 
@@ -2674,18 +2900,80 @@ def compile_trace_to_test_plan_ir(
                 break
 
         if not verified_phrase_added:
+            _raw_select_acts = [
+                a for a in actions
+                if isinstance(a, dict)
+                and (
+                    (isinstance(a.get("action"), dict) and a["action"].get("action") in ("select", "select_option"))
+                    or a.get("action") in ("select", "select_option")
+                )
+            ]
+            _select_act_cursor = 0
             for act_step in action_steps:
                 if act_step.kind == ActionKind.SELECT_OPTION and act_step.default_test_value:
+                    _expected_dom_val = act_step.default_test_value
+                    _raw_sa = (
+                        _raw_select_acts[_select_act_cursor]
+                        if _select_act_cursor < len(_raw_select_acts)
+                        else (_raw_select_acts[-1] if _raw_select_acts else None)
+                    )
+                    _select_act_cursor += 1
+                    if isinstance(_raw_sa, dict):
+                        _sa_before_cs = _raw_sa.get("before_control_states") or []
+                        _sa_after_cs = _raw_sa.get("after_control_states") or []
+                        _sa_b_by_key = {
+                            str(c.get("key") or ""): c
+                            for c in _sa_before_cs
+                            if isinstance(c, dict) and c.get("key")
+                        }
+                        _t_loc = loc_lookup.get(act_step.target_property)
+                        _t_name = str(getattr(_t_loc, "value", "") or "").strip().lower()
+                        _t_role = str(getattr(_t_loc, "role", "") or "").strip().lower()
+                        _resolved_from_cs = None
+                        for _ac in _sa_after_cs:
+                            if not isinstance(_ac, dict):
+                                continue
+                            _ac_role = str(_ac.get("role") or "").strip().lower()
+                            if _ac_role not in ("combobox", "listbox"):
+                                continue
+                            _dv = str(_ac.get("dom_value") or "").strip()
+                            if not _dv:
+                                continue
+                            _sl = str(_ac.get("selected_label") or "").strip()
+                            _ac_name = str(_ac.get("accessible_name") or _ac.get("name") or "").strip().lower()
+                            _bc = _sa_b_by_key.get(str(_ac.get("key") or "")) or {}
+                            _bdv = str(_bc.get("dom_value") or "").strip()
+                            _name_match = bool(_t_name and _ac_name and _t_name == _ac_name)
+                            _role_match = bool(_t_role and _ac_role == _t_role)
+                            if (
+                                _name_match
+                                or (_sl and _sl.lower() == str(act_step.default_test_value).strip().lower())
+                                or _dv == str(act_step.default_test_value).strip()
+                                or (_dv != _bdv and (_role_match or not _t_role))
+                            ):
+                                _resolved_from_cs = _dv
+                                break
+                        if _resolved_from_cs:
+                            _expected_dom_val = _resolved_from_cs
+                        else:
+                            _sa_bv = _raw_sa.get("before_input_values") or {}
+                            _sa_av = _raw_sa.get("after_input_values") or {}
+                            if isinstance(_sa_bv, dict) and isinstance(_sa_av, dict):
+                                for _k, _nv in _sa_av.items():
+                                    _nvs = str(_nv or "").strip()
+                                    if _nvs and _nvs != str(_sa_bv.get(_k, "") or "").strip():
+                                        _expected_dom_val = _nvs
+                                        break
                     spec_flow.append(
                         SpecCallIR(
                             step_type="assertion",
                             assertion=AssertionIR(
                                 obligation_id=f"O{obs_idx}",
                                 provenance=ProvenanceTag.OBSERVED_OUTCOME,
-                                description=f"Verify selected option value {act_step.default_test_value!r}",
+                                description=f"Verify selected option value {_expected_dom_val!r}",
                                 kind=AssertionKind.TO_HAVE_VALUE,
                                 target_property=act_step.target_property,
-                                expected_value=act_step.default_test_value,
+                                expected_value=_expected_dom_val,
                             ),
                         )
                     )
@@ -2807,6 +3095,212 @@ def compile_trace_to_test_plan_ir(
                     break
             if has_later_submit_or_nav:
                 continue
+
+            # Typed ControlSnapshot dispatch (Step 2): prefer structured control states over raw input dicts
+            b_cs_list = act.get("before_control_states") or []
+            a_cs_list = act.get("after_control_states") or []
+            if isinstance(a_cs_list, list) and a_cs_list:
+                b_by_key = {
+                    str(c.get("key") or ""): c
+                    for c in (b_cs_list if isinstance(b_cs_list, list) else [])
+                    if isinstance(c, dict) and c.get("key")
+                }
+                b_by_tuple = {
+                    (str(c.get("role") or ""), str(c.get("accessible_name") or "").strip(), int(c.get("role_index") or 0)): c
+                    for c in (b_cs_list if isinstance(b_cs_list, list) else [])
+                    if isinstance(c, dict)
+                }
+                vis_role_name_counts = Counter(
+                    (str(c.get("role") or "").strip().lower(), str(c.get("accessible_name") or "").strip().lower())
+                    for c in a_cs_list
+                    if isinstance(c, dict) and c.get("visible", True)
+                )
+                has_main_lm_cs = bool(re.search(r"^\s*-\s*main\b", str(final_snap or ""), re.M))
+
+                def _cs_container(c_obj: dict) -> Optional[ContainerScopeIR]:
+                    cr = str(c_obj.get("container_role") or "").strip().lower()
+                    cn = str(c_obj.get("container_name") or "").strip()
+                    if cr in ("main", "dialog", "alertdialog", "region", "row", "listitem"):
+                        if cn:
+                            if cr in ("row", "listitem"):
+                                return ContainerScopeIR(role=cr, match_mode=MatchMode.NONE, has_text=cn)
+                            return ContainerScopeIR(role=cr, match_mode=MatchMode.EXACT, name=cn)
+                        if cr == "main":
+                            return ContainerScopeIR(role="main", match_mode=MatchMode.NONE)
+                    if has_main_lm_cs:
+                        return ContainerScopeIR(role="main", match_mode=MatchMode.NONE)
+                    return None
+
+                def _reuse_or_alloc_cs_locator(c_obj: dict) -> Optional[str]:
+                    nonlocal idx
+                    c_role = str(c_obj.get("role") or "").strip().lower()
+                    acc_name = str(c_obj.get("accessible_name") or "").strip()
+                    c_key = str(c_obj.get("key") or "").strip()
+                    r_idx = max(0, int(c_obj.get("role_index") or 0))
+                    is_named = bool(acc_name and acc_name.lower() != c_role)
+                    for loc in locators:
+                        if loc.role != c_role:
+                            continue
+                        if is_named and loc.value and loc.value.strip().lower() == acc_name.lower():
+                            return loc.property_name
+                        if not is_named and loc.match_mode == MatchMode.NONE and (loc.nth_index or 0) == r_idx:
+                            return loc.property_name
+                    c_scope = _cs_container(c_obj)
+                    if not is_named and c_scope is None:
+                        return None
+                    prop = make_property_name(c_role or "textbox", acc_name or c_key or f"{c_role}_{r_idx}", idx)
+                    dup_c = 2
+                    while prop in used_prop_names:
+                        prop = f"{make_property_name(c_role or 'textbox', acc_name or c_key or c_role, idx)}{dup_c}"
+                        dup_c += 1
+                    used_prop_names.add(prop)
+                    if is_named:
+                        dup_vis = vis_role_name_counts[(c_role, acc_name.lower())] > 1
+                        locators.append(
+                            LocatorChainIR(
+                                property_name=prop,
+                                role=c_role,
+                                match_mode=MatchMode.EXACT,
+                                value=acc_name,
+                                nth_index=r_idx if dup_vis else None,
+                                container=c_scope,
+                            )
+                        )
+                    else:
+                        locators.append(
+                            LocatorChainIR(
+                                property_name=prop,
+                                role=c_role,
+                                match_mode=MatchMode.NONE,
+                                value=None,
+                                nth_index=r_idx,
+                                container=c_scope,
+                            )
+                        )
+                    idx += 1
+                    return prop
+
+                emitted_typed = False
+                for after_c in a_cs_list:
+                    if not isinstance(after_c, dict) or not after_c.get("visible", True):
+                        continue
+                    c_role = str(after_c.get("role") or "").strip().lower()
+                    acc_name = str(after_c.get("accessible_name") or "").strip()
+                    c_key = str(after_c.get("key") or "").strip()
+                    r_idx = max(0, int(after_c.get("role_index") or 0))
+                    before_c = b_by_key.get(c_key) or b_by_tuple.get((c_role, acc_name, r_idx)) or {}
+
+                    # 1. Boolean toggle (checkbox/radio/switch)
+                    if c_role in ("checkbox", "radio", "switch"):
+                        a_chk = after_c.get("checked")
+                        b_chk = before_c.get("checked")
+                        if isinstance(a_chk, bool) and a_chk != b_chk:
+                            t_prop = _reuse_or_alloc_cs_locator(after_c)
+                            if t_prop:
+                                chk_cp = AssertionCheckpoint(
+                                    step_id=f"step_{len(actions)}",
+                                    requirement_id="O1",
+                                    expected_state=f"Control '{acc_name or c_key}' checked state is {a_chk}",
+                                    target_node_or_container=t_prop,
+                                    assertion_type=AssertionKind.TO_BE_CHECKED,
+                                    expected_value=str(a_chk).lower(),
+                                    category=CheckpointCategory.WORKFLOW_OUTCOME,
+                                    evidence=f"ControlSnapshot checked delta: {c_key}: {b_chk!r} -> {a_chk!r}",
+                                )
+                                spec_flow.append(
+                                    SpecCallIR(
+                                        step_type="assertion",
+                                        assertion=AssertionIR(
+                                            obligation_id="O1",
+                                            provenance=ProvenanceTag.EXPLICIT_INTENT,
+                                            description=f"Verify {c_role} '{acc_name or c_key}' is {'checked' if a_chk else 'unchecked'}",
+                                            kind=AssertionKind.TO_BE_CHECKED,
+                                            negated=not a_chk,
+                                            target_property=t_prop,
+                                            checkpoint=chk_cp,
+                                        ),
+                                    )
+                                )
+                                emitted_typed = True
+                                has_behavioral_assertion = True
+                        continue
+
+                    # 2. Select (combobox/listbox)
+                    if c_role in ("combobox", "listbox"):
+                        new_s = str(after_c.get("dom_value") or "").strip()
+                        old_s = str(before_c.get("dom_value") or "").strip()
+                        if new_s and new_s != old_s:
+                            s_prop = _reuse_or_alloc_cs_locator(after_c)
+                            if s_prop:
+                                sel_cp = AssertionCheckpoint(
+                                    step_id=f"step_{len(actions)}",
+                                    requirement_id="O1",
+                                    expected_state=f"Select '{acc_name or c_key}' has DOM value {new_s!r}",
+                                    target_node_or_container=s_prop,
+                                    assertion_type=AssertionKind.TO_HAVE_VALUE,
+                                    expected_value=new_s,
+                                    category=CheckpointCategory.WORKFLOW_OUTCOME,
+                                    evidence=f"ControlSnapshot select delta: {c_key}: {old_s!r} -> {new_s!r}",
+                                )
+                                spec_flow.append(
+                                    SpecCallIR(
+                                        step_type="assertion",
+                                        assertion=AssertionIR(
+                                            obligation_id="O1",
+                                            provenance=ProvenanceTag.EXPLICIT_INTENT,
+                                            description=f"Verify select '{acc_name or c_key}' has value {new_s!r}",
+                                            kind=AssertionKind.TO_HAVE_VALUE,
+                                            target_property=s_prop,
+                                            expected_value=new_s,
+                                            checkpoint=sel_cp,
+                                        ),
+                                    )
+                                )
+                                emitted_typed = True
+                                has_behavioral_assertion = True
+                        continue
+
+                    # 3. Value input (textbox/searchbox/spinbutton/slider)
+                    if c_role in ("textbox", "searchbox", "spinbutton", "slider"):
+                        new_s = str(after_c.get("dom_value") or "").strip()
+                        old_s = str(before_c.get("dom_value") or "").strip()
+                        if new_s and new_s != old_s and new_s != "[FILLED]":
+                            v_prop = _reuse_or_alloc_cs_locator(after_c)
+                            if v_prop:
+                                is_random = bool(_uuid_or_random_re.match(new_s))
+                                val_cp = AssertionCheckpoint(
+                                    step_id=f"step_{len(actions)}",
+                                    requirement_id="O1",
+                                    expected_state=f"Input '{acc_name or c_key}' value updated from {old_s!r} to non-empty value",
+                                    target_node_or_container=v_prop,
+                                    assertion_type=AssertionKind.TO_HAVE_VALUE,
+                                    expected_value="/.+/" if is_random else new_s,
+                                    category=CheckpointCategory.WORKFLOW_OUTCOME,
+                                    evidence=f"ControlSnapshot value delta: {c_key}: {old_s!r} -> {new_s!r}",
+                                )
+                                spec_flow.append(
+                                    SpecCallIR(
+                                        step_type="assertion",
+                                        assertion=AssertionIR(
+                                            obligation_id="O1",
+                                            provenance=ProvenanceTag.EXPLICIT_INTENT,
+                                            description=f"Verify {c_role} '{acc_name or c_key}' has value {new_s!r}",
+                                            kind=AssertionKind.TO_HAVE_VALUE,
+                                            target_property=v_prop,
+                                            expected_value=None if is_random else new_s,
+                                            expected_regex_pattern=".+" if is_random else None,
+                                            expected_regex_flags="",
+                                            checkpoint=val_cp,
+                                        ),
+                                    )
+                                )
+                                emitted_typed = True
+                                has_behavioral_assertion = True
+                if emitted_typed:
+                    break
+                continue
+
+            # Legacy fallback (only when after_control_states is empty)
             b_vals = act.get("before_input_values") or {}
             a_vals = act.get("after_input_values") or {}
             if not isinstance(b_vals, dict) or not isinstance(a_vals, dict):
@@ -2815,24 +3309,37 @@ def compile_trace_to_test_plan_ir(
             for k, new_v in a_vals.items():
                 old_v = str(b_vals.get(k, "") or "")
                 new_s = str(new_v or "").strip()
-                if new_s and new_s != old_v and new_s != "[FILLED]":
+                if new_s and new_s != old_v and new_s != "[FILLED]" and new_s.lower() not in ("true", "false"):
                     changed_entry = (str(k), old_v, new_s)
                     break
             if changed_entry:
                 f_key, old_v, new_s = changed_entry
-                # Match existing textbox/input locator or create a semantic textbox locator
+                # Match existing textbox/input locator or snapshot node before falling back
                 val_prop = None
                 for loc in locators:
-                    if loc.role in ("textbox", "searchbox", "spinbutton") and (
+                    if loc.role in ("textbox", "searchbox", "spinbutton", "combobox") and (
                         not loc.value or f_key.lower() in loc.value.lower() or loc.value.lower() in f_key.lower()
                     ):
                         val_prop = loc.property_name
                         break
                 if not val_prop:
-                    val_prop = make_property_name("textbox", f_key or "generated_value", idx)
+                    _snap_input_nodes = [
+                        n for n in parse_snapshot_nodes(str(final_snap or ""))
+                        if n.get("role") in ("textbox", "searchbox", "spinbutton", "combobox")
+                    ]
+                    _matched_snap = next(
+                        (
+                            n for n in _snap_input_nodes
+                            if n.get("name") and (f_key.lower() in n["name"].lower() or n["name"].lower() in f_key.lower())
+                        ),
+                        None,
+                    )
+                    _fb_role = (_matched_snap.get("role") if _matched_snap else None) or "textbox"
+                    _fb_name = (_matched_snap.get("name") if _matched_snap else None) or None
+                    val_prop = make_property_name(_fb_role, _fb_name or f_key or "generated_value", idx)
                     dup_c = 2
                     while val_prop in used_prop_names:
-                        val_prop = f"{make_property_name('textbox', f_key or 'generated_value', idx)}{dup_c}"
+                        val_prop = f"{make_property_name(_fb_role, _fb_name or f_key or 'generated_value', idx)}{dup_c}"
                         dup_c += 1
                     used_prop_names.add(val_prop)
                     has_main_landmark = bool(
@@ -2842,16 +3349,27 @@ def compile_trace_to_test_plan_ir(
                         has_main_landmark = bool(
                             re.search(r"^\s*-\s*main\b", str(actions[-1].get("after_snapshot") or ""), re.M)
                         )
-                    locators.append(
-                        LocatorChainIR(
-                            property_name=val_prop,
-                            role="textbox",
-                            match_mode=MatchMode.NONE if has_main_landmark else MatchMode.REGEX,
-                            value=None if has_main_landmark else ".*",
-                            nth_index=0,
-                            container=ContainerScopeIR(role="main", match_mode=MatchMode.NONE) if has_main_landmark else None,
+                    if _fb_name:
+                        locators.append(
+                            LocatorChainIR(
+                                property_name=val_prop,
+                                role=_fb_role,
+                                match_mode=MatchMode.EXACT,
+                                value=_fb_name,
+                                container=ContainerScopeIR(role="main", match_mode=MatchMode.NONE) if has_main_landmark else None,
+                            )
                         )
-                    )
+                    else:
+                        locators.append(
+                            LocatorChainIR(
+                                property_name=val_prop,
+                                role=_fb_role,
+                                match_mode=MatchMode.NONE if has_main_landmark else MatchMode.REGEX,
+                                value=None if has_main_landmark else ".*",
+                                nth_index=0,
+                                container=ContainerScopeIR(role="main", match_mode=MatchMode.NONE) if has_main_landmark else None,
+                            )
+                        )
                     idx += 1
                 is_random = bool(_uuid_or_random_re.match(new_s))
                 val_cp = AssertionCheckpoint(
@@ -2974,14 +3492,34 @@ def compile_trace_to_test_plan_ir(
         _url_transitioned = bool(
             _b_url and _a_url and _b_url.rstrip("/") != _a_url.rstrip("/")
         )
+        _snaps_raw = compact_trace.get("snapshots")
+        _first_snap = (
+            list(_snaps_raw.values())[0]
+            if isinstance(_snaps_raw, dict) and _snaps_raw
+            else (_snaps_raw[0] if isinstance(_snaps_raw, list) and _snaps_raw else "")
+        )
+        _initial_baseline_snap = str(
+            compact_trace.get("initial_snapshot")
+            or _first_snap
+            or (actions[0].get("before_snapshot") if actions and isinstance(actions[0], dict) else "")
+            or ""
+        )
+        _baseline_role_texts = {
+            (
+                str(n.get("role") or "").strip().lower(),
+                str(n.get("exact_text") or n.get("name") or "").strip().lower(),
+            )
+            for n in parse_snapshot_nodes(_initial_baseline_snap)
+            if str(n.get("exact_text") or n.get("name") or "").strip()
+        }
         _best_cand = None
         for pass_delta in (True, False):
             for c in sorted(
                 causal_candidates,
                 key=lambda x: (
                     0 if x.in_causal_delta else 1,
-                    0 if re.search(r"\b(?:welcome|created|success(?:ful(?:ly)?)?|confirmed|thank\s+you)\b", (x.exact_text or x.name or ""), re.I) else 1,
-                    0 if x.role in ("heading", "status", "alert") else 1,
+                    0 if re.search(r"\b(?:welcome|created|success(?:ful(?:ly)?)?|confirmed|thank(?:s|\s+you)?)\b", (x.exact_text or x.name or ""), re.I) else 1,
+                    0 if x.role in ("heading", "status", "alert") else (2 if x.role == "link" else 1),
                 ),
             ):
                 if pass_delta and not c.in_causal_delta:
@@ -2993,6 +3531,8 @@ def compile_trace_to_test_plan_ir(
                     continue
                 cand_txt = (c.exact_text or c.name or "").strip()
                 if not cand_txt or not _is_valid_text_assertion_candidate(cand_txt):
+                    continue
+                if (c.role.lower(), cand_txt.lower()) in _baseline_role_texts:
                     continue
                 if cand_txt.lower() in _act_labels_low:
                     continue
@@ -3074,6 +3614,84 @@ def compile_trace_to_test_plan_ir(
                 )
             )
             assertion_added = True
+        else:
+            # v1.2.1 Final Polish: Promote positive transient toast/snackbar events to O1 when no persistent delta exists
+            _toast_cand = None
+            for act in reversed(actions):
+                if not isinstance(act, dict):
+                    continue
+                _t_events: list[dict] = []
+                if isinstance(act.get("transient_events"), list):
+                    _t_events.extend(act["transient_events"])
+                _after_ren = str(act.get("after_rendered") or "")
+                if "__QA_TRANSIENT_EVENTS__:" in _after_ren:
+                    import json as _json_toast
+                    for _tline in _after_ren.splitlines():
+                        if _tline.startswith("__QA_TRANSIENT_EVENTS__:"):
+                            try:
+                                _parsed_ev = _json_toast.loads(_tline.split("__QA_TRANSIENT_EVENTS__:", 1)[1])
+                                if isinstance(_parsed_ev, list):
+                                    _t_events.extend(_parsed_ev)
+                            except Exception:
+                                pass
+                for _ev in reversed(_t_events):
+                    if not isinstance(_ev, dict):
+                        continue
+                    _t_txt = str(_ev.get("text") or "").strip()
+                    _t_role = str(_ev.get("role") or "status").strip().lower()
+                    if not _t_txt or not _is_valid_text_assertion_candidate(_t_txt):
+                        continue
+                    if re.search(r"\b(?:invalid|error|failed|required|must\s+be|already\s+exists|please\s+fill)\b", _t_txt, re.I):
+                        continue
+                    if _t_txt.lower() in _act_labels_low:
+                        continue
+                    if any((_rk, _t_txt.lower()) in _baseline_role_texts for _rk in (_t_role, "status", "alert", "text", "generic")):
+                        continue
+                    _toast_cand = (_t_role, _t_txt)
+                    break
+                if _toast_cand:
+                    break
+            if _toast_cand:
+                _t_role, _t_txt = _toast_cand
+                _t_prop = make_property_name("text", _t_txt, idx)
+                dup_t = 2
+                while _t_prop in used_prop_names:
+                    _t_prop = f"{make_property_name('text', _t_txt, idx)}{dup_t}"
+                    dup_t += 1
+                used_prop_names.add(_t_prop)
+                locators.append(
+                    LocatorChainIR(
+                        property_name=_t_prop,
+                        role=None,
+                        match_mode=MatchMode.TEXT_SUBSTRING,
+                        value=_t_txt,
+                    )
+                )
+                idx += 1
+                spec_flow.append(
+                    SpecCallIR(
+                        step_type="assertion",
+                        assertion=AssertionIR(
+                            obligation_id="O1",
+                            provenance=ProvenanceTag.EXPLICIT_INTENT,
+                            description=f"Verify transient confirmation '{_t_txt}' is displayed",
+                            kind=AssertionKind.TO_CONTAIN_TEXT,
+                            target_property=_t_prop,
+                            expected_value=_t_txt,
+                            checkpoint=AssertionCheckpoint(
+                                step_id=f"step_{len(actions) + 1}",
+                                requirement_id="O1",
+                                expected_state=f"Verify {_t_txt} is displayed",
+                                target_node_or_container=_t_txt,
+                                assertion_type=AssertionKind.TO_CONTAIN_TEXT,
+                                expected_value=_t_txt,
+                                category=CheckpointCategory.WORKFLOW_OUTCOME,
+                                evidence=f"Transient toast/snackbar observed: {_t_txt}",
+                            ),
+                        ),
+                    )
+                )
+                assertion_added = True
 
     if not assertion_added:
 
@@ -4070,6 +4688,17 @@ def build_locator_chain_ir(
 
     """
 
+    role = (target.get("role") or "").strip()
+    raw_name = (target.get("name") or "").strip()
+    is_zero_box = not bool(target.get("is_visible", True)) or (
+        target.get("box_w", 1) == 0 or target.get("box_h", 1) == 0
+    )
+    has_click_wrapper = bool(
+        target.get("click_wrapper_ref")
+        or str(target.get("click_wrapper_role") or "").strip().lower() in ("generic", "label")
+    )
+    is_clipped_toggle = bool(role in ("checkbox", "radio", "switch") and (is_zero_box or has_click_wrapper))
+
     # v1.2 Step 1: Authoritative live captured_locator fast path (verified count() === 1 at capture time)
     _cap_ver_raw = target.get("captured_locator_verified")
     _cap_ver = _cap_ver_raw is True or (isinstance(_cap_ver_raw, str) and _cap_ver_raw.strip().lower() == "true")
@@ -4079,15 +4708,16 @@ def build_locator_chain_ir(
         if (isinstance(_cap_cnt_raw, int) and not isinstance(_cap_cnt_raw, bool))
         else (int(_cap_cnt_raw.strip()) if isinstance(_cap_cnt_raw, str) and _cap_cnt_raw.strip().isdigit() else None)
     )
+    _cap_loc_str = target.get("captured_locator").strip() if isinstance(target.get("captured_locator"), str) else ""
     if (
         _cap_ver
         and _cap_cnt == 1
-        and isinstance(target.get("captured_locator"), str)
-        and target["captured_locator"].strip()
+        and _cap_loc_str
+        and not (is_clipped_toggle and _cap_loc_str.startswith("getByLabel("))
     ):
         from utils.locator_parser import parse_raw_locator_expr, parsed_to_locator_chain_ir, strip_trailing_index
 
-        _parsed_live = parse_raw_locator_expr(target["captured_locator"].strip())
+        _parsed_live = parse_raw_locator_expr(_cap_loc_str)
         if _parsed_live is not None and not _parsed_live.is_naked_interactive_role:
             return parsed_to_locator_chain_ir(
                 strip_trailing_index(_parsed_live),
@@ -4262,6 +4892,7 @@ def build_locator_chain_ir(
 
                 obs_idx = None
 
+        _use_text_exact = bool(is_zero_box and role in ("checkbox", "radio", "switch") and raw_name)
         return LocatorChainIR(
 
             property_name=property_name,
@@ -4278,9 +4909,9 @@ def build_locator_chain_ir(
 
             ),
 
-            role=role,
+            role=None if _use_text_exact else role,
 
-            match_mode=match_mode,
+            match_mode=MatchMode.TEXT_EXACT if _use_text_exact else match_mode,
 
             value=base_label if has_badge else raw_name,
 
@@ -4295,6 +4926,50 @@ def build_locator_chain_ir(
 
 
     # Case B: Non-ARIA fallback (disconnected label placeholder or exact visible text)
+
+    # Unnamed native checkbox/radio/switch -> emit role locator with nth_index (never TEXT_EXACT / property_name)
+    if role in ("checkbox", "radio", "switch") and not is_clipped_toggle and (not raw_name or raw_name.lower() == role.lower()):
+        container = target.get("container") or {}
+        scope = None
+        if isinstance(container, dict) and container.get("role"):
+            c_role = str(container["role"]).strip().lower()
+            c_anchor = str(container.get("anchor") or container.get("name") or "").strip()
+            if c_role in ("row", "listitem", "region", "group", "article", "dialog", "form"):
+                if c_anchor:
+                    scope = ContainerScopeIR(role=c_role, match_mode=MatchMode.NONE, has_text=c_anchor)
+                else:
+                    scope = ContainerScopeIR(role=c_role, match_mode=MatchMode.NONE)
+        if scope is None:
+            landmark = target.get("landmark") or {}
+            if isinstance(landmark, dict) and landmark.get("role"):
+                lm_name_val = (landmark.get("name") or "").strip() or None
+                scope = ContainerScopeIR(
+                    role=landmark["role"],
+                    match_mode=MatchMode.EXACT if lm_name_val else MatchMode.NONE,
+                    name=lm_name_val,
+                )
+        try:
+            _obs_cnt = int(target.get("observed_count") or 1)
+        except Exception:
+            _obs_cnt = 1
+        try:
+            _ctx_cnt = int(target.get("context_count") or 1)
+        except Exception:
+            _ctx_cnt = 1
+        _raw_idx = target.get("context_index") if target.get("context_index") is not None else target.get("observed_index", 0)
+        try:
+            _obs_idx = int(_raw_idx or 0)
+        except Exception:
+            _obs_idx = 0
+        return LocatorChainIR(
+            property_name=property_name,
+            frames=frames,
+            container=scope,
+            role=role,
+            match_mode=MatchMode.NONE,
+            value=None,
+            nth_index=_obs_idx if (_obs_cnt > 1 or _ctx_cnt > 1) else None,
+        )
 
     # Unlabeled native form control -> emit bare getByRole(role) (never invent fake text)
     if not raw_name and role in ("combobox", "textbox", "spinbutton", "slider", "searchbox"):
@@ -4549,6 +5224,8 @@ def build_locator_chain_ir(
         )
 
         nth_idx = (target.get("context_index") if target.get("context_index") is not None else target.get("observed_index")) if in_scope_count > 1 else None
+        _scope_wrapper_val = (str(target.get("click_wrapper_name") or "") or (base_label if has_badge else raw_name) or raw_name).strip()
+        _scope_use_text_exact = bool(is_clipped_toggle and _scope_wrapper_val)
 
         return LocatorChainIR(
 
@@ -4558,15 +5235,15 @@ def build_locator_chain_ir(
 
             container=scope,
 
-            role=role,
+            role=None if _scope_use_text_exact else role,
 
-            match_mode=match_mode,
+            match_mode=MatchMode.TEXT_EXACT if _scope_use_text_exact else match_mode,
 
-            value=base_label if has_badge else raw_name,
+            value=_scope_wrapper_val if _scope_use_text_exact else (base_label if has_badge else raw_name),
 
             regex_flags="i",
 
-            nth_index=nth_idx,
+            nth_index=None if _scope_use_text_exact else nth_idx,
 
             is_zero_box_wrapper=is_zero_box,
 
@@ -4589,6 +5266,15 @@ def build_locator_chain_ir(
 
 
     # 1. Unique across snapshot -> emit exact: true with no container
+    _use_text_exact = bool(is_clipped_toggle and (target.get("click_wrapper_name") or raw_name))
+    _c_role = None if _use_text_exact else role
+    _c_match_mode = MatchMode.TEXT_EXACT if _use_text_exact else match_mode
+    _c_regex_flags = "i"
+    _c_value = (
+        (str(target.get("click_wrapper_name") or "") or (base_label if has_badge else raw_name) or raw_name).strip()
+        if _use_text_exact
+        else (base_label if has_badge else raw_name)
+    )
 
     if len(exact_matches) <= 1 and observed_count <= 1:
 
@@ -4598,13 +5284,13 @@ def build_locator_chain_ir(
 
             frames=frames,
 
-            role=role,
+            role=_c_role,
 
-            match_mode=match_mode,
+            match_mode=_c_match_mode,
 
-            value=base_label if has_badge else raw_name,
+            value=_c_value,
 
-            regex_flags="i",
+            regex_flags=_c_regex_flags,
 
             is_zero_box_wrapper=is_zero_box,
 
@@ -4621,10 +5307,10 @@ def build_locator_chain_ir(
             property_name=property_name,
             frames=frames,
             container=ContainerScopeIR(role=c_role, match_mode=MatchMode.NONE, has_text=c_anchor),
-            role=role,
-            match_mode=match_mode,
-            value=base_label if has_badge else raw_name,
-            regex_flags="i",
+            role=_c_role,
+            match_mode=_c_match_mode,
+            value=_c_value,
+            regex_flags=_c_regex_flags,
             is_zero_box_wrapper=is_zero_box,
         )
 
@@ -4646,13 +5332,13 @@ def build_locator_chain_ir(
 
         frames=frames,
 
-        role=role,
+        role=_c_role,
 
-        match_mode=match_mode,
+        match_mode=_c_match_mode,
 
-        value=base_label if has_badge else raw_name,
+        value=_c_value,
 
-        regex_flags="i",
+        regex_flags=_c_regex_flags,
 
         nth_index=obs_idx,
 

@@ -70,11 +70,29 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
     def rendered(raw):
         if not raw:
             return {"text": "", "controls": []}
+        if isinstance(raw, dict):
+            normalized = dict(raw)
+            if not isinstance(normalized.get("controls"), list):
+                normalized["controls"] = []
+            if isinstance(normalized.get("text"), str):
+                return normalized
+            return {"text": "", "controls": normalized["controls"]}
         if "### Result" not in raw:
+            if isinstance(raw, str) and raw.lstrip().startswith("{"):
+                try:
+                    parsed = json.loads(raw)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, dict) and isinstance(parsed.get("text"), str):
+                    if not isinstance(parsed.get("controls"), list):
+                        parsed["controls"] = []
+                    return parsed
             return {"text": raw, "controls": []}
         result = json.JSONDecoder().raw_decode(raw.split("### Result", 1)[-1].lstrip())[0]
         if not isinstance(result, dict) or not isinstance(result.get("text"), str):
             raise ValueError("Rendered trace lacks actual observed text")
+        if not isinstance(result.get("controls"), list):
+            result["controls"] = []
         return result
 
     def difference(before, after):
@@ -139,22 +157,49 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
         else:
             matched = [node for node in before if node.ref == record.target.get("ref")]
             target_name = record.target.get("name") or ""
-            if (
-                len(matched) != 1
-                or matched[0].role != record.target.get("role")
-                or (
-                    matched[0].effective_name != target_name
-                    and target_name not in _ax_node_candidate_names(matched[0])
-                    and not (not matched[0].effective_name and target_name == matched[0].role)
+            target_role = record.target.get("role") or ""
+            _cap_verified = record.target.get("captured_locator_verified")
+            _is_cap_verified = _cap_verified is True or str(_cap_verified).strip().lower() == "true"
+            _has_cap_loc = bool(record.target.get("captured_locator") or record.target.get("playwright_locator"))
+            _cw_ref = record.target.get("click_wrapper_ref") or ""
+            _cw_matched = [node for node in before if _cw_ref and node.ref == _cw_ref]
+
+            tier1_ok = (
+                len(matched) == 1
+                and matched[0].role == target_role
+                and (
+                    matched[0].effective_name == target_name
+                    or target_name in _ax_node_candidate_names(matched[0])
+                    or (not matched[0].effective_name and target_name == matched[0].role)
                 )
-            ):
-                raise ValueError("Action target is not bound to its observed AX state")
-            resolved_name = (
-                target_name
-                if target_name and target_name in _ax_node_candidate_names(matched[0])
-                else matched[0].effective_name
             )
-            target = {"role": matched[0].role, "name": resolved_name}
+            if tier1_ok:
+                resolved_name = (
+                    target_name
+                    if target_name and target_name in _ax_node_candidate_names(matched[0])
+                    else matched[0].effective_name
+                )
+                target = {"role": matched[0].role, "name": resolved_name}
+            elif target_role and ((_is_cap_verified and _has_cap_loc) or _cw_matched):
+                role_name_matches = [
+                    node for node in before
+                    if node.role == target_role
+                    and (
+                        node.effective_name == target_name
+                        or target_name in _ax_node_candidate_names(node)
+                    )
+                ]
+                resolved_name = (
+                    role_name_matches[0].effective_name
+                    if role_name_matches
+                    else target_name
+                )
+                target = {"role": target_role, "name": resolved_name}
+            else:
+                raise ValueError("Action target is not bound to its observed AX state")
+        for _cw_k in ("click_wrapper_ref", "click_wrapper_role", "click_wrapper_name"):
+            if record.target.get(_cw_k):
+                target[_cw_k] = record.target[_cw_k]
         if record.target.get("playwright_locator"):
             target["playwright_locator"] = record.target["playwright_locator"]
         if record.target.get("captured_locator"):
@@ -292,6 +337,10 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
             step["before_input_values"] = dict(record.before_input_values)
         if record.after_input_values:
             step["after_input_values"] = dict(record.after_input_values)
+        if getattr(record, "before_control_states", None):
+            step["before_control_states"] = [c.model_dump() for c in record.before_control_states]
+        if getattr(record, "after_control_states", None):
+            step["after_control_states"] = [c.model_dump() for c in record.after_control_states]
         if getattr(record, "observed_wait_ms", 0):
             step["observed_wait_ms"] = int(record.observed_wait_ms)
         result["actions"].append(step)
@@ -383,21 +432,145 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
         # This projection feeds the deterministic compiler; numeric LLM requests
         # still receive only their separately bounded field/candidate tables.
         max_characters = min(120000, 40000 + max(0, len(result['actions'])) * 12000)
-    if len(json.dumps(result, ensure_ascii=False)) > max_characters:
-        # Prune verbose baseline/record payloads before failing the synthesis budget.
+    def _serialized_len(obj: dict) -> int:
+        return len(json.dumps(obj, ensure_ascii=False))
+
+    _INVARIANT_MARKERS = (
+        "alert",
+        "status",
+        "aria-live",
+        "aria-invalid",
+        "aria-errormessage",
+        "dialog",
+        "portal",
+        "validation",
+        "error",
+    )
+
+    def _is_invariant_entry(item) -> bool:
+        if isinstance(item, str):
+            low = item.lower()
+            return any(m in low for m in _INVARIANT_MARKERS)
+        if isinstance(item, dict):
+            role = str(item.get("role") or "").lower()
+            if role in ("alert", "status", "dialog", "alertdialog"):
+                return True
+            if any(item.get(k) for k in ("aria-live", "aria-invalid", "aria-errormessage", "live", "invalid", "errormessage")):
+                return True
+            return any(_is_invariant_entry(v) for v in item.values() if isinstance(v, (str, dict)))
+        if isinstance(item, list):
+            return any(_is_invariant_entry(v) for v in item)
+        return False
+
+    def _cap_str(s: str, limit: int = 200) -> str:
+        if len(s) <= limit:
+            return s
+        half = max(20, (limit - 23) // 2)
+        return s[:half] + " ... [text compacted] ... " + s[-half:]
+
+    def _prune_non_invariant_list(items: list, limit: int, cap_strings: bool = True) -> list:
+        invariant = [x for x in items if _is_invariant_entry(x)]
+        bulk = [x for x in items if not _is_invariant_entry(x)]
+        if cap_strings:
+            capped_bulk = []
+            for x in bulk[:limit]:
+                if isinstance(x, str):
+                    capped_bulk.append(_cap_str(x, 200))
+                elif isinstance(x, list):
+                    capped_bulk.append([_cap_str(el, 200) if isinstance(el, str) else el for el in x])
+                else:
+                    capped_bulk.append(x)
+            bulk = capped_bulk
+        else:
+            bulk = bulk[:limit]
+        return invariant + bulk
+
+    if _serialized_len(result) > max_characters:
+        # Stage 1: Prune verbose baseline/record payloads while keeping action invariants intact.
         if "rendered_baseline" in result and isinstance(result["rendered_baseline"], list):
             result["rendered_baseline"] = result["rendered_baseline"][:40]
         if "observed_baseline" in result and isinstance(result["observed_baseline"], list):
             result["observed_baseline"] = result["observed_baseline"][:60]
         if "final_role_records" in result and isinstance(result["final_role_records"], list):
             result["final_role_records"] = result["final_role_records"][:60]
-    if len(json.dumps(result, ensure_ascii=False)) > max_characters:
+
+    if _serialized_len(result) > max_characters:
+        # Stage 2: Drop non-essential baseline lists and cap decorative strings (<= 200 chars).
         if "rendered_baseline" in result:
             result["rendered_baseline"] = []
         if "observed_baseline" in result and isinstance(result["observed_baseline"], list):
             result["observed_baseline"] = result["observed_baseline"][:20]
         if "final_role_records" in result:
             result["final_role_records"] = []
-    if len(json.dumps(result, ensure_ascii=False)) > max_characters:
-        raise ValueError("Scoped workflow evidence exceeds synthesis context budget; refine observation scope before generation")
+        if isinstance(result.get("final_role_names"), list):
+            result["final_role_names"] = _prune_non_invariant_list(result["final_role_names"], 40)
+        if isinstance(result.get("final_observed_text_lines"), list):
+            result["final_observed_text_lines"] = _prune_non_invariant_list(result["final_observed_text_lines"], 25)
+
+    if _serialized_len(result) > max_characters:
+        # Stage 3: Compact oversized snapshots and non-invariant delta lists while preserving
+        # target, role, name, landmark, container, observed_index, control_states, live-region/dialog deltas,
+        # and same-origin mutation network summaries.
+        def compact_delta_value(value, list_limit: int = 10):
+            """Bound individual non-invariant evidence strings and bulk delta rows."""
+            if isinstance(value, str):
+                return value if _is_invariant_entry(value) else _cap_str(value, 200)
+            if isinstance(value, list):
+                return [compact_delta_value(item, list_limit) for item in _prune_non_invariant_list(value, list_limit, cap_strings=False)]
+            if isinstance(value, dict):
+                return {key: compact_delta_value(item, list_limit) for key, item in value.items()}
+            return value
+
+        if isinstance(result.get("final_role_names"), list):
+            result["final_role_names"] = _prune_non_invariant_list(result["final_role_names"], 20)
+        if isinstance(result.get("final_observed_text_lines"), list):
+            result["final_observed_text_lines"] = _prune_non_invariant_list(result["final_observed_text_lines"], 15)
+
+        act_list = result.get("actions")
+        if isinstance(act_list, list):
+            for act_item in act_list:
+                if not isinstance(act_item, dict):
+                    continue
+                for snap_k in ("before_snapshot", "after_snapshot"):
+                    s_val = act_item.get(snap_k)
+                    if isinstance(s_val, str) and len(s_val) > 2000:
+                        act_item[snap_k] = (
+                            s_val[:1200]
+                            + "\n... [snapshot compacted for synthesis budget] ...\n"
+                            + s_val[-800:]
+                        )
+                for delta_k in ("rendered_text_delta", "rendered_control_delta", "semantic_delta"):
+                    d_val = act_item.get(delta_k)
+                    if isinstance(d_val, dict):
+                        act_item[delta_k] = compact_delta_value(d_val, list_limit=10)
+        if isinstance(result.get("settled_semantic_delta"), dict):
+            result["settled_semantic_delta"] = compact_delta_value(result["settled_semantic_delta"], list_limit=10)
+        if isinstance(result.get("settled_rendered_text_delta"), dict):
+            result["settled_rendered_text_delta"] = compact_delta_value(result["settled_rendered_text_delta"], list_limit=10)
+
+    if _serialized_len(result) > max_characters:
+        # Stage 4: Aggressive bulk pruning down to minimum non-invariant caps while keeping invariants intact.
+        if isinstance(result.get("final_role_names"), list):
+            result["final_role_names"] = _prune_non_invariant_list(result["final_role_names"], 10)
+        if isinstance(result.get("final_observed_text_lines"), list):
+            result["final_observed_text_lines"] = _prune_non_invariant_list(result["final_observed_text_lines"], 5)
+        result.pop("duplicate_roles", None)
+        result.pop("non_visible_targets", None)
+        act_list = result.get("actions")
+        if isinstance(act_list, list):
+            for act_item in act_list:
+                if not isinstance(act_item, dict):
+                    continue
+                for delta_k in ("rendered_text_delta", "rendered_control_delta", "semantic_delta"):
+                    d_val = act_item.get(delta_k)
+                    if isinstance(d_val, dict):
+                        for dk, dv in list(d_val.items()):
+                            if isinstance(dv, list):
+                                d_val[dk] = _prune_non_invariant_list(dv, 5)
+
+    final_len = _serialized_len(result)
+    if final_len > max_characters:
+        raise ValueError(
+            f"COMPACTION_OVERFLOW: Scoped workflow evidence ({final_len} chars) exceeds synthesis context budget ({max_characters} chars); refine observation scope before generation"
+        )
     return result
