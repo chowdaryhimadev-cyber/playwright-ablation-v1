@@ -9,8 +9,14 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 from urllib.parse import urljoin, urlparse
 
+from agents.explorer_v2.dom_probes import (
+    DOM_PROBE_JS,
+    build_aria_select_js,
+    build_clear_and_set_input_js,
+    build_occluded_click_fallback_js,
+    build_scroll_js,
+)
 from utils.ax_snapshot_engine import diff_snapshots
-
 
 INTERACTIVE_ROLES = frozenset({
     "button",
@@ -28,6 +34,26 @@ INTERACTIVE_ROLES = frozenset({
 })
 
 
+def _is_mock_mcp(mcp: Any) -> bool:
+    """Return True when MCP is absent or a unit-test AsyncMock/MagicMock."""
+    return not mcp or hasattr(getattr(mcp, "call_tool", None), "assert_called")
+
+
+def _extract_json_from_mcp_result(raw: Any) -> Optional[dict[str, Any]]:
+    """Extract a JSON object from a Playwright MCP browser_evaluate response string."""
+    payload = str(raw or "")
+    if "### Result" in payload:
+        payload = payload.split("### Result", 1)[-1].split("### Ran", 1)[0].strip()
+    m_json = re.search(r"\{.*\}", payload, re.S)
+    if not m_json:
+        return None
+    try:
+        parsed = json.loads(m_json.group(0))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
 def build_semantic_target_identity(
     action: str,
     target: Optional[dict[str, Any]],
@@ -37,7 +63,6 @@ def build_semantic_target_identity(
     key_name: str = "",
 ) -> tuple[str, str, str, str, str]:
     """Return a stable, ref-free semantic target identity for repeat-cycle detection.
-
     Format: (action_type, semantic_role, accessible_name, container_anchor_text, relevant_state_bucket)
     """
     tgt = target or {}
@@ -57,14 +82,12 @@ def build_semantic_target_identity(
             obs_cnt = 1
         if obs_cnt > 1 and tgt.get("observed_index") is not None:
             container_anchor = f"idx:{tgt.get('observed_index')}"
-
-    if action in ("type", "select", "press_key", "wait"):
+    if action in ("type", "select", "press_key", "wait", "scroll"):
         state_bucket = text or option_value or key_name or ""
     elif targeted and role in ("checkbox", "radio", "switch") and tgt.get("checked") is not None:
         state_bucket = f"checked={tgt.get('checked')}"
     else:
         state_bucket = ""
-
     return (action, role, name, container_anchor, state_bucket)
 
 
@@ -120,23 +143,26 @@ def build_focused_snapshot_excerpt(
     workflow: str = "",
     *,
     max_chars: int = 4500,
+    delta_lines: Optional[list[str]] = None,
 ) -> str:
-    """Build a content-prioritized ARIA excerpt that surfaces dialogs, main/headings, and workflow-relevant lines.
-
-    Prevents large navigation/sidebar headers from crowding out search results, product cards, or modals.
+    """Build a priority-tiered ARIA excerpt that guarantees header/dialogs and delta/workflow matches
+    fit before filling remaining budget with <main> content.
+    Prevents large hero/nav regions from starving filtered tables, search results, or modals.
     """
     if not snapshot:
         return ""
     strip_ref = lambda s: re.sub(r"\s*\[(?:ref|cursor|box)=[^\]]+\]", "", s).rstrip()
-    raw_lines = [strip_ref(ln) for ln in snapshot.splitlines() if ln.strip() and not ln.strip().startswith(("### ", "```"))]
+    raw_lines = [
+        strip_ref(ln)
+        for ln in snapshot.splitlines()
+        if ln.strip() and not ln.strip().startswith(("### ", "```"))
+    ]
     if not raw_lines:
         return ""
-
     full_clean = "\n".join(raw_lines)
     if len(full_clean) <= max_chars:
         return full_clean
 
-    # Extract meaningful workflow terms (>= 3 chars, excluding generic stop words)
     stop = {
         "the", "and", "for", "with", "that", "this", "from", "into", "then", "open",
         "page", "verify", "check", "click", "button", "link", "appears", "appear",
@@ -147,22 +173,33 @@ def build_focused_snapshot_excerpt(
         for t in re.findall(r"[a-zA-Z0-9]{3,}", workflow or "")
         if t.lower() not in stop
     ]
-    quoted_terms = [q.strip().lower() for q in re.findall(r"""["']([^"'\n]{2,60})["']""", workflow or "") if q.strip()]
+    quoted_terms = [
+        q.strip().lower() for q in re.findall(r"""["']([^"'\n]{2,60})["']""", workflow or "") if q.strip()
+    ]
     match_terms = list(dict.fromkeys(quoted_terms + wf_terms))[:15]
 
-    selected_indices: set[int] = set()
-    # 1. Always keep first 8 lines (Page URL / title)
-    for idx in range(min(8, len(raw_lines))):
-        selected_indices.add(idx)
-
-    # 2. Always keep open dialog/alertdialog/status/alert regions
+    # Tier 1: Page URL/Title header + open dialogs/alerts/status regions
+    tier1_indices: list[int] = list(range(min(8, len(raw_lines))))
     for idx, ln in enumerate(raw_lines):
         low = ln.lstrip().lower()
         if re.match(r"^-\s+(?:dialog|alertdialog|status|alert)\b", low):
-            for j in range(idx, min(len(raw_lines), idx + 12)):
-                selected_indices.add(j)
+            tier1_indices.extend(range(idx, min(len(raw_lines), idx + 12)))
 
-    # 3. Prioritize main content / primary headings (level 1-2) and their following content
+    # Tier 2: Newly changed delta lines + workflow-matched lines (+/- 2 lines context)
+    tier2_indices: list[int] = []
+    if delta_lines:
+        delta_norm = {strip_ref(dl).strip().lower() for dl in delta_lines if dl and dl.strip()}
+        for idx, ln in enumerate(raw_lines):
+            if ln.strip().lower() in delta_norm:
+                tier2_indices.extend(range(max(0, idx - 1), min(len(raw_lines), idx + 2)))
+    if match_terms:
+        for idx, ln in enumerate(raw_lines):
+            low = ln.lower()
+            if any(term in low for term in match_terms):
+                tier2_indices.extend(range(max(0, idx - 2), min(len(raw_lines), idx + 3)))
+
+    # Tier 3: Main content / primary headings (level 1-2) to fill leftover budget
+    tier3_indices: list[int] = []
     content_start: Optional[int] = None
     for idx, ln in enumerate(raw_lines):
         low = ln.lstrip().lower()
@@ -170,27 +207,36 @@ def build_focused_snapshot_excerpt(
             content_start = idx
             break
     if content_start is not None:
-        for j in range(content_start, min(len(raw_lines), content_start + 80)):
-            selected_indices.add(j)
+        tier3_indices.extend(range(content_start, min(len(raw_lines), content_start + 90)))
+    else:
+        tier3_indices.extend(range(min(8, len(raw_lines)), min(len(raw_lines), 90)))
 
-    # 4. Keep workflow-matched lines with +/- 2 lines of surrounding context
-    if match_terms:
-        for idx, ln in enumerate(raw_lines):
-            low = ln.lower()
-            if any(term in low for term in match_terms):
-                for j in range(max(0, idx - 2), min(len(raw_lines), idx + 3)):
-                    selected_indices.add(j)
+    accepted: set[int] = set()
+    used_chars = 0
 
-    ordered = [raw_lines[i] for i in sorted(selected_indices)]
-    out_lines: list[str] = []
-    total = 0
-    for ln in ordered:
-        add_len = len(ln) + 1
-        if total + add_len > max_chars:
-            break
-        out_lines.append(ln)
-        total += add_len
-    return "\n".join(out_lines)
+    def _allocate(indices: list[int], tier_cap: int) -> None:
+        nonlocal used_chars
+        tier_used = 0
+        for idx in indices:
+            if idx in accepted or not (0 <= idx < len(raw_lines)):
+                continue
+            add_len = len(raw_lines[idx]) + 1
+            if used_chars + add_len > max_chars:
+                continue
+            if tier_used + add_len > tier_cap:
+                continue
+            accepted.add(idx)
+            used_chars += add_len
+            tier_used += add_len
+
+    _allocate(tier1_indices, int(max_chars * 0.30))
+    _allocate(tier2_indices, int(max_chars * 0.55))
+    _allocate(tier3_indices, max_chars - used_chars)
+    # If Tier 3 didn't fill remaining space, allow leftover Tier 2 matches to claim it
+    if used_chars < max_chars:
+        _allocate(tier2_indices, max_chars - used_chars)
+
+    return "\n".join(raw_lines[i] for i in sorted(accepted))
 
 
 def parse_modal_dialog_error(error_text: str) -> Optional[dict[str, str]]:
@@ -224,6 +270,7 @@ def compact_delta_summary(
     dialog_events: Optional[list[dict[str, Any]]] = None,
     before_input_values: Optional[dict[str, str]] = None,
     after_input_values: Optional[dict[str, str]] = None,
+    transient_events: Optional[list[dict[str, Any]]] = None,
     max_chars: int = 600,
 ) -> str:
     """Build a concise URL + control state + dialog + input delta summary capped at ~600 chars."""
@@ -236,6 +283,18 @@ def compact_delta_summary(
             for d in dialog_events[:3]
         ]
         parts.append("Dialog handled: " + "; ".join(dlg_strs))
+    if transient_events:
+        toast_texts: list[str] = []
+        seen_t: set[str] = set()
+        for t in transient_events:
+            txt = str(t.get("text") or "").strip() if isinstance(t, dict) else ""
+            if txt and txt.lower() not in seen_t:
+                seen_t.add(txt.lower())
+                toast_texts.append(txt)
+                if len(toast_texts) >= 3:
+                    break
+        if toast_texts:
+            parts.append(f"Transient toast/status observed: {'; '.join(repr(x) for x in toast_texts)}")
     if before_input_values is not None and after_input_values is not None:
         val_diffs = [
             f"{k}: {before_input_values.get(k, '')!r} -> {v!r}"
@@ -265,6 +324,20 @@ def compact_delta_summary(
         return "No visible URL or ARIA line changes."
     summary = "; ".join(parts)
     return summary[:max_chars]
+
+
+def extract_added_snapshot_lines(before_snapshot: str, after_snapshot: str, limit: int = 25) -> list[str]:
+    """Return newly added/updated ARIA lines between two snapshots for Tier-2 excerpt prioritization."""
+    strip_ref = lambda s: re.sub(r"\s*\[(?:ref|cursor|box)=[^\]]+\]", "", s).strip()
+    before_lines = {strip_ref(ln) for ln in (before_snapshot or "").splitlines() if ln.strip()}
+    added: list[str] = []
+    for ln in (after_snapshot or "").splitlines():
+        cleaned = strip_ref(ln)
+        if cleaned and cleaned not in before_lines and not cleaned.startswith(("### ", "```", "- Page ")):
+            added.append(cleaned)
+            if len(added) >= limit:
+                break
+    return added
 
 
 def search_snapshot_raw(snapshot: str, query: str, max_results: int = 12) -> list[dict[str, str]]:
@@ -333,10 +406,8 @@ def extract_input_values(intent: str) -> list[dict[str, Any]]:
 
     for item in numeric_input_goals(intent):
         _add(str(item.get("value") or ""), "explicit")
-
     for quoted in re.findall(r"""["']([^"'\n]{1,80})["']""", intent or ""):
         _add(quoted, "explicit")
-
     if os.environ.get("TEST_USERNAME"):
         _add("${ENV:TEST_USERNAME}", "explicit", "TEST_USERNAME")
     if os.environ.get("TEST_PASSWORD"):
@@ -357,6 +428,12 @@ class ObservedState:
     validation_messages: dict[str, str] = field(default_factory=dict)
     loading_active: bool = False
     observed_wait_ms: int = 0
+    transient_events: list[dict[str, str]] = field(default_factory=list)
+    network_busy: bool = False
+    pending_requests: int = 0
+    page_info: dict[str, int] = field(default_factory=dict)
+    select_options: dict[str, Any] = field(default_factory=dict)
+    control_states: list[dict[str, Any]] = field(default_factory=list)
 
 
 class LosslessPerception:
@@ -365,16 +442,23 @@ class LosslessPerception:
     def __init__(self, mcp: Any, start_url: str) -> None:
         self.mcp = mcp
         self.start_url = start_url
+        self._last_transient_events: list[dict[str, str]] = []
+        self._last_network_busy: bool = False
+        self._last_pending_requests: int = 0
+        self._last_page_info: dict[str, int] = {}
+        self._last_select_options: dict[str, Any] = {}
+        self._last_control_states: list[dict[str, Any]] = []
 
     async def settle(self, max_settle_checks: int = 2) -> None:
         """Bounded hydration settle that never deducts from max_actions."""
-        if not self.mcp or hasattr(getattr(self.mcp, "call_tool", None), "assert_called"):
+        if _is_mock_mcp(self.mcp):
             return
         check_js = (
             "() => {"
             " const done = document.readyState === 'complete';"
             " const busy = document.querySelector('[aria-busy=\"true\"], .spinner, .loading, [role=\"progressbar\"]');"
-            " return done && !busy;"
+            " const inflight = (window.__qaInflightMap instanceof Map) ? window.__qaInflightMap.size : 0;"
+            " return done && !busy && inflight === 0;"
             "}"
         )
         for _ in range(max_settle_checks):
@@ -391,7 +475,7 @@ class LosslessPerception:
 
     async def capture_rendered_state(self, fallback_url: str) -> str:
         """Capture bounded rendered page text JSON for downstream IR assertion grounding."""
-        if not self.mcp or hasattr(getattr(self.mcp, "call_tool", None), "assert_called"):
+        if _is_mock_mcp(self.mcp):
             return ""
         script = (
             "() => ({"
@@ -413,7 +497,7 @@ class LosslessPerception:
             return ""
 
     def parse_controls(self, snapshot: str, current_url: str) -> list[dict[str, Any]]:
-        """Extract all visible interactive controls, keeping disabled controls, href-less links, and clickable generics."""
+        """Extract all visible interactive controls, preserving clickable wrapper metadata for clipped inputs."""
         from agents.flow_explorer import AXTreeParser
 
         cursor_pointer_refs: set[str] = set()
@@ -429,9 +513,14 @@ class LosslessPerception:
                 tabindex_refs.add(r_id)
 
         parser = AXTreeParser()
-        standard_nodes: list[tuple[Any, str, str, str, bool, str, Optional[tuple[str, str]]]] = []
-        generic_nodes: list[tuple[Any, str, str, str, bool, str, Optional[tuple[str, str]]]] = []
+        standard_nodes: list[tuple[Any, str, str, str, bool, str, Optional[tuple[str, str]], Optional[tuple[str, str, str]]]] = []
+        interactive_generics: list[tuple[Any, str, str, str, bool, str, Optional[tuple[str, str]], Optional[tuple[str, str, str]]]] = []
+        named_generics: list[tuple[Any, str, str, str, bool, str, Optional[tuple[str, str]], Optional[tuple[str, str, str]]]] = []
         _CONTAINER_ROLES = {"listitem", "row", "article", "region", "group"}
+
+        def _clean_text(raw: str) -> str:
+            cleaned = re.sub(r"[\ue000-\uf8ff]+", " ", raw or "")
+            return re.sub(r"\s+", " ", cleaned).strip()
 
         def _container_anchor(node: Any, own_name: str) -> str:
             if own_name and 2 <= len(own_name) <= 80:
@@ -452,16 +541,28 @@ class LosslessPerception:
                         return nested
             return ""
 
-        def _clean_text(raw: str) -> str:
-            cleaned = re.sub(r"[\ue000-\uf8ff]+", " ", raw or "")
-            return re.sub(r"\s+", " ", cleaned).strip()
+        def _has_clickable_descendant(node: Any) -> bool:
+            for ch in getattr(node, "children", []) or []:
+                ch_role = (getattr(ch, "role", "") or "").strip().lower()
+                ch_ref = (getattr(ch, "ref", "") or "").strip()
+                if ch_role in INTERACTIVE_ROLES or ch_ref in cursor_pointer_refs or ch_ref in tabindex_refs:
+                    return True
+                if _has_clickable_descendant(ch):
+                    return True
+            return False
 
         def _has_interactive_child_with_name(node: Any, target_name: str) -> bool:
             t_low = target_name.lower()
             for ch in getattr(node, "children", []) or []:
                 ch_role = (getattr(ch, "role", "") or "").strip().lower()
+                ch_ref = (getattr(ch, "ref", "") or "").strip()
                 ch_name = _clean_text(getattr(ch, "effective_name", None) or getattr(ch, "name", "") or "")
-                if ch_role in INTERACTIVE_ROLES and ch_name.lower() == t_low:
+                ch_is_clickable = (
+                    ch_role in INTERACTIVE_ROLES
+                    or ch_ref in cursor_pointer_refs
+                    or ch_ref in tabindex_refs
+                )
+                if ch_is_clickable and ch_name.lower() == t_low:
                     return True
                 if _has_interactive_child_with_name(ch, target_name):
                     return True
@@ -485,7 +586,11 @@ class LosslessPerception:
                         parts.append(txt)
             return re.sub(r"\s+", " ", " ".join(parts)).strip()
 
-        def _visit(node: Any, container_anc: Optional[tuple[str, str]] = None) -> None:
+        def _visit(
+            node: Any,
+            container_anc: Optional[tuple[str, str]] = None,
+            clickable_anc: Optional[tuple[str, str, str]] = None,
+        ) -> None:
             role = (getattr(node, "role", "") or "").strip().lower()
             attrs = getattr(node, "attributes", None) or {}
             name = (
@@ -505,6 +610,14 @@ class LosslessPerception:
                 if anc_txt:
                     next_anc = (role, anc_txt)
 
+            next_clickable_anc = clickable_anc
+            if role in ("generic", "label") and ref and not disabled:
+                is_ptr_wrapper = ref in cursor_pointer_refs or ref in tabindex_refs or role == "label"
+                if is_ptr_wrapper:
+                    w_name = _generic_label(node) or _clean_text(name)
+                    if w_name and len(w_name) <= 80:
+                        next_clickable_anc = (ref, role, w_name)
+
             if role in INTERACTIVE_ROLES and ref:
                 if role != "link" or name or raw_url:
                     resolved_url = (
@@ -512,8 +625,15 @@ class LosslessPerception:
                         if raw_url and not raw_url.startswith(("#", "javascript:", "mailto:", "tel:"))
                         else raw_url
                     )
-                    standard_nodes.append((node, role, name or role, ref, disabled, resolved_url, container_anc))
-            elif role == "generic" and ref and not disabled and len(generic_nodes) < 30:
+                    wrapper_meta = (
+                        clickable_anc
+                        if role in ("checkbox", "radio", "switch") and clickable_anc is not None
+                        else None
+                    )
+                    standard_nodes.append(
+                        (node, role, name or role, ref, disabled, resolved_url, container_anc, wrapper_meta)
+                    )
+            elif role == "generic" and ref and not disabled:
                 explicit_name = _clean_text(
                     getattr(node, "effective_name", None)
                     or getattr(node, "name", "")
@@ -526,27 +646,31 @@ class LosslessPerception:
                     and 2 <= len(explicit_name) <= 60
                     and re.search(r"[a-zA-Z]{2,}", explicit_name)
                 )
-                if has_interactivity or has_explicit_name:
+                if not has_interactivity and _has_clickable_descendant(node):
+                    pass
+                elif has_interactivity and len(interactive_generics) < 80:
                     g_name = _generic_label(node)
                     if g_name and len(g_name) <= 80 and not _has_interactive_child_with_name(node, g_name):
-                        generic_nodes.append((node, "generic", g_name, ref, False, "", container_anc))
+                        interactive_generics.append((node, "generic", g_name, ref, False, "", container_anc, None))
+                elif has_explicit_name and len(named_generics) < 40:
+                    g_name = _generic_label(node)
+                    if g_name and len(g_name) <= 80 and not _has_interactive_child_with_name(node, g_name):
+                        named_generics.append((node, "generic", g_name, ref, False, "", container_anc, None))
 
             for child in getattr(node, "children", []) or []:
-                _visit(child, next_anc)
+                _visit(child, next_anc, next_clickable_anc)
 
         for root in parser.parse(snapshot or ""):
             _visit(root)
 
-        # Keep standard interactive roles prioritized ahead of clickable generic nodes
-        raw_nodes = standard_nodes + generic_nodes
-
+        raw_nodes = standard_nodes + interactive_generics + named_generics
         role_name_totals: dict[tuple[str, str], int] = {}
-        for _, role, name, _, _, _, _ in raw_nodes:
+        for _, role, name, _, _, _, _, _ in raw_nodes:
             role_name_totals[(role, name)] = role_name_totals.get((role, name), 0) + 1
 
         role_name_seen: dict[tuple[str, str], int] = {}
         controls: list[dict[str, Any]] = []
-        for node, role, name, ref, disabled, resolved_url, container_anc in raw_nodes:
+        for node, role, name, ref, disabled, resolved_url, container_anc, wrapper_meta in raw_nodes:
             key = (role, name)
             obs_idx = role_name_seen.get(key, 0)
             role_name_seen[key] = obs_idx + 1
@@ -581,12 +705,15 @@ class LosslessPerception:
                 "selected": getattr(node, "selected", None),
                 "expanded": getattr(node, "expanded", None),
             }
+            if wrapper_meta is not None:
+                ctrl_entry["click_wrapper_ref"] = wrapper_meta[0]
+                ctrl_entry["click_wrapper_role"] = wrapper_meta[1]
+                ctrl_entry["click_wrapper_name"] = wrapper_meta[2]
             if container_anc and container_anc[1] and container_anc[1].lower() != name.lower():
                 ctrl_entry["container_anchor_text"] = container_anc[1]
                 if obs_cnt > 1 or container_anc[0] in ("row", "listitem", "region", "group", "article", "dialog"):
                     ctrl_entry["container"] = {"role": container_anc[0], "anchor": container_anc[1]}
             elif obs_cnt > 1:
-                # Generic card/sibling context hint for duplicate controls inside non-landmark containers
                 parent = getattr(node, "parent", None)
                 if parent is not None:
                     fallback_sib = ""
@@ -614,78 +741,84 @@ class LosslessPerception:
         return controls
 
     async def capture_input_probe(self) -> tuple[dict[str, str], dict[str, str], bool]:
-        """Lightweight read-only DOM probe collecting live input values (including open shadow DOM), validation messages, and active loading indicators."""
-        if not self.mcp or hasattr(getattr(self.mcp, "call_tool", None), "assert_called"):
+        """Lightweight read-only DOM probe collecting live input values, validation messages,
+        loading indicators, pending network requests, viewport scroll geometry, select options, and transient toasts.
+        Returns the backwards-compatible 3-tuple (values, invalid, loading) while caching extended probe state.
+        """
+        self._last_transient_events = []
+        self._last_network_busy = False
+        self._last_pending_requests = 0
+        self._last_page_info = {}
+        self._last_select_options = {}
+        self._last_control_states = []
+        if _is_mock_mcp(self.mcp):
             return {}, {}, False
-        script = (
-            "() => {"
-            "  const vals = {}; const invalid = {}; let idx = 0; let loading = false;"
-            "  const isVis = (el) => {"
-            "    if (!el || !el.isConnected) return false;"
-            "    const dlg = el.closest && el.closest('dialog');"
-            "    if (dlg && !dlg.open) return false;"
-            "    if (el.offsetParent === null) {"
-            "      const cs0 = window.getComputedStyle(el);"
-            "      if (!cs0 || cs0.position !== 'fixed') return false;"
-            "    }"
-            "    const cs = window.getComputedStyle(el);"
-            "    if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;"
-            "    const r = el.getBoundingClientRect();"
-            "    return r.width > 0 && r.height > 0;"
-            "  };"
-            "  const walk = (root) => {"
-            "    if (!root || !root.querySelectorAll) return;"
-            "    for (const el of root.querySelectorAll('input, textarea, select')) {"
-            "      const tag = (el.tagName || '').toLowerCase();"
-            "      const type = (el.type || '').toLowerCase();"
-            "      if (type === 'hidden' || type === 'submit' || type === 'button') continue;"
-            "      const lbl = (el.getAttribute('aria-label') || el.placeholder || el.id || el.name || `${tag}_${idx}`).trim();"
-            "      idx += 1;"
-            "      const key = vals[lbl] === undefined ? lbl : `${lbl}_${idx}`;"
-            "      if (type === 'password') { vals[key] = el.value ? '[FILLED]' : ''; }"
-            "      else if (type === 'checkbox' || type === 'radio') { vals[key] = el.checked ? 'true' : 'false'; }"
-            "      else { vals[key] = String(el.value || '').slice(0, 200); }"
-            "      if (isVis(el) && el.validity && !el.validity.valid && el.validationMessage) {"
-            "        invalid[key] = String(el.validationMessage).slice(0, 160);"
-            "      }"
-            "    }"
-            "    for (const errEl of root.querySelectorAll('.error, [role=\"alert\"], [aria-invalid=\"true\"]')) {"
-            "      if (!isVis(errEl)) continue;"
-            "      const et = (errEl.innerText || errEl.textContent || '').trim();"
-            "      if (et && et.length <= 160) invalid[`inline_${Object.keys(invalid).length}`] = et;"
-            "    }"
-            "    if (!loading) {"
-            "      for (const sp of root.querySelectorAll('[aria-busy=\"true\"], [role=\"progressbar\"], #spinner, .spinner, .loading, [class*=\"spinner\"], [class*=\"loading\"]')) {"
-            "        if (isVis(sp)) { loading = true; break; }"
-            "      }"
-            "    }"
-            "    for (const host of root.querySelectorAll('*')) {"
-            "      if (host.shadowRoot) walk(host.shadowRoot);"
-            "    }"
-            "  };"
-            "  walk(document);"
-            "  return { values: vals, invalid, loading };"
-            "}"
-        )
+
         try:
-            raw = str(
-                await asyncio.wait_for(
-                    self.mcp.call_tool("browser_evaluate", {"function": script}),
-                    timeout=4.0,
-                )
+            raw = await asyncio.wait_for(
+                self.mcp.call_tool("browser_evaluate", {"function": DOM_PROBE_JS}),
+                timeout=4.0,
             )
-            payload = raw
-            if "### Result" in payload:
-                payload = payload.split("### Result", 1)[-1].split("### Ran", 1)[0].strip()
-            m_json = re.search(r"\{.*\}", payload, re.S)
-            if not m_json:
+            parsed = _extract_json_from_mcp_result(raw)
+            if not parsed:
                 return {}, {}, False
-            parsed = json.loads(m_json.group(0))
-            if not isinstance(parsed, dict):
-                return {}, {}, False
+
             vals = {str(k): str(v) for k, v in (parsed.get("values") or {}).items() if k}
             invalid = {str(k): str(v) for k, v in (parsed.get("invalid") or {}).items() if k and v}
             loading = bool(parsed.get("loading", False))
+            self._last_network_busy = bool(parsed.get("network_busy", False))
+            try:
+                self._last_pending_requests = int(parsed.get("pending_requests", 0) or 0)
+            except (TypeError, ValueError):
+                self._last_pending_requests = 0
+
+            raw_pi = parsed.get("page_info")
+            if isinstance(raw_pi, dict):
+                self._last_page_info = {
+                    str(k): int(v)
+                    for k, v in raw_pi.items()
+                    if isinstance(v, (int, float))
+                }
+
+            raw_sel = parsed.get("select_options")
+            if isinstance(raw_sel, dict):
+                self._last_select_options = raw_sel
+
+            raw_cs = parsed.get("control_states")
+            if isinstance(raw_cs, list):
+                for item in raw_cs[:120]:
+                    if isinstance(item, dict) and item.get("key") and item.get("tag") and item.get("role"):
+                        _chk = item.get("checked")
+                        try:
+                            _ridx = max(0, int(item.get("role_index", 0) or 0))
+                        except (TypeError, ValueError):
+                            _ridx = 0
+                        self._last_control_states.append({
+                            "key": str(item.get("key")),
+                            "tag": str(item.get("tag")),
+                            "input_type": str(item.get("input_type") or ""),
+                            "role": str(item.get("role")),
+                            "accessible_name": str(item.get("accessible_name") or ""),
+                            "dom_value": str(item.get("dom_value") or ""),
+                            "selected_label": str(item.get("selected_label") or ""),
+                            "checked": _chk if isinstance(_chk, bool) else None,
+                            "disabled": bool(item.get("disabled", False)),
+                            "visible": bool(item.get("visible", True)),
+                            "container_role": str(item.get("container_role") or ""),
+                            "container_name": str(item.get("container_name") or ""),
+                            "role_index": _ridx,
+                        })
+
+            raw_toasts = parsed.get("transient_events") or []
+            if isinstance(raw_toasts, list):
+                for item in raw_toasts:
+                    if isinstance(item, dict):
+                        txt = str(item.get("text") or "").strip()
+                        if 3 <= len(txt) <= 200:
+                            self._last_transient_events.append({
+                                "role": str(item.get("role") or "status"),
+                                "text": txt,
+                            })
             return vals, invalid, loading
         except Exception:
             return {}, {}, False
@@ -697,9 +830,8 @@ class LosslessPerception:
         include_rendered: bool = False,
         max_hydration_wait_s: float = 10.0,
     ) -> ObservedState:
-        """Capture current AX snapshot and lossless control list with modal dialog recovery and SPA hydration wait."""
+        """Dialog-first observation: capture AX snapshot and clear any native dialogs BEFORE running JS settle."""
         dialog_events: list[dict[str, Any]] = []
-        await self.settle(max_settle_checks=1)
         snapshot = ""
         for _ in range(4):
             try:
@@ -724,8 +856,9 @@ class LosslessPerception:
         url = extract_page_url(snapshot, fallback_url)
         controls = self.parse_controls(snapshot, url)
 
-        # Cold-boot / SPA transition path: poll up to max_hydration_wait_s when 0 interactive controls are mounted
-        if not controls and not hasattr(getattr(self.mcp, "call_tool", None), "assert_called"):
+        # Cold-boot / SPA transition path: run quick settle + poll when 0 interactive controls are mounted
+        if not controls and not _is_mock_mcp(self.mcp):
+            await self.settle(max_settle_checks=1)
             elapsed = 0.0
             poll_interval = 1.0
             while elapsed < max_hydration_wait_s:
@@ -738,7 +871,36 @@ class LosslessPerception:
                     break
 
         rendered = await self.capture_rendered_state(url) if include_rendered else ""
-        input_vals, invalid_msgs, loading_active = await self.capture_input_probe() if include_rendered else ({}, {}, False)
+        input_vals, invalid_msgs, loading_active = (
+            await self.capture_input_probe() if include_rendered else ({}, {}, False)
+        )
+        transient_events = list(self._last_transient_events) if include_rendered else []
+        network_busy = self._last_network_busy if include_rendered else False
+        pending_requests = self._last_pending_requests if include_rendered else 0
+        page_info = dict(self._last_page_info) if include_rendered else {}
+        select_options = dict(self._last_select_options) if include_rendered else {}
+        control_states = list(self._last_control_states) if include_rendered else []
+
+        # Attach inline <select> option previews onto matching combobox controls
+        if select_options and controls:
+            sel_by_low = {k.strip().lower(): v for k, v in select_options.items()}
+            for ctrl in controls:
+                if ctrl.get("role") != "combobox":
+                    continue
+                c_low = str(ctrl.get("name") or "").strip().lower()
+                opt_info = sel_by_low.get(c_low)
+                if opt_info is None and len(sel_by_low) == 1:
+                    opt_info = next(iter(sel_by_low.values()))
+                if isinstance(opt_info, dict) and opt_info.get("first_options"):
+                    ctrl["options"] = [
+                        o.get("text") or o.get("value")
+                        for o in opt_info["first_options"][:6]
+                        if isinstance(o, dict) and (o.get("text") or o.get("value"))
+                    ]
+
+        if transient_events:
+            rendered = f"{rendered}\n__QA_TRANSIENT_EVENTS__:{json.dumps(transient_events)}".strip()
+
         return ObservedState(
             url=url,
             snapshot=snapshot,
@@ -748,6 +910,12 @@ class LosslessPerception:
             input_values=input_vals,
             validation_messages=invalid_msgs,
             loading_active=loading_active,
+            transient_events=transient_events,
+            network_busy=network_busy,
+            pending_requests=pending_requests,
+            page_info=page_info,
+            select_options=select_options,
+            control_states=control_states,
         )
 
     async def generate_locator(self, target: dict[str, Any]) -> str:
@@ -812,16 +980,12 @@ class LosslessPerception:
             raw = await self.generate_locator(target)
             if raw:
                 target["playwright_locator"] = raw
-
         c_dict = target.get("container") if isinstance(target.get("container"), dict) else {}
         c_role = str(c_dict.get("role") or "").strip().lower()
         c_anchor = str(c_dict.get("anchor") or target.get("container_anchor_text") or "").strip()
-
         parsed = parse_raw_locator_expr(raw) if raw else None
+
         if parsed is None:
-            # v1.2 Polish: When browser_generate_locator returns raw CSS (or empty) for an input
-            # inside a narrow semantic container (e.g. table row with sibling label cell), synthesize
-            # a Rule 13-compliant container-scoped locator and verify count() === 1 live.
             tgt_role = str(target.get("role") or "").strip().lower()
             tgt_name = str(target.get("name") or "").strip()
             real_name = tgt_name if (tgt_name and tgt_name.lower() != tgt_role) else None
@@ -848,8 +1012,8 @@ class LosslessPerception:
                     target["captured_locator_verified"] = False
                     target["captured_locator_count"] = cnt
                     return False
-            # v1.2.1 Refinement 1: Named clickable generic without narrow container -> try getByLabel then getByText live
-            if tgt_role == "generic" and real_name:
+
+            if tgt_role in ("generic", "label") and real_name:
                 from utils.ir_compiler import extract_frames_from_playwright_locator
 
                 lead_frames = tuple(extract_frames_from_playwright_locator(raw)) if raw else ()
@@ -871,10 +1035,7 @@ class LosslessPerception:
             target["captured_locator_count"] = None
             return False
 
-        # Mandatory Fix 1: always evaluate count() on the un-indexed base locator (no .first()/.nth() illusion)
         base = strip_trailing_index(parsed)
-
-        # Mandatory Fix 3: two-step parsing before Rule 13 — scope naked interactive roles to a narrow container live
         if base.is_naked_interactive_role:
             scoped = attach_narrow_container(base, c_role, c_anchor) if (c_role and c_anchor) else None
             if scoped is None:
@@ -892,7 +1053,6 @@ class LosslessPerception:
             target["captured_locator_count"] = cnt
             return False
 
-        # Mandatory Fix 2: canonical serialization (json.dumps + exact-flag parity) before live count() check
         canonical = serialize_parsed_locator(base, include_index=False)
         cnt = await self.verify_locator_uniqueness(canonical)
         if cnt == 1:
@@ -901,7 +1061,6 @@ class LosslessPerception:
             target["captured_locator_verified"] = True
             return True
 
-        # If ambiguous (count > 1), attempt a single narrow-container scoping pass while browser is open
         if cnt is not None and cnt > 1 and c_role and c_anchor:
             scoped = attach_narrow_container(base, c_role, c_anchor)
             if scoped is not None:
@@ -912,10 +1071,46 @@ class LosslessPerception:
                     target["captured_locator_count"] = 1
                     target["captured_locator_verified"] = True
                     return True
-
         target["captured_locator_verified"] = False
         target["captured_locator_count"] = cnt
         return False
+
+    async def _reverify_visible_fallback_locator(
+        self,
+        target: dict[str, Any],
+        *,
+        wrapper_ref: str = "",
+        visible_text: str = "",
+    ) -> None:
+        """Re-ground target's Playwright locator onto the visible clickable wrapper/label so replay passes."""
+        label_name = (visible_text or target.get("click_wrapper_name") or target.get("name") or "").strip()
+        wrapper_target: dict[str, Any] = {
+            "ref": wrapper_ref,
+            "role": "generic",
+            "name": label_name,
+            "container": target.get("container"),
+            "container_anchor_text": target.get("container_anchor_text", ""),
+        }
+        verified = await self.capture_and_verify_locator(wrapper_target)
+        if verified and wrapper_target.get("captured_locator"):
+            if wrapper_ref:
+                target["ref"] = wrapper_ref
+            target["playwright_locator"] = wrapper_target.get("playwright_locator") or wrapper_target["captured_locator"]
+            target["captured_locator"] = wrapper_target["captured_locator"]
+            target["captured_locator_count"] = wrapper_target.get("captured_locator_count", 1)
+            target["captured_locator_verified"] = True
+
+    @staticmethod
+    def _find_matching_input_value(input_values: dict[str, str], target_name: str) -> Optional[str]:
+        """Lookup a field's current live value in input_values by case-insensitive label match."""
+        if not input_values or not target_name:
+            return None
+        t_low = target_name.strip().lower()
+        for k, v in input_values.items():
+            k_low = k.strip().lower()
+            if k_low == t_low or t_low in k_low or k_low in t_low:
+                return v
+        return None
 
     async def execute_action(
         self,
@@ -933,17 +1128,34 @@ class LosslessPerception:
         dialog_accept: bool = True,
         prompt_text: Optional[str] = None,
         submit: bool = False,
+        scroll_direction: str = "down",
+        scroll_amount: int = 600,
+        before_state: Optional[ObservedState] = None,
     ) -> tuple[ObservedState, bool]:
-        """Dispatch an allowed MCP action and return (after_state, state_delta_non_empty)."""
-        before_state = await self.observe(current_url, include_rendered=True)
+        """Dispatch an allowed MCP action with occlusion/wrapper fallbacks, input readback, and network settling."""
+        if before_state is None:
+            before_state = await self.observe(current_url, include_rendered=True)
+
         if action in ("click", "hover", "type", "select") and not target.get("captured_locator_verified"):
             await self.capture_and_verify_locator(target)
 
         explicit_dialogs: list[dict[str, Any]] = []
+        used_click_fallback = False
+        scroll_moved = False
+        mock_mode = _is_mock_mcp(self.mcp)
+
         if action == "navigate_back":
             await self.mcp.call_tool("browser_navigate_back", {})
         elif action == "press_key":
             await self.mcp.call_tool("browser_press_key", {"key": key or "Escape"})
+        elif action == "scroll":
+            clamped_amt = max(150, min(2000, int(scroll_amount or 600)))
+            raw_scroll = await self.mcp.call_tool(
+                "browser_evaluate",
+                {"function": build_scroll_js(scroll_direction or "down", clamped_amt)},
+            )
+            parsed_scroll = _extract_json_from_mcp_result(raw_scroll) or {}
+            scroll_moved = bool(parsed_scroll.get("scrolled", False))
         elif action == "handle_dialog":
             dlg_args: dict[str, Any] = {"accept": bool(dialog_accept)}
             if prompt_text:
@@ -980,10 +1192,58 @@ class LosslessPerception:
         elif action == "reload":
             await self.mcp.call_tool("browser_navigate", {"url": current_url})
         elif action == "click":
-            await self.mcp.call_tool(
-                "browser_click",
-                {"target": target["ref"], "element": target.get("name", "")},
-            )
+            wrapper_ref = str(target.get("click_wrapper_ref") or "").strip()
+            wrapper_name = str(target.get("click_wrapper_name") or target.get("name") or "")
+            try:
+                await self.mcp.call_tool(
+                    "browser_click",
+                    {"target": target["ref"], "element": target.get("name", "")},
+                )
+            except Exception as click_exc:
+                # Fallback 1: Click enclosing [cursor=pointer] / <label> wrapper for clipped checkboxes/radios
+                recovered = False
+                if wrapper_ref and wrapper_ref != str(target.get("ref") or ""):
+                    try:
+                        await self.mcp.call_tool(
+                            "browser_click",
+                            {"target": wrapper_ref, "element": wrapper_name},
+                        )
+                        recovered = True
+                        used_click_fallback = True
+                        await self._reverify_visible_fallback_locator(
+                            target,
+                            wrapper_ref=wrapper_ref,
+                            visible_text=wrapper_name,
+                        )
+                    except Exception:
+                        recovered = False
+
+                # Fallback 2: Occlusion-aware visible label/ancestor JS click
+                if not recovered and not mock_mode:
+                    try:
+                        fb_js = build_occluded_click_fallback_js(
+                            str(target.get("role") or ""),
+                            str(target.get("name") or ""),
+                            str(target.get("container_anchor_text") or ""),
+                        )
+                        fb_raw = await asyncio.wait_for(
+                            self.mcp.call_tool("browser_evaluate", {"function": fb_js}),
+                            timeout=5.0,
+                        )
+                        fb_res = _extract_json_from_mcp_result(fb_raw) or {}
+                        if fb_res.get("clicked"):
+                            recovered = True
+                            used_click_fallback = True
+                            await self._reverify_visible_fallback_locator(
+                                target,
+                                wrapper_ref=wrapper_ref,
+                                visible_text=str(fb_res.get("text") or wrapper_name),
+                            )
+                    except Exception:
+                        recovered = False
+
+                if not recovered:
+                    raise click_exc
         elif action == "hover":
             await self.mcp.call_tool(
                 "browser_hover",
@@ -995,50 +1255,174 @@ class LosslessPerception:
                 actual_text = os.environ.get("TEST_USERNAME") or literal_text or actual_text
             elif actual_text == "${ENV:TEST_PASSWORD}":
                 actual_text = os.environ.get("TEST_PASSWORD") or literal_text or actual_text
+
+            t_name = str(target.get("name") or "")
+            # Clear pre-existing non-empty value via React/Vue-safe native setter before typing
+            if not mock_mode and actual_text:
+                existing_val = self._find_matching_input_value(before_state.input_values, t_name)
+                if existing_val and existing_val != "[FILLED]":
+                    try:
+                        await asyncio.wait_for(
+                            self.mcp.call_tool(
+                                "browser_evaluate",
+                                {"function": build_clear_and_set_input_js(t_name, "", clear_only=True)},
+                            ),
+                            timeout=4.0,
+                        )
+                    except Exception:
+                        pass
+
             await self.mcp.call_tool(
                 "browser_type",
                 {
                     "target": target["ref"],
-                    "element": target.get("name", ""),
+                    "element": t_name,
                     "text": actual_text,
                     "submit": submit,
                 },
             )
         elif action == "select":
-            await self.mcp.call_tool(
-                "browser_select_option",
-                {
-                    "target": target["ref"],
-                    "element": target.get("name", ""),
-                    "values": [option_value],
-                },
-            )
+            try:
+                await self.mcp.call_tool(
+                    "browser_select_option",
+                    {
+                        "target": target["ref"],
+                        "element": target.get("name", ""),
+                        "values": [option_value],
+                    },
+                )
+            except Exception as sel_exc:
+                if mock_mode:
+                    raise sel_exc
+                # Fallback: ARIA combobox / custom dropdown selection
+                sel_raw = await asyncio.wait_for(
+                    self.mcp.call_tool(
+                        "browser_evaluate",
+                        {"function": build_aria_select_js(str(target.get("name") or ""), option_value)},
+                    ),
+                    timeout=5.0,
+                )
+                sel_res = _extract_json_from_mcp_result(sel_raw) or {}
+                if not sel_res.get("ok"):
+                    avail = sel_res.get("available_options")
+                    if avail:
+                        raise RuntimeError(
+                            f"{sel_exc} | Available dropdown options: {', '.join(str(x) for x in avail[:8])}"
+                        ) from sel_exc
+                    raise sel_exc
 
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.25)
         after_state = await self.observe(current_url, include_rendered=True)
-        # v1.1.1 Fix 5: When a click triggers a visible loading indicator (spinner/progressbar/aria-busy),
-        # wait deterministically up to 18s for loading to settle so async responses appear in the action delta.
-        if action == "click" and after_state.loading_active and not hasattr(getattr(self.mcp, "call_tool", None), "assert_called"):
+
+        # Post-type concatenation readback self-heal (ported from browser-use default_action_watchdog)
+        if action == "type" and not mock_mode:
+            t_name = str(target.get("name") or "")
+            is_pwd = bool(re.search(r"\bpass(?:word|code)?\b", t_name, re.I))
+            expected_val = literal_text or text
+            if expected_val and not is_pwd and not expected_val.startswith("${ENV:"):
+                actual_val = self._find_matching_input_value(after_state.input_values, t_name)
+                if (
+                    isinstance(actual_val, str)
+                    and actual_val != expected_val
+                    and len(actual_val) > len(expected_val)
+                    and (actual_val.endswith(expected_val) or actual_val.startswith(expected_val))
+                ):
+                    try:
+                        await asyncio.wait_for(
+                            self.mcp.call_tool(
+                                "browser_evaluate",
+                                {"function": build_clear_and_set_input_js(t_name, expected_val, clear_only=False)},
+                            ),
+                            timeout=4.0,
+                        )
+                        await asyncio.sleep(0.15)
+                        after_state = await self.observe(current_url, include_rendered=True)
+                    except Exception:
+                        pass
+
+        # Post-click toggle verification for custom React checkboxes/radios that did not toggle
+        if (
+            action == "click"
+            and not mock_mode
+            and not used_click_fallback
+            and str(target.get("role") or "").lower() in ("checkbox", "radio", "switch")
+            and after_state.snapshot == before_state.snapshot
+            and after_state.input_values == before_state.input_values
+        ):
+            wrapper_ref = str(target.get("click_wrapper_ref") or "").strip()
+            wrapper_name = str(target.get("click_wrapper_name") or target.get("name") or "")
+            toggled_retry = False
+            if wrapper_ref and wrapper_ref != str(target.get("ref") or ""):
+                try:
+                    await self.mcp.call_tool(
+                        "browser_click",
+                        {"target": wrapper_ref, "element": wrapper_name},
+                    )
+                    toggled_retry = True
+                    await self._reverify_visible_fallback_locator(
+                        target,
+                        wrapper_ref=wrapper_ref,
+                        visible_text=wrapper_name,
+                    )
+                except Exception:
+                    toggled_retry = False
+            if not toggled_retry:
+                try:
+                    fb_raw = await asyncio.wait_for(
+                        self.mcp.call_tool(
+                            "browser_evaluate",
+                            {
+                                "function": build_occluded_click_fallback_js(
+                                    str(target.get("role") or ""),
+                                    str(target.get("name") or ""),
+                                    str(target.get("container_anchor_text") or ""),
+                                )
+                            },
+                        ),
+                        timeout=4.0,
+                    )
+                    fb_res = _extract_json_from_mcp_result(fb_raw) or {}
+                    toggled_retry = bool(fb_res.get("clicked"))
+                except Exception:
+                    toggled_retry = False
+            if toggled_retry:
+                await asyncio.sleep(0.2)
+                after_state = await self.observe(current_url, include_rendered=True)
+
+        # Deterministic async settle: wait up to 18s when a spinner OR in-flight fetch/XHR is active
+        if (
+            action in ("click", "type", "press_key")
+            and (after_state.loading_active or after_state.network_busy)
+            and not mock_mode
+        ):
             wait_t0 = asyncio.get_running_loop().time()
             waited_s = 0.0
-            while after_state.loading_active and waited_s < 18.0:
+            while (after_state.loading_active or after_state.network_busy) and waited_s < 18.0:
                 try:
                     await asyncio.wait_for(
-                        self.mcp.call_tool("browser_wait_for", {"time": 1.5}),
+                        self.mcp.call_tool("browser_wait_for", {"time": 1.2}),
                         timeout=4.0,
                     )
                 except Exception:
-                    await asyncio.sleep(1.5)
-                waited_s += 1.5
+                    await asyncio.sleep(1.2)
+                waited_s += 1.2
                 _, _, still_loading = await self.capture_input_probe()
-                if not still_loading:
+                still_net = self._last_network_busy
+                if not still_loading and not still_net:
                     after_state = await self.observe(current_url, include_rendered=True)
                     break
+                after_state.loading_active = still_loading
+                after_state.network_busy = still_net
             else:
                 after_state = await self.observe(current_url, include_rendered=True)
-            after_state.observed_wait_ms = max(int(waited_s * 1000), int((asyncio.get_running_loop().time() - wait_t0) * 1000))
+            after_state.observed_wait_ms = max(
+                int(waited_s * 1000),
+                int((asyncio.get_running_loop().time() - wait_t0) * 1000),
+            )
+
         if explicit_dialogs:
             after_state.dialog_events = explicit_dialogs + list(after_state.dialog_events)
+
         delta = diff_snapshots(before_state.snapshot, after_state.snapshot)
         non_empty = bool(
             after_state.url != before_state.url
@@ -1047,6 +1431,7 @@ class LosslessPerception:
             or delta.removals
             or after_state.dialog_events
             or after_state.input_values != before_state.input_values
+            or scroll_moved
         )
         return after_state, non_empty
 
@@ -1054,9 +1439,13 @@ class LosslessPerception:
         self,
         entries: list[dict[str, Any]],
         current_url: str,
+        *,
+        before_state: Optional[ObservedState] = None,
     ) -> tuple[ObservedState, bool]:
         """Execute a grounded form fill batch via MCP browser_fill_form (with deterministic sequential fallback)."""
-        before_state = await self.observe(current_url, include_rendered=True)
+        if before_state is None:
+            before_state = await self.observe(current_url, include_rendered=True)
+
         mcp_fields: list[dict[str, str]] = []
         _ROLE_TO_FIELD_TYPE = {
             "textbox": "textbox",
@@ -1082,27 +1471,46 @@ class LosslessPerception:
         try:
             await self.mcp.call_tool("browser_fill_form", {"fields": mcp_fields})
         except Exception:
-            # Deterministic sequential fallback inside executor without extra LLM turns
             for item, mf in zip(entries, mcp_fields):
                 tgt = item["target"]
                 ftype = mf["type"]
                 if ftype == "combobox":
-                    await self.mcp.call_tool(
-                        "browser_select_option",
-                        {"target": tgt["ref"], "element": tgt.get("name", ""), "values": [mf["value"]]},
-                    )
+                    try:
+                        await self.mcp.call_tool(
+                            "browser_select_option",
+                            {"target": tgt["ref"], "element": tgt.get("name", ""), "values": [mf["value"]]},
+                        )
+                    except Exception:
+                        if not _is_mock_mcp(self.mcp):
+                            await self.mcp.call_tool(
+                                "browser_evaluate",
+                                {"function": build_aria_select_js(str(tgt.get("name") or ""), mf["value"])},
+                            )
+                        else:
+                            raise
                 elif ftype in ("checkbox", "radio"):
-                    await self.mcp.call_tool(
-                        "browser_click",
-                        {"target": tgt["ref"], "element": tgt.get("name", "")},
-                    )
+                    wrapper_ref = str(tgt.get("click_wrapper_ref") or "").strip()
+                    try:
+                        await self.mcp.call_tool(
+                            "browser_click",
+                            {"target": tgt["ref"], "element": tgt.get("name", "")},
+                        )
+                    except Exception:
+                        if wrapper_ref and wrapper_ref != str(tgt.get("ref") or ""):
+                            await self.mcp.call_tool(
+                                "browser_click",
+                                {"target": wrapper_ref, "element": str(tgt.get("click_wrapper_name") or tgt.get("name") or "")},
+                            )
+                            await self._reverify_visible_fallback_locator(tgt, wrapper_ref=wrapper_ref)
+                        else:
+                            raise
                 else:
                     await self.mcp.call_tool(
                         "browser_type",
                         {"target": tgt["ref"], "element": tgt.get("name", ""), "text": mf["value"], "submit": False},
                     )
 
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.25)
         after_state = await self.observe(current_url, include_rendered=True)
         delta = diff_snapshots(before_state.snapshot, after_state.snapshot)
         non_empty = bool(

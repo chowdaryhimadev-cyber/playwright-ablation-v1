@@ -681,6 +681,7 @@ def parsed_to_locator_chain_ir(
     property_name: str,
     *,
     locator_source: Literal["live_captured", "offline_fallback"] = "live_captured",
+    observed_role: Optional[str] = None,
 ) -> LocatorChainIR:
     """Step 2 converter: build a validated LocatorChainIR (enforces AST Rule 13 fail-closed)."""
     container_ir: Optional[ContainerScopeIR] = None
@@ -727,11 +728,16 @@ def parsed_to_locator_chain_ir(
     else:
         raise ValueError(f"Unsupported locator method: {parsed.method!r}")
 
+    norm_obs_role = (observed_role or "").strip().lower() or None
+    if norm_obs_role == (parsed.role or "").strip().lower():
+        norm_obs_role = None
+
     return LocatorChainIR(
         property_name=property_name,
         frames=list(parsed.frames),
         container=container_ir,
         role=parsed.role,
+        observed_role=norm_obs_role,
         match_mode=match_mode,
         value=parsed.value,
         exact=exact_flag,
@@ -741,9 +747,19 @@ def parsed_to_locator_chain_ir(
     )
 
 
-def parse_captured_locator(raw: str, property_name: str) -> Optional[LocatorChainIR]:
+def parse_captured_locator(
+    raw: str,
+    property_name: str,
+    *,
+    observed_role: Optional[str] = None,
+) -> Optional[LocatorChainIR]:
     """Convenience wrapper: parse raw locator string and convert to validated LocatorChainIR."""
     parsed = parse_raw_locator_expr(raw)
     if parsed is None:
         return None
-    return parsed_to_locator_chain_ir(parsed, property_name, locator_source="live_captured")
+    return parsed_to_locator_chain_ir(
+        parsed,
+        property_name,
+        locator_source="live_captured",
+        observed_role=observed_role,
+    )

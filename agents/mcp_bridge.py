@@ -3,26 +3,71 @@ agents/mcp_bridge.py
 ====================
 Native Playwright Python Bridge wrapper over the official @playwright/mcp node server.
 """
-
 from __future__ import annotations
 
 from engine.run_workspace import artifact_path, current_workspace, owned_state_path
 import asyncio
+import base64
 import json
-import sys
+import math
 import os
+import re
 import shutil
+import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
-from contextlib import AsyncExitStack
 
-from mcp.client.stdio import stdio_client, StdioServerParameters
 from mcp.client.session import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from logger import StructuredLogger
-from utils.naming import get_domain_slug, get_auth_state_path
+from utils.naming import get_auth_state_path, get_domain_slug
 
 log = StructuredLogger("MCPBridge")
+
+
+def _env_timeout_seconds(env_name: str, default: float) -> float:
+    """Parse a positive finite float timeout from the environment."""
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return val if 0 < val < math.inf else default
+    except ValueError:
+        return default
+
+
+FAST_MCP_TOOL_TIMEOUT_S = _env_timeout_seconds("QA_MCP_FAST_TIMEOUT_S", 15.0)
+SLOW_MCP_TOOL_TIMEOUT_S = _env_timeout_seconds("QA_MCP_SLOW_TIMEOUT_S", 30.0)
+SCREENSHOT_MCP_TOOL_TIMEOUT_S = max(
+    60.0,
+    _env_timeout_seconds("QA_MCP_SCREENSHOT_TIMEOUT_S", SLOW_MCP_TOOL_TIMEOUT_S),
+)
+SLOW_MCP_TOOLS = frozenset({
+    "browser_navigate",
+    "browser_navigate_back",
+    "browser_evaluate",
+    "browser_run_code_unsafe",
+    "browser_fill_form",
+})
+
+
+def resolve_tool_timeout(tool_name: str, args: dict[str, Any] | None = None) -> float:
+    """Return method-tiered IPC timeout budget for an @playwright/mcp tool call."""
+    if tool_name == "browser_take_screenshot":
+        return SCREENSHOT_MCP_TOOL_TIMEOUT_S
+    if tool_name == "browser_wait_for":
+        raw_time = (args or {}).get("time")
+        try:
+            wait_s = float(raw_time) if raw_time is not None else 5.0
+        except (TypeError, ValueError):
+            wait_s = 5.0
+        return max(FAST_MCP_TOOL_TIMEOUT_S, wait_s + 10.0)
+    if tool_name in SLOW_MCP_TOOLS:
+        return SLOW_MCP_TOOL_TIMEOUT_S
+    return FAST_MCP_TOOL_TIMEOUT_S
 
 
 def resolve_npx_invocation(platform: str | None = None) -> tuple[str, list[str]]:
@@ -31,7 +76,11 @@ def resolve_npx_invocation(platform: str | None = None) -> tuple[str, list[str]]
     if target_platform == "win32":
         env_node_dir = os.environ.get("NODE_BIN_DIR", "").strip()
         env_node = str(Path(env_node_dir) / "node.exe") if env_node_dir else None
-        node = shutil.which("node.exe") or shutil.which("node") or (env_node if env_node and Path(env_node).is_file() else None)
+        node = (
+            shutil.which("node.exe")
+            or shutil.which("node")
+            or (env_node if env_node and Path(env_node).is_file() else None)
+        )
         if not node:
             raise FileNotFoundError("Node.js executable was not found on PATH or NODE_BIN_DIR")
         npm_cli = Path(node).resolve().parent / "node_modules" / "npm" / "bin" / "npx-cli.js"
@@ -69,15 +118,16 @@ class PlaywrightMCPBridge:
         base_url: str | None = None,
         auth_path: Path | str | None = None,
         use_auth: bool = True,
-        headless: bool = True
+        headless: bool = True,
+        storage_state_path: Path | str | None = None,
     ):
         self.use_auth = use_auth
         self.headless = headless
         self.base_url = base_url
+        self.storage_state_path = Path(storage_state_path).resolve() if storage_state_path else None
         self._connected = False
         self._exit_stack = None
         self.session = None
-
         # Resolve domain-isolated auth storage state path
         if auth_path:
             self.auth_path = Path(auth_path)
@@ -87,26 +137,26 @@ class PlaywrightMCPBridge:
             self.auth_path = get_auth_state_path(base_url)
         else:
             self.auth_path = artifact_path("playwright/.auth/default.json")
-
         self.auth_path = owned_state_path(self.auth_path)
         self.auth_path.parent.mkdir(parents=True, exist_ok=True)
 
     async def connect(self) -> None:
         if self._connected:
             return
-
         log.info("mcp_connecting", server="@playwright/mcp")
-
         command, args = resolve_npx_invocation()
         args.append("@playwright/mcp")
         args.append("--caps=testing")
         args.extend(build_mcp_ad_block_args())
+        # Always enforce deterministic desktop viewport so responsive React sidebars/filters stay visible
+        args.extend(["--viewport-size", "1280x720"])
         if self.headless:
             args.append("--headless")
-        else:
-            args.extend(["--viewport-size", "1280x720"])
-
-        if self.use_auth:
+        if self.storage_state_path is not None:
+            args.append("--isolated")
+            args.extend(["--storage-state", str(self.storage_state_path)])
+            log.info("storage_state_injected", path=str(self.storage_state_path))
+        elif self.use_auth:
             # Use persistent profile to support IndexedDB (Firebase)
             profile_path = artifact_path("playwright/.profile")
             profile_path.mkdir(parents=True, exist_ok=True)
@@ -126,26 +176,25 @@ class PlaywrightMCPBridge:
         node_dir = str(Path(command).resolve().parent)
         child_env = dict(os.environ)
         child_env["PATH"] = f"{node_dir};{child_env.get('PATH', '')}"
-        if not self.headless:
-            child_env["PLAYWRIGHT_MCP_HEADLESS"] = "false"
-        else:
-            child_env["PLAYWRIGHT_MCP_HEADLESS"] = "true"
+        child_env["PLAYWRIGHT_MCP_HEADLESS"] = "true" if self.headless else "false"
 
         self.server_params = StdioServerParameters(
             command=command,
             args=args,
-            env=child_env
+            env=child_env,
         )
-
         self._exit_stack = AsyncExitStack()
         try:
-            self.stdio_transport = await self._exit_stack.enter_async_context(stdio_client(self.server_params))
+            self.stdio_transport = await self._exit_stack.enter_async_context(
+                stdio_client(self.server_params)
+            )
             self.read, self.write = self.stdio_transport
-            self.session = await self._exit_stack.enter_async_context(ClientSession(self.read, self.write))
-            await self.session.initialize()
+            self.session = await self._exit_stack.enter_async_context(
+                ClientSession(self.read, self.write)
+            )
+            await asyncio.wait_for(self.session.initialize(), timeout=SLOW_MCP_TOOL_TIMEOUT_S)
             self._connected = True
-
-            tools = await self.session.list_tools()
+            tools = await asyncio.wait_for(self.session.list_tools(), timeout=FAST_MCP_TOOL_TIMEOUT_S)
             log.info("mcp_connected", tools=[t.name for t in tools.tools])
         except Exception as e:
             await self._exit_stack.aclose()
@@ -159,41 +208,39 @@ class PlaywrightMCPBridge:
         """
         target_path = Path(path) if path else self.auth_path
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        # Touch a dummy file so orchestrator checks pass
         if not target_path.exists():
             target_path.write_text('{"cookies": [], "origins": []}', encoding="utf-8")
-        
         log.info("auth_profile_persisted")
         return True
 
     async def force_login(self, url: str) -> None:
         """
         React-compatible login via the active MCP browser.
-
-        Uses nativeInputValueSetter to bypass React's synthetic event system —
-        the standard element.value assignment is intercepted and ignored by React
-        controlled inputs. This approach directly invokes the native setter so
-        React sees real user-typed values and enables the submit button.
+        Uses native prototype value setter so React controlled inputs fire onChange
+        and enable the submit button.
         """
         email = os.getenv("TEST_EMAIL")
         password = os.getenv("TEST_PASSWORD")
         if not email or not password:
-            log.warning("auth_missing_env", msg="TEST_EMAIL or TEST_PASSWORD not set, skipping dynamic auth")
+            log.warning(
+                "auth_missing_env",
+                msg="TEST_EMAIL or TEST_PASSWORD not set, skipping dynamic auth",
+            )
             return
 
-        # Navigate to the exact URL that triggered auth detection (not a hardcoded /login path)
         log.info("mcp_force_login", step="navigating_to_auth_url", url=url)
         await self.call_tool("browser_navigate", {"url": url})
         await asyncio.sleep(3)
 
-        # Dismiss any dismissable overlay modals (cookie banners, consent screens)
         log.info("mcp_force_login", step="dismissing_overlays")
         DISMISS_MODAL_FN = """
         () => {
             const DISMISS_WORDS = ['accept', 'close', 'dismiss', 'ok', 'got it', 'agree', 'continue'];
             const candidates = Array.from(document.querySelectorAll('button, [role="button"]'));
             for (const b of candidates) {
-                const isVisible = (b.offsetParent !== null) || (b.offsetWidth > 0 && b.offsetHeight > 0);
+                const isVisible = typeof b.checkVisibility === 'function'
+                    ? b.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+                    : ((b.offsetParent !== null) || (b.offsetWidth > 0 && b.offsetHeight > 0));
                 if (!isVisible || b.disabled) continue;
                 const text = (b.innerText || b.textContent || '').trim().toLowerCase();
                 const aria = (b.getAttribute('aria-label') || '').trim().toLowerCase();
@@ -208,42 +255,42 @@ class PlaywrightMCPBridge:
         await self.call_tool("browser_evaluate", {"function": DISMISS_MODAL_FN})
         await asyncio.sleep(1)
 
-        # React-compatible credential fill using nativeInputValueSetter.
-        # Standard element.value assignment is overridden by React's property descriptor;
-        # the native setter bypasses it so React fires onChange with the correct value.
         log.info("mcp_force_login", step="filling_credentials_react_compatible")
         REACT_FILL_FN = (
             """
             () => {
                 function setReactInputValue(el, value) {
-                    // Obtain the native HTMLInputElement value setter (bypasses React override)
-                    const nativeSetter = Object.getOwnPropertyDescriptor(
-                        window.HTMLInputElement.prototype, 'value'
-                    ).set;
-                    nativeSetter.call(el, value);
-                    // Dispatch both 'input' and 'change' so React and plain DOM listeners both fire
+                    let desc = null;
+                    if (el instanceof HTMLInputElement) {
+                        desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                    } else if (el instanceof HTMLTextAreaElement) {
+                        desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+                    }
+                    if (desc && desc.set) {
+                        try { desc.set.call(el, value); } catch (_) { el.value = value; }
+                    } else {
+                        el.value = value;
+                    }
                     el.dispatchEvent(new Event('input',  { bubbles: true, cancelable: true }));
                     el.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
                 }
                 const emailInput = document.querySelector('input[type="email"], input[name="email"], input[autocomplete="email"], input[autocomplete="username"]');
                 const passInput  = document.querySelector('input[type="password"], input[name="password"], input[autocomplete="current-password"]');
-                if (emailInput) setReactInputValue(emailInput, '__EMAIL__');
-                if (passInput)  setReactInputValue(passInput,  '__PASSWORD__');
+                if (emailInput) setReactInputValue(emailInput, __EMAIL_JSON__);
+                if (passInput)  setReactInputValue(passInput,  __PASSWORD_JSON__);
                 return { emailFound: !!emailInput, passFound: !!passInput };
             }
             """
-            .replace("__EMAIL__", email.replace("'", "\\'"))
-            .replace("__PASSWORD__", password.replace("'", "\\'"))
+            .replace("__EMAIL_JSON__", json.dumps(email))
+            .replace("__PASSWORD_JSON__", json.dumps(password))
         )
         fill_result = await self.call_tool("browser_evaluate", {"function": REACT_FILL_FN})
         log.info("mcp_force_login", step="fill_result", result=str(fill_result)[:200])
         await asyncio.sleep(1)
 
-        # Click the submit button — match by type=submit first, then visible text heuristic
         log.info("mcp_force_login", step="submitting_form")
         SUBMIT_FN = """
         () => {
-            // First look for buttons matching text heuristics
             const allButtons = Array.from(document.querySelectorAll('button, input[type="submit"]'));
             const visible = allButtons.filter(b => {
                 const r = b.getBoundingClientRect();
@@ -253,7 +300,6 @@ class PlaywrightMCPBridge:
                 const t = (b.innerText || b.textContent || b.value || '').trim().toLowerCase();
                 return t.includes('sign in') || t.includes('log in') || t.includes('login') || t.includes('continue');
             });
-            // Only if text heuristic fails, look for type=submit inside a form containing a password field
             const passwordField = document.querySelector('input[type="password"]');
             let byType = null;
             if (passwordField && passwordField.form) {
@@ -262,10 +308,8 @@ class PlaywrightMCPBridge:
             } else {
                 byType = visible.find(b => b.type === 'submit');
             }
-            
             const target = byText || byType;
             if (target) { target.click(); return target.innerText || target.value || 'clicked'; }
-            // Fallback: submit the form directly
             const form = document.querySelector('form');
             if (form) { form.submit(); return 'form_submit'; }
             return null;
@@ -273,12 +317,9 @@ class PlaywrightMCPBridge:
         """
         submit_result = await self.call_tool("browser_evaluate", {"function": SUBMIT_FN})
         log.info("mcp_force_login", step="submit_result", result=str(submit_result)[:200])
-
-        # Wait for SPA navigation / Firebase token issuance
         log.info("mcp_force_login", step="waiting_for_auth_settle")
         await asyncio.sleep(6)
 
-        # Persist storage state (cookies + localStorage with Firebase tokens) to disk
         saved = await self.save_storage_state()
         if saved:
             log.info("mcp_force_login", step="auth_state_saved", path=str(self.auth_path))
@@ -288,19 +329,92 @@ class PlaywrightMCPBridge:
     async def disconnect(self) -> None:
         if not self._connected:
             return
-
         if self._exit_stack:
             await self._exit_stack.aclose()
-
         self.session = None
         self._exit_stack = None
         self._connected = False
         log.info("mcp_disconnected")
 
+    async def _capture_live_frame_best_effort(self) -> None:
+        """Optionally update live_frame.png when QA_LIVE_FRAME=1, bounded by a 3s cap."""
+        if os.environ.get("QA_LIVE_FRAME", "0").strip() != "1":
+            return
+        try:
+            snap = await asyncio.wait_for(
+                self.session.call_tool("browser_take_screenshot", arguments={}),
+                timeout=3.0,
+            )
+            if snap and hasattr(snap, "content"):
+                for item in snap.content:
+                    data = getattr(item, "data", None)
+                    if data and getattr(item, "type", None) == "image":
+                        raw_img = base64.b64decode(data)
+                        target_paths = [Path("output/live_frame.png")]
+                        try:
+                            ap = artifact_path("output/live_frame.png")
+                            if ap not in target_paths:
+                                target_paths.append(ap)
+                        except Exception:
+                            pass
+                        for tp in target_paths:
+                            tp.parent.mkdir(parents=True, exist_ok=True)
+                            tp.write_bytes(raw_img)
+                        break
+        except Exception:
+            pass
+
+    async def install_mutation_observer(self) -> bool:
+        """Idempotently install the in-browser MutationObserver buffer via browser_evaluate."""
+        try:
+            from agents.explorer_v2.dom_probe import INSTALL_MUTATION_OBSERVER_JS
+
+            raw = await self.call_tool("browser_evaluate", {"function": INSTALL_MUTATION_OBSERVER_JS})
+            if isinstance(raw, str) and '"installed": true' in raw:
+                return True
+            return isinstance(raw, dict) and bool(raw.get("installed"))
+        except Exception as exc:
+            log.warning("mutation_observer_install_failed", error=str(exc))
+            return False
+
+    async def drain_mutation_observer(self) -> list[dict]:
+        """Drain and deduplicate buffered MutationObserver events via browser_evaluate."""
+        try:
+            from agents.explorer_v2.dom_probe import (
+                DRAIN_MUTATION_OBSERVER_JS,
+                dedupe_and_prioritize_mutations,
+            )
+
+            raw = await self.call_tool("browser_evaluate", {"function": DRAIN_MUTATION_OBSERVER_JS})
+            if isinstance(raw, str):
+                text = raw.split("### Result", 1)[-1].strip() if "### Result" in raw else raw.strip()
+                if text.startswith("["):
+                    parsed, _ = json.JSONDecoder().raw_decode(text)
+                    return dedupe_and_prioritize_mutations(parsed) if isinstance(parsed, list) else []
+            elif isinstance(raw, list):
+                return dedupe_and_prioritize_mutations(raw)
+        except Exception as exc:
+            log.warning("mutation_observer_drain_failed", error=str(exc))
+        return []
+
+    async def read_network_requests(self) -> list[dict]:
+        """Read captured network requests from @playwright/mcp if supported."""
+        try:
+            raw = await self.call_tool("browser_network_requests", {})
+            if isinstance(raw, list):
+                return [r for r in raw if isinstance(r, dict)]
+            if isinstance(raw, str):
+                text = raw.split("### Result", 1)[-1].strip() if "### Result" in raw else raw.strip()
+                if text.startswith("["):
+                    parsed = json.loads(text)
+                    return [r for r in parsed if isinstance(r, dict)] if isinstance(parsed, list) else []
+        except Exception as exc:
+            log.warning("mcp_network_requests_unavailable", error=str(exc))
+        return []
+
     async def call_tool(self, tool_name: str, args: dict | None = None) -> Any:
         if not self._connected:
             raise RuntimeError("Bridge not connected. Call await bridge.connect() first.")
-
         args = dict(args or {})
 
         # 1. Tool name alias normalization
@@ -315,11 +429,12 @@ class PlaywrightMCPBridge:
             "fill_form": "browser_fill_form",
             "storage_state": "browser_storage_state",
             "set_storage_state": "browser_set_storage_state",
+            "network_requests": "browser_network_requests",
         }
         tool_name = tool_aliases.get(tool_name, tool_name)
 
-        # 2. Parameter normalization for browser_click, browser_type, browser_handle_dialog, browser_wait_for
-        if tool_name in ["browser_click", "browser_type"]:
+        # 2. Parameter normalization
+        if tool_name in ("browser_click", "browser_type"):
             if "selector" in args and "target" not in args:
                 args["target"] = args.pop("selector")
         elif tool_name == "browser_handle_dialog":
@@ -336,71 +451,54 @@ class PlaywrightMCPBridge:
             for k in ("text", "textGone"):
                 if k in args and not (isinstance(args[k], str) and args[k].strip()):
                     args.pop(k, None)
-
-        # 3. Parameter normalization and syntax protection for browser_evaluate
         elif tool_name == "browser_evaluate":
             if "script" in args and "function" not in args:
                 args["function"] = args.pop("script")
             elif "expression" in args and "function" not in args:
                 args["function"] = args.pop("expression")
-
             fn_code = args.get("function", "")
             if isinstance(fn_code, str):
                 fn_code = fn_code.strip()
-                # If the code is not already wrapped in a function or parentheses, wrap it safely
-                import re as _re
                 is_wrapped = (
-                    bool(_re.match(r"^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>", fn_code)) or
-                    bool(_re.match(r"^(?:async\s+)?function\b", fn_code)) or
-                    (fn_code.startswith("(") and fn_code.endswith(")"))
+                    bool(re.match(r"^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>", fn_code))
+                    or bool(re.match(r"^(?:async\s+)?function\b", fn_code))
+                    or (fn_code.startswith("(") and fn_code.endswith(")"))
                 )
                 args["function"] = fn_code if is_wrapped else f"() => {{\n{fn_code}\n}}"
 
         logged_args = dict(args)
-        if tool_name in ('browser_type', 'browser_fill_form'):
-            for key in ('text', 'fields'):
+        if tool_name in ("browser_type", "browser_fill_form"):
+            for key in ("text", "fields"):
                 if key in logged_args:
-                    logged_args[key] = '[REDACTED_INPUT]'
+                    logged_args[key] = "[REDACTED_INPUT]"
         log.info("mcp_tool_call", tool=tool_name, args=logged_args)
 
-        result = await self.session.call_tool(tool_name, arguments=args)
-
-        # Pillar 3: Auto-submit reactive inputs on Enter if submit=True was requested
-        if tool_name == "browser_type" and args.get("submit"):
-            try:
-                await self.session.call_tool("browser_press_key", arguments={"key": "Enter"})
-                await asyncio.sleep(0.3)
-            except Exception as enter_err:
-                log.warning("enter_submit_failed", error=str(enter_err))
+        # 3. Method-tiered IPC timeout guard (never hang indefinitely on a wedged server)
+        call_timeout = resolve_tool_timeout(tool_name, args)
+        try:
+            result = await asyncio.wait_for(
+                self.session.call_tool(tool_name, arguments=args),
+                timeout=call_timeout,
+            )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Tool {tool_name} timed out after {call_timeout:g}s waiting for @playwright/mcp"
+            ) from exc
 
         is_err = getattr(result, "isError", getattr(result, "is_error", False))
         if is_err:
             error_msg = result.content[0].text if result.content else "Unknown error"
             raise RuntimeError(f"Tool {tool_name} returned error: {error_msg}")
 
-        # Capture live visual frame for dashboard streaming
-        if tool_name in ("browser_navigate", "browser_click", "browser_type", "browser_fill_form", "browser_press_key"):
-            try:
-                import base64
-                snap = await self.session.call_tool("browser_take_screenshot", arguments={})
-                if snap and hasattr(snap, "content"):
-                    for item in snap.content:
-                        data = getattr(item, "data", None)
-                        if data and getattr(item, "type", None) == "image":
-                            raw_img = base64.b64decode(data)
-                            target_paths = [Path("output/live_frame.png")]
-                            try:
-                                ap = artifact_path("output/live_frame.png")
-                                if ap not in target_paths:
-                                    target_paths.append(ap)
-                            except Exception:
-                                pass
-                            for tp in target_paths:
-                                tp.parent.mkdir(parents=True, exist_ok=True)
-                                tp.write_bytes(raw_img)
-                            break
-            except Exception:
-                pass
+        # Optional live dashboard frame capture (strictly opt-in via QA_LIVE_FRAME=1)
+        if tool_name in (
+            "browser_navigate",
+            "browser_click",
+            "browser_type",
+            "browser_fill_form",
+            "browser_press_key",
+        ):
+            await self._capture_live_frame_best_effort()
 
         if tool_name == "browser_take_screenshot":
             for block in result.content:
@@ -409,4 +507,3 @@ class PlaywrightMCPBridge:
             raise RuntimeError("Screenshot tool returned no image content")
 
         return result.content[0].text if result.content else ""
-

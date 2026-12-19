@@ -683,10 +683,11 @@ def save_handoff_contract(module: str, result: dict, base_dir: Optional[Path] = 
 # =============================================================================
 
 class FlowExplorer:
-    def __init__(self, base_url: str, use_auth: bool = True, headless: bool = True):
+    def __init__(self, base_url: str, use_auth: bool = True, headless: bool = True, storage_state_path: str | None = None):
         self.base_url = base_url
         self.use_auth = use_auth
         self.headless = headless
+        self.storage_state_path = storage_state_path
         self.history = []
         self.mcp = None
         self.loop_detector = LoopDetector(window_size=10, stall_threshold=3)
@@ -2876,12 +2877,22 @@ Return JSON with:
     async def explore_workflow(self, module: str, intent: str, *, use_v2: bool = True) -> dict:
         """One continuous goal-driven session; no unrelated page/module sweeps."""
         from agents.mcp_bridge import PlaywrightMCPBridge
-        self.mcp = PlaywrightMCPBridge(base_url=self.base_url, use_auth=self.use_auth, headless=self.headless)
+        self.mcp = PlaywrightMCPBridge(
+            base_url=self.base_url,
+            auth_path=self.storage_state_path,
+            use_auth=self.use_auth,
+            headless=self.headless,
+            storage_state_path=self.storage_state_path,
+        )
         try:
             await self.mcp.connect()
             if use_v2:
                 from agents.explorer_v2 import FlowExplorerV2Runner
-                observations = await FlowExplorerV2Runner(self.mcp, self.base_url).run(module, intent)
+                observations = await FlowExplorerV2Runner(
+                    self.mcp,
+                    self.base_url,
+                    storage_state_path=self.storage_state_path,
+                ).run(module, intent)
             else:
                 observations = await self._observe_workflow_actions(module, intent, capture_rendered=True,
                                                                      isolated_decisions=True)

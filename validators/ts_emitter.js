@@ -355,12 +355,16 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
         moduleSpecifier: relativePomImport,
         namedImports: [ir.pom_class_name],
     });
+    if (ir.storage_state_path) {
+        specFile.addStatements(`test.use({ storageState: process.env.PLAYWRIGHT_STORAGE_STATE || ${JSON.stringify(ir.storage_state_path)} });`);
+    }
     const specLines = [
         `const ${ir.pom_instance_name} = new ${ir.pom_class_name}(page);`,
     ];
     const runtimeVars = ir.runtime_vars || [];
+    const runIdEnv = (ir.run_id_env || "ABLATION_RUN_ID").replace(/[^A-Za-z0-9_]/g, "") || "ABLATION_RUN_ID";
     if (runtimeVars.some((rv) => rv.source === "unique_value")) {
-        specLines.push("const runId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;");
+        specLines.push(`const runId = process.env.${runIdEnv} || \`\${Date.now().toString(36)}\${Math.random().toString(36).slice(2, 6)}\`;`);
     }
     for (const rv of runtimeVars) {
         if (rv.source === "unique_value") {

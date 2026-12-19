@@ -58,9 +58,43 @@ function inspect(text) {
   return { masked, assertions, count: spans.length };
 }
 
+function normAssertion(s) {
+  return s.split('\n').filter(l => !/^\s*\/\//.test(l)).join(' ').replace(/\s+/g, ' ').trim();
+}
+const STRONG = new Set(['toHaveValue', 'toHaveText', 'toContainText', 'toBeChecked', 'toHaveURL',
+  'toHaveCount', 'toHaveAttribute', 'toMatch']);
+function parseAssertion(s) {
+  const m = /^\s*(?:await\s+)?expect(?:\.\w+)?\(([\s\S]*)\)\s*\.(not\.)?(to\w+)\(/.exec(s);
+  return m ? { locator: m[1].trim(), negated: !!m[2], matcher: m[3] } : null;
+}
+function nonWeakened(oldA, candA) {
+  const o = parseAssertion(oldA), c = parseAssertion(candA);
+  if (!o || !c || o.locator !== c.locator) return false;
+  return (STRONG.has(c.matcher) && !c.negated) || (c.matcher === 'toBeVisible' && c.negated);
+}
+function monotonic(old, candidate) {
+  const o = old.assertions.map(normAssertion), c = candidate.assertions.map(normAssertion);
+  if (c.length < o.length) return false;
+  const pool = [...c];
+  for (const a of o) {
+    const idx = pool.indexOf(a);
+    if (idx >= 0) { pool.splice(idx, 1); continue; }
+    const j = pool.findIndex(x => nonWeakened(a, x));
+    if (j < 0) return false;
+    pool.splice(j, 1);
+  }
+  return true;
+}
+
 try {
-  const { before, after } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const { before, after, mode = 'locator_only' } = JSON.parse(fs.readFileSync(0, 'utf8'));
   const old = inspect(before), candidate = inspect(after);
+  if (mode === 'monotonic_spec') {
+    const assertions_unchanged = JSON.stringify(old.assertions) === JSON.stringify(candidate.assertions);
+    const passed = before !== after && monotonic(old, candidate);
+    process.stdout.write(JSON.stringify({ passed, assertions_unchanged, mode }));
+    process.exit(0);
+  }
   const assertions_unchanged = JSON.stringify(old.assertions) === JSON.stringify(candidate.assertions);
   const passed = before !== after && old.count > 0 && old.count === candidate.count
     && old.masked === candidate.masked && assertions_unchanged;

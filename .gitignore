@@ -21,6 +21,8 @@ state.json
 
 # Runtime Artifacts & Databases
 qa-artifacts/
+.playwright-mcp/
+dashboard/uploads/
 output/*
 !output/pages/
 output/pages/*

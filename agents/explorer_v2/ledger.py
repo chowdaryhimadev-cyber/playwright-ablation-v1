@@ -247,6 +247,14 @@ class MilestoneTracker:
                 if wants_check and not (before_val is False and after_val is True):
                     continue
                 return f"{d['role']} {d['name']!r} checked {before_val} -> {after_val}"
+            if (
+                not checked_diffs
+                and action == "click"
+                and tgt_role in ("button", "menuitem")
+                and fp_changed
+                and token_hit
+            ):
+                return f"clicked action {tgt_role} {target.get('name', '')!r} with state transition"
             if checked_diffs or wants_check or wants_uncheck:
                 return ""
             if action == "click" and tgt_role in ("checkbox", "radio", "switch") and (

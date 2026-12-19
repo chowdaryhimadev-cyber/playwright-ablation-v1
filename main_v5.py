@@ -8,6 +8,7 @@ Protocol v5 Architecture:
 - Deterministic exit code: exit 0 ONLY with current-run evidence for all required suites.
 """
 from __future__ import annotations
+import shutil
 import argparse
 import asyncio
 import json
@@ -67,6 +68,21 @@ TIMEOUT_EXPLORER = 600   # per module; bounded long workflows plus observation/r
 TIMEOUT_SURGEON  = 90    # per module
 TIMEOUT_AUDITOR  = 600   # full suite batch
 TIMEOUT_REPORTER = 60    # report generation
+def validate_storage_state_file(path: str | Path) -> Path:
+    """Validate that a Playwright storageState JSON file exists, is UTF-8 JSON, and has cookies or origins."""
+    p = Path(path)
+    if not p.exists() or not p.is_file():
+        raise ValueError(f"storageState file not found: {p}")
+    try:
+        raw = p.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid UTF-8 JSON in storageState file {p}: {exc}") from exc
+    if not isinstance(data, dict) or ("cookies" not in data and "origins" not in data):
+        raise ValueError(f"Invalid Playwright storageState schema in {p}: expected 'cookies' or 'origins' key")
+    return p.resolve()
+
+
 class PipelineOrchestratorV5:
     """
     Deterministic file-based pipeline controller managing lifecycle transitions
@@ -85,6 +101,24 @@ class PipelineOrchestratorV5:
         workflow: Optional[str] = None,
         diff_obligations: Optional[List[dict]] = None,
         verify_ablation: bool = False,
+        storage_state_path: Optional[str | Path] = None,
+        run_id_prefix: Optional[str] = None,
+        setup_cmd: Optional[str] = None,
+        teardown_cmd: Optional[str] = None,
+        ablation_mode: str = "coarse",
+        max_mutations: Optional[int] = None,
+        ablation_workers: int = 1,
+        serialize_hooks: bool = False,
+        pr_diff_base: Optional[str] = None,
+        pr_diff_files: Optional[List[str]] = None,
+        flaky_retries: int = 0,
+        quarantine_file: Optional[str] = "qa-artifacts/quarantine.json",
+        report_md: Optional[str] = None,
+        report_junit: Optional[str] = None,
+        report_sarif: Optional[str] = None,
+        max_wall_seconds: Optional[float] = None,
+        max_llm_tokens: Optional[int] = None,
+        min_mutation_score: Optional[float] = None,
     ):
         if (prd_path is None) == (workflow is None):
             raise ValueError('Provide exactly one PRD path or workflow')
@@ -98,6 +132,37 @@ class PipelineOrchestratorV5:
         self.headless    = headless
         self.force_codegen = force_codegen
         self.verify_ablation = verify_ablation
+        if storage_state_path is not None and not use_auth:
+            raise ValueError("--no-auth and --storage-state are mutually exclusive")
+        self.storage_state_path: Optional[Path] = (
+            validate_storage_state_file(storage_state_path) if storage_state_path is not None else None
+        )
+        self.run_id_prefix = run_id_prefix or f"ablation-{int(time.time() * 1000)}-{uuid4().hex[:4]}"
+        self.setup_cmd = setup_cmd
+        self.teardown_cmd = teardown_cmd
+        if ablation_workers < 1:
+            raise ValueError("--ablation-workers must be >= 1")
+        if min_mutation_score is not None and not (0.0 <= float(min_mutation_score) <= 1.0):
+            raise ValueError("--min-mutation-score must be between 0.0 and 1.0")
+        self.ablation_mode = ablation_mode
+        self.max_mutations = max_mutations
+        self.ablation_workers = int(ablation_workers)
+        self.serialize_hooks = bool(serialize_hooks)
+        self.pr_diff_base = pr_diff_base
+        self.pr_diff_files = list(pr_diff_files or [])
+        self.flaky_retries = max(0, int(flaky_retries))
+        self.quarantine_file = quarantine_file
+        self.report_md = report_md
+        self.report_junit = report_junit
+        self.report_sarif = report_sarif
+        self.min_mutation_score = min_mutation_score
+        from validators.run_budget import RunBudgetTracker
+        self.budget_tracker = RunBudgetTracker(
+            max_wall_seconds=max_wall_seconds,
+            max_llm_tokens=max_llm_tokens,
+            max_mutations=max_mutations,
+        )
+        self.pr_diff_filter_result: Optional[dict] = None
         if run_id is not None and not re.fullmatch(r"[0-9a-f]{32}", run_id):
             raise ValueError("Run ID must be canonical 32-character lowercase hex")
         self.run_id = run_id or uuid4().hex
@@ -168,6 +233,11 @@ class PipelineOrchestratorV5:
         Employs VIP Pass automated background handshake engine before falling back.
         """
         if not self.use_auth:
+            return True
+        if self.storage_state_path is not None:
+            self.auth_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.storage_state_path, self.auth_file)
+            log.info("auth_storage_state_loaded", path=str(self.storage_state_path), dest=str(self.auth_file))
             return True
         from agents.auth_handshake import AuthHandshakeEngine
         engine = AuthHandshakeEngine(
@@ -403,7 +473,12 @@ class PipelineOrchestratorV5:
                     contract.save()
                 return
             async with sem:
-                explorer = FlowExplorer(self.base_url, use_auth=self.use_auth, headless=self.headless)
+                explorer = FlowExplorer(
+                    self.base_url,
+                    use_auth=self.use_auth,
+                    headless=self.headless,
+                    storage_state_path=str(self.auth_file) if self.storage_state_path else None,
+                )
                 try:
                     result = await asyncio.wait_for(
                         (explorer.explore_workflow(module, self.workflow)
@@ -865,9 +940,38 @@ class PipelineOrchestratorV5:
             for check in plan.checks:
                 if check.check_id not in self.required_cleanup_checks:
                     self.required_cleanup_checks.append(check.check_id)
-            results = await execute_suite(specs, suite, self.run_id, self.run_artifacts,
-                                          self.base_url, self.use_auth, self.headless,
-                                          cleanup_fixtures=cleanup_fixtures)
+            from validators.action_ablation import run_lifecycle_hook
+            _baseline_run_id = f"{self.run_id_prefix}-baseline"
+            _prev_run_id_env = os.environ.get("ABLATION_RUN_ID")
+            _prev_ss_env = os.environ.get("PLAYWRIGHT_STORAGE_STATE")
+            os.environ["ABLATION_RUN_ID"] = _baseline_run_id
+            if self.storage_state_path is not None:
+                os.environ["PLAYWRIGHT_STORAGE_STATE"] = str(self.storage_state_path)
+            _baseline_t0 = time.monotonic()
+            try:
+                if self.setup_cmd:
+                    _setup_proc = run_lifecycle_hook(self.setup_cmd, env=os.environ.copy(), cwd=Path.cwd())
+                    if _setup_proc.returncode != 0:
+                        raise RuntimeError(f"setup_cmd failed before baseline ({_setup_proc.returncode}): {_setup_proc.stderr}")
+                results = await execute_suite(specs, suite, self.run_id, self.run_artifacts,
+                                              self.base_url, self.use_auth, self.headless,
+                                              cleanup_fixtures=cleanup_fixtures)
+            finally:
+                _baseline_elapsed_ms = max(100.0, (time.monotonic() - _baseline_t0) * 1000.0)
+                _baseline_step_ms = _baseline_elapsed_ms / max(1, len(specs) * 3)
+                if self.teardown_cmd:
+                    try:
+                        run_lifecycle_hook(self.teardown_cmd, env=os.environ.copy(), cwd=Path.cwd())
+                    except Exception as _td_err:
+                        log.warning("baseline_teardown_failed", error=str(_td_err))
+                if _prev_run_id_env is None:
+                    os.environ.pop("ABLATION_RUN_ID", None)
+                else:
+                    os.environ["ABLATION_RUN_ID"] = _prev_run_id_env
+                if _prev_ss_env is None:
+                    os.environ.pop("PLAYWRIGHT_STORAGE_STATE", None)
+                else:
+                    os.environ["PLAYWRIGHT_STORAGE_STATE"] = _prev_ss_env
             report = next((r.cleanup_evidence_path for r in results.values() if r.cleanup_evidence_path), None)
             self._cleanup_plans[suite] = (plan, Path(report) if report else self.run_artifacts / "__missing_cleanup_report__")
             for check_id, result in results.items():
@@ -886,6 +990,8 @@ class PipelineOrchestratorV5:
                 elif self.verify_ablation and suite == "core":
                     if not hasattr(self, "_ablation_verdicts"):
                         self._ablation_verdicts = {}
+                    if not hasattr(self, "_ablation_reports"):
+                        self._ablation_reports = {}
                     try:
                         from validators.action_ablation import run_action_ablation
                         spec_f = getattr(getattr(contract, "generated_files", None), "spec_file", None)
@@ -898,8 +1004,36 @@ class PipelineOrchestratorV5:
                                 Path(pom_f) if pom_f and Path(pom_f).exists() else None,
                                 normal_passed=True,
                                 ir_path=_cand_ir if _cand_ir.exists() else None,
+                                storage_state_path=self.storage_state_path,
+                                run_id_prefix=self.run_id_prefix,
+                                setup_cmd=self.setup_cmd,
+                                teardown_cmd=self.teardown_cmd,
+                                ablation_mode=self.ablation_mode,
+                                max_mutations=self.max_mutations,
+                                ablation_workers=self.ablation_workers,
+                                serialize_hooks=self.serialize_hooks,
+                                budget_tracker=self.budget_tracker,
+                                baseline_step_ms=_baseline_step_ms,
                             )
+                            if self.pr_diff_filter_result is not None:
+                                ab_res["pr_diff_filter"] = self.pr_diff_filter_result
+                            from validators.run_budget import evaluate_mutation_score_threshold
+                            _thresh = evaluate_mutation_score_threshold(ab_res.get("mutation_score"), self.min_mutation_score)
+                            ab_res["mutation_score_threshold"] = _thresh
+                            if _thresh["enforced"] and not _thresh["passed"]:
+                                ab_res["verdict"] = "SURVIVED"
+                            try:
+                                from validators.report_exporters import write_ci_reports
+                                write_ci_reports(
+                                    ab_res,
+                                    report_md=self.report_md,
+                                    report_junit=self.report_junit,
+                                    report_sarif=self.report_sarif,
+                                )
+                            except Exception as _rep_err:
+                                log.warning("ci_report_export_failed", error=str(_rep_err))
                             self._ablation_verdicts[(suite, check_id)] = ab_res["verdict"]
+                            self._ablation_reports[(suite, check_id)] = ab_res
                             try:
                                 ab_dir = Path(result.evidence_paths[0]).parent if getattr(result, "evidence_paths", None) else (self.run_artifacts / suite)
                                 ab_dir.mkdir(parents=True, exist_ok=True)
@@ -1265,6 +1399,25 @@ class PipelineOrchestratorV5:
                 runtime_passed = bool(runtime and runtime.passed and runtime.fail_count == 0
                                       and runtime.test_count > 0 and runtime.assertions_executed > 0)
                 ablation_verdict = getattr(self, "_ablation_verdicts", {}).get(("core", module))
+                if getattr(self, "verify_ablation", False) and runtime_passed and ablation_verdict == "SURVIVED":
+                    from utils.ablation_hardener import classify_ablation_survivor
+                    _ab_report = getattr(self, "_ablation_reports", {}).get(("core", module), {})
+                    _snaps = observations.get("snapshots") or []
+                    _init_snap = observations.get("initial_snapshot") or (_snaps[0] if isinstance(_snaps, list) and _snaps else "")
+                    _final_snap = _snaps[-1] if isinstance(_snaps, list) and _snaps else ""
+                    hardening_ctx = classify_ablation_survivor(
+                        _ab_report,
+                        initial_snapshot=str(_init_snap or ""),
+                        final_snapshot=str(_final_snap or ""),
+                        attempt=1,
+                        normal_observation={
+                            "url": observations.get("final_url") or "",
+                            "aria_snapshot": str(_final_snap or ""),
+                            "input_states": observations.get("live_input_values") or {},
+                        },
+                    )
+                    if hardening_ctx.can_harden:
+                        ablation_verdict = self._attempt_ablation_hardening(module, contract, hardening_ctx)
                 if getattr(self, "verify_ablation", False) and runtime_passed and ablation_verdict in ("SURVIVED", "ERROR"):
                     return f"Final workflow action ablation failed closed: verdict={ablation_verdict}"
                 coverage = inspect_requirement_coverage(requirements, manifest)
@@ -1278,6 +1431,65 @@ class PipelineOrchestratorV5:
                     return "Final workflow outcome coverage incomplete: " + "; ".join(map(str, problems))
         except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
             return "Final generation qualification unavailable"
+
+    def _attempt_ablation_hardening(self, module: str, contract: Any, hardening_ctx: Any) -> str:
+        """Run a single bounded IR-recompilation + Playwright + Action Ablation hardening pass."""
+        try:
+            from utils.ir_compiler import compile_trace_to_test_plan_ir, emit_test_plan_to_files
+            from utils.trace_synthesis import CompactionOverflowError, compact_workflow_trace
+            from validators.action_ablation import run_action_ablation
+
+            observations = contract.dom_observation.get("workflow_observations", {})
+            try:
+                compact_trace = compact_workflow_trace(observations, module=module)
+            except CompactionOverflowError as ov_err:
+                log.warning(
+                    "compaction_overflow_detected",
+                    module=module,
+                    recommended_scope=ov_err.recommended_scope,
+                    current_chars=ov_err.current_chars,
+                    max_characters=ov_err.max_characters,
+                    protected_breakdown=ov_err.protected_breakdown,
+                )
+                if not hasattr(self, "_compaction_overflow_records"):
+                    self._compaction_overflow_records = {}
+                self._compaction_overflow_records[module] = {
+                    "failure_class": "COMPACTION_OVERFLOW",
+                    "recommended_scope": ov_err.recommended_scope,
+                    "current_chars": ov_err.current_chars,
+                    "max_characters": ov_err.max_characters,
+                    "protected_breakdown": ov_err.protected_breakdown,
+                    "step_index": ov_err.step_index,
+                }
+                return "ERROR"
+            pom_p = Path(contract.generated_files.pom_file)
+            spec_p = Path(contract.generated_files.spec_file)
+            ir_path = spec_p.parent.parent / "ir" / f"{spec_p.name.removesuffix('.spec.ts')}.test_plan_ir.json"
+            class_name = f"{module.capitalize()}Page"
+            ir = compile_trace_to_test_plan_ir(
+                module_name=module,
+                class_name=class_name,
+                test_title=f"Hardened workflow for {module}",
+                compact_trace=compact_trace,
+                workflow_outcomes=(observations.get("outcome_tracker") or {}).get("outcomes", []),
+                base_url=getattr(self, "base_url", "/"),
+                ablation_feedback=hardening_ctx,
+            )
+            emit_test_plan_to_files(ir, pom_p, spec_p)
+            if ir_path.parent.exists():
+                ir_path.write_text(ir.model_dump_json(indent=2), encoding="utf-8")
+            ab_res = run_action_ablation(
+                spec_p,
+                pom_p if pom_p.exists() else None,
+                normal_passed=True,
+                ir_path=ir_path if ir_path.exists() else None,
+            )
+            new_verdict = ab_res.get("verdict", "ERROR")
+            self._ablation_verdicts[("core", module)] = new_verdict
+            self._ablation_reports[("core", module)] = ab_res
+            return new_verdict
+        except Exception:
+            return "ERROR"
         return ""
     @workspace_scoped
     def _evaluate_exit_code(self) -> int:
@@ -1490,13 +1702,59 @@ def main():
     parser.add_argument("--concurrency", type=int, default=1, help="Concurrent explorer limit")
     parser.add_argument("--no-auth", action="store_true", default=False, help="Disable authentication requirement")
     parser.add_argument("--use-auth", action="store_true", default=False, help="Explicitly enable authentication requirement")
+    parser.add_argument("--storage-state", help="Path to Playwright storageState JSON file for authenticated sessions")
+    parser.add_argument("--run-id-prefix", help="Optional prefix for per-run ABLATION_RUN_ID isolation")
+    parser.add_argument("--setup-cmd", help="Optional shell command run before baseline and each ablated run")
+    parser.add_argument("--teardown-cmd", help="Optional shell command run after baseline and each ablated run")
     parser.add_argument("--headed", action="store_true", default=False, help="Run browser in headed mode")
     parser.add_argument("--force-codegen", action="store_true", default=False, help="Force regeneration of specs and journeys")
     parser.add_argument("--verify-ablation", action="store_true", default=False, help="Run action ablation check on passing specs")
+    parser.add_argument("--ablation-mode", choices=["coarse", "single_action", "all"], default="coarse",
+                        help="Ablation granularity: coarse (default), single_action, or all")
+    parser.add_argument("--max-mutations", type=int, default=None, help="Optional cap on single-action mutations")
+    parser.add_argument("--ablation-workers", type=int, default=1, help="Parallel worker count for ablation (>= 1)")
+    parser.add_argument("--serialize-hooks", action="store_true", default=False,
+                        help="Serialize setup_cmd/teardown_cmd across parallel workers with a lock")
+    parser.add_argument("--pr-diff-base", help="Git base ref for PR-diff spec filtering (e.g. origin/main)")
+    parser.add_argument("--pr-diff-files", help="Comma-separated changed files override for PR-diff spec filtering")
+    parser.add_argument("--flaky-retries", type=int, default=0, help="Bounded retries for flaky baseline failures")
+    parser.add_argument("--quarantine-file", default="qa-artifacts/quarantine.json", help="Path to JSON flakiness quarantine ledger")
+    parser.add_argument("--report-md", help="Write PR-comment Markdown summary to PATH")
+    parser.add_argument("--report-junit", help="Write JUnit XML report to PATH")
+    parser.add_argument("--report-sarif", help="Write SARIF v2.1.0 report to PATH")
+    parser.add_argument("--max-wall-seconds", type=float, default=None, help="Optional wall-clock budget in seconds")
+    parser.add_argument("--max-llm-tokens", type=int, default=None, help="Optional LLM token budget")
+    parser.add_argument("--min-mutation-score", type=float, default=None, help="Fail CI if mutation_score < FLOAT (0.0-1.0)")
     parser.add_argument("--suites", nargs="+", choices=["core", "journey", "adversarial", "visual", "cleanup"],
                         help="Select required suites to execute and evaluate (default: core for workflow runs, or all suites)")
     args = parser.parse_args()
-    use_auth = True if args.use_auth else (not args.no_auth)
+    if args.ablation_workers < 1:
+        parser.error("--ablation-workers must be >= 1")
+    if args.min_mutation_score is not None and not (0.0 <= args.min_mutation_score <= 1.0):
+        parser.error("--min-mutation-score must be between 0.0 and 1.0")
+    if args.no_auth and args.storage_state:
+        parser.error("--no-auth and --storage-state are mutually exclusive")
+    pr_diff_files_list = [f.strip() for f in (args.pr_diff_files or "").split(",") if f.strip()]
+    if args.pr_diff_base or pr_diff_files_list:
+        from validators.pr_diff_filter import filter_specs_by_changed_files, get_changed_files
+        from validators.report_exporters import write_ci_reports
+        changed = pr_diff_files_list if pr_diff_files_list else get_changed_files(args.pr_diff_base, Path.cwd())
+        existing_specs = list(Path("output/tests").glob("*.spec.ts")) if Path("output/tests").exists() else []
+        if existing_specs:
+            diff_res = filter_specs_by_changed_files(existing_specs, changed, Path.cwd(), base_ref=args.pr_diff_base or "")
+            if not diff_res["selected_specs"] and not diff_res["run_all"]:
+                skip_report = {"status": "skipped_no_impacted_specs", "pr_diff_filter": diff_res}
+                write_ci_reports(skip_report, report_md=args.report_md, report_junit=args.report_junit, report_sarif=args.report_sarif)
+                print(json.dumps(skip_report, indent=2))
+                sys.exit(0)
+    validated_storage_state: Optional[Path] = None
+    if args.storage_state:
+        try:
+            validated_storage_state = validate_storage_state_file(args.storage_state)
+        except ValueError as ss_err:
+            print(json.dumps({"error": "INVALID_STORAGE_STATE", "message": str(ss_err)}), file=sys.stderr)
+            sys.exit(2)
+    use_auth = True if (args.use_auth or validated_storage_state is not None) else (not args.no_auth)
     workflow = args.workflow
     diff_obligations = []
     if args.pr_diff:
@@ -1519,6 +1777,24 @@ def main():
         workflow=workflow,
         diff_obligations=diff_obligations,
         verify_ablation=args.verify_ablation,
+        storage_state_path=validated_storage_state,
+        run_id_prefix=args.run_id_prefix,
+        setup_cmd=args.setup_cmd,
+        teardown_cmd=args.teardown_cmd,
+        ablation_mode=args.ablation_mode,
+        max_mutations=args.max_mutations,
+        ablation_workers=args.ablation_workers,
+        serialize_hooks=args.serialize_hooks,
+        pr_diff_base=args.pr_diff_base,
+        pr_diff_files=pr_diff_files_list,
+        flaky_retries=args.flaky_retries,
+        quarantine_file=args.quarantine_file,
+        report_md=args.report_md,
+        report_junit=args.report_junit,
+        report_sarif=args.report_sarif,
+        max_wall_seconds=args.max_wall_seconds,
+        max_llm_tokens=args.max_llm_tokens,
+        min_mutation_score=args.min_mutation_score,
     )
     exit_code = asyncio.run(orchestrator.run())
     sys.exit(exit_code)

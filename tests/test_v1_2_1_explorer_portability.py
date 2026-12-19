@@ -663,3 +663,275 @@ def test_v1_2_1_new_visible_validation_after_submit_still_locks_and_unlocks(monk
     assert mcp.clicks == 2
     assert any("VALIDATION_ERROR_SUBMIT_LOCKED" in p for p in prompts_seen)
 
+
+def test_v1_2_1_modal_close_excludes_baseline_nav_links_from_o1():
+    """Test 11: Modal-close reappearance of baseline nav link (Menu page) is excluded from O1; O1 binds to new confirmation text."""
+    from utils.ir_compiler import compile_trace_to_test_plan_ir
+
+    s_initial = (
+        "### Page\n- Page URL: https://example.com/\n- Page Title: Coffee\n"
+        "- navigation:\n"
+        "  - link \"Menu page\" [ref=e1]\n"
+        "- main:\n"
+        "  - button \"Checkout\" [ref=e2]\n"
+    )
+    s_modal = (
+        "### Page\n- Page URL: https://example.com/\n- Page Title: Coffee\n"
+        "- dialog \"Payment details\" [ref=e3]:\n"
+        "  - textbox \"Name\" [ref=e4]\n"
+        "  - button \"Submit\" [ref=e5]\n"
+    )
+    s_filled = s_modal.replace('- textbox "Name" [ref=e4]', '- textbox "Name" [ref=e4]: Alice')
+    s_final = (
+        "### Page\n- Page URL: https://example.com/\n- Page Title: Coffee\n"
+        "- navigation:\n"
+        "  - link \"Menu page\" [ref=e1]\n"
+        "- main:\n"
+        "  - status [ref=e6]: Thanks for your purchase.\n"
+    )
+
+    trace = {
+        "status": "observed",
+        "entry_url": "https://example.com/",
+        "final_url": "https://example.com/",
+        "snapshots": {"initial": s_initial, "final": s_final},
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "click", "outcome_ids": ["O1"]},
+                "target": {
+                    "role": "button",
+                    "name": "Checkout",
+                    "ref": "e2",
+                    "captured_locator": 'getByRole("button", { name: "Checkout" })',
+                    "captured_locator_count": 1,
+                    "captured_locator_verified": True,
+                },
+                "before_url": "https://example.com/",
+                "after_url": "https://example.com/",
+                "before_snapshot": s_initial,
+                "after_snapshot": s_modal,
+            },
+            {
+                "sequence": 1,
+                "action": {"action": "type", "text": "Alice", "outcome_ids": ["O1"]},
+                "target": {
+                    "role": "textbox",
+                    "name": "Name",
+                    "ref": "e4",
+                    "captured_locator": 'getByRole("textbox", { name: "Name" })',
+                    "captured_locator_count": 1,
+                    "captured_locator_verified": True,
+                },
+                "before_url": "https://example.com/",
+                "after_url": "https://example.com/",
+                "before_snapshot": s_modal,
+                "after_snapshot": s_filled,
+            },
+            {
+                "sequence": 2,
+                "action": {"action": "click", "submit": True, "outcome_ids": ["O1"]},
+                "target": {
+                    "role": "button",
+                    "name": "Submit",
+                    "ref": "e5",
+                    "captured_locator": 'getByRole("button", { name: "Submit" })',
+                    "captured_locator_count": 1,
+                    "captured_locator_verified": True,
+                },
+                "before_url": "https://example.com/",
+                "after_url": "https://example.com/",
+                "before_snapshot": s_filled,
+                "after_snapshot": s_final,
+            },
+        ],
+    }
+
+    ir = compile_trace_to_test_plan_ir(
+        module_name="https://example.com/",
+        class_name="CoffeePage",
+        test_title="FR-V121-T11: Modal close excludes baseline Menu page link from O1.",
+        compact_trace=trace,
+        workflow_outcomes=[{"outcome_id": "O1", "requested": "Submit payment and verify purchase confirmation.", "assertion_required": True}],
+        base_url="https://example.com/",
+    )
+    assertions = [sc.assertion for sc in ir.spec_flow if sc.step_type == "assertion" and sc.assertion]
+    assert not any(
+        "menu page" in str(a.expected_value or "").lower() or "menupage" in a.target_property.lower()
+        for a in assertions
+    ), f"Must not bind O1 to baseline nav link Menu page: {assertions}"
+    assert any(
+        a.provenance.value == "EXPLICIT_INTENT"
+        and a.obligation_id == "O1"
+        and "thanks for your purchase" in str(a.expected_value or "").lower()
+        for a in assertions
+    ), f"Expected O1 EXPLICIT_INTENT assertion on 'Thanks for your purchase.', got: {assertions}"
+
+
+def test_v1_2_1_perception_drains_transient_toast_events():
+    """Test 12: perception.py drains window.__qaTransientEvents into state.transient_events and handles empty/error safely."""
+    from agents.explorer_v2.perception import LosslessPerception
+
+    snap = "### Page\n- Page URL: https://example.com/\n- main:\n  - button \"Pay\" [ref=e1]\n"
+
+    class _ToastMCP:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        async def call_tool(self, name: str, args: dict) -> str:
+            if name == "browser_snapshot":
+                return snap
+            if name == "browser_evaluate":
+                fn = str(args.get("function") or "")
+                if "__qaToastObserverInstalled" in fn:
+                    if self.mode == "error":
+                        raise RuntimeError("eval failed")
+                    if self.mode == "empty":
+                        return '### Result\n{"values": {}, "invalid": {}, "loading": false, "transient_events": []}'
+                    return (
+                        '### Result\n{"values": {}, "invalid": {}, "loading": false, '
+                        '"transient_events": [{"role": "status", "text": "Thanks for your purchase."}]}'
+                    )
+                return '{"url": "https://example.com/", "text": "Pay"}'
+            return ""
+
+    perc_ok = LosslessPerception(_ToastMCP("toast"), "https://example.com/")
+    st_ok = asyncio.run(perc_ok.observe("https://example.com/", include_rendered=True))
+    assert st_ok.transient_events == [{"role": "status", "text": "Thanks for your purchase."}]
+    assert "__QA_TRANSIENT_EVENTS__" in st_ok.rendered_text
+
+    perc_empty = LosslessPerception(_ToastMCP("empty"), "https://example.com/")
+    st_empty = asyncio.run(perc_empty.observe("https://example.com/", include_rendered=True))
+    assert st_empty.transient_events == []
+
+    perc_err = LosslessPerception(_ToastMCP("error"), "https://example.com/")
+    st_err = asyncio.run(perc_err.observe("https://example.com/", include_rendered=True))
+    assert st_err.transient_events == []
+
+
+def test_v1_2_1_compiler_promotes_transient_toast_to_o1_assertion(tmp_path):
+    """Test 13: Modal-close trace with transient_events toast promotes toast to O1 EXPLICIT_INTENT assertion and passes AST validator."""
+    import subprocess
+    from utils.ir_compiler import compile_trace_to_test_plan_ir
+
+    s_initial = (
+        "### Page\n- Page URL: https://example.com/\n- Page Title: Coffee\n"
+        "- navigation:\n"
+        "  - link \"Menu page\" [ref=e1]\n"
+        "- main:\n"
+        "  - button \"Checkout\" [ref=e2]\n"
+    )
+    s_modal = (
+        "### Page\n- Page URL: https://example.com/\n- Page Title: Coffee\n"
+        "- dialog \"Payment details\" [ref=e3]:\n"
+        "  - textbox \"Name\" [ref=e4]\n"
+        "  - button \"Submit\" [ref=e5]\n"
+    )
+    s_filled = s_modal.replace('- textbox "Name" [ref=e4]', '- textbox "Name" [ref=e4]: Alice')
+    s_final = (
+        "### Page\n- Page URL: https://example.com/\n- Page Title: Coffee\n"
+        "- navigation:\n"
+        "  - link \"Menu page\" [ref=e1]\n"
+        "- main:\n"
+        "  - button \"Checkout\" [ref=e2]\n"
+    )
+
+    toast_msg = "Thanks for your purchase. Please check your email for coffee."
+    trace = {
+        "status": "observed",
+        "entry_url": "https://example.com/",
+        "final_url": "https://example.com/",
+        "snapshots": {"initial": s_initial, "final": s_final},
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "click", "outcome_ids": ["O1"]},
+                "target": {
+                    "role": "button",
+                    "name": "Checkout",
+                    "ref": "e2",
+                    "captured_locator": 'getByRole("button", { name: "Checkout" })',
+                    "captured_locator_count": 1,
+                    "captured_locator_verified": True,
+                },
+                "before_url": "https://example.com/",
+                "after_url": "https://example.com/",
+                "before_snapshot": s_initial,
+                "after_snapshot": s_modal,
+            },
+            {
+                "sequence": 1,
+                "action": {"action": "type", "text": "Alice", "outcome_ids": ["O1"]},
+                "target": {
+                    "role": "textbox",
+                    "name": "Name",
+                    "ref": "e4",
+                    "captured_locator": 'getByRole("textbox", { name: "Name" })',
+                    "captured_locator_count": 1,
+                    "captured_locator_verified": True,
+                },
+                "before_url": "https://example.com/",
+                "after_url": "https://example.com/",
+                "before_snapshot": s_modal,
+                "after_snapshot": s_filled,
+            },
+            {
+                "sequence": 2,
+                "action": {"action": "click", "submit": True, "outcome_ids": ["O1"]},
+                "target": {
+                    "role": "button",
+                    "name": "Submit",
+                    "ref": "e5",
+                    "captured_locator": 'getByRole("button", { name: "Submit" })',
+                    "captured_locator_count": 1,
+                    "captured_locator_verified": True,
+                },
+                "before_url": "https://example.com/",
+                "after_url": "https://example.com/",
+                "before_snapshot": s_filled,
+                "after_snapshot": s_final,
+                "transient_events": [{"role": "status", "text": toast_msg}],
+            },
+        ],
+    }
+
+    ir = compile_trace_to_test_plan_ir(
+        module_name="https://example.com/",
+        class_name="CoffeeToastPage",
+        test_title="FR-V121-T13: Transient toast promoted to O1 assertion.",
+        compact_trace=trace,
+        workflow_outcomes=[{"outcome_id": "O1", "requested": "Submit payment and verify purchase confirmation.", "assertion_required": True}],
+        base_url="https://example.com/",
+    )
+    assertions = [sc.assertion for sc in ir.spec_flow if sc.step_type == "assertion" and sc.assertion]
+    assert any(
+        a.provenance.value == "EXPLICIT_INTENT"
+        and a.obligation_id == "O1"
+        and toast_msg in str(a.expected_value or "")
+        for a in assertions
+    ), f"Expected O1 EXPLICIT_INTENT assertion on transient toast, got: {assertions}"
+
+    # Emit via ts_emitter.js and verify AST validator accepts the generated POM + spec
+    ir_path = tmp_path / "ir.json"
+    out_pages = tmp_path / "pages"
+    out_tests = tmp_path / "tests"
+    out_pages.mkdir()
+    out_tests.mkdir()
+    pom_file = out_pages / "CoffeeToastPage.ts"
+    spec_file = out_tests / "coffee.spec.ts"
+    ir_path.write_text(ir.model_dump_json(indent=2), encoding="utf-8")
+    subprocess.run(
+        ["node", "validators/ts_emitter.js", str(ir_path), str(pom_file), str(spec_file)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ast_res = subprocess.run(
+        ["node", "validators/ast_validator.js", str(pom_file), str(spec_file)],
+        capture_output=True,
+        text=True,
+    )
+    assert ast_res.returncode == 0, f"AST validator failed: {ast_res.stdout}\n{ast_res.stderr}"
+
+
+

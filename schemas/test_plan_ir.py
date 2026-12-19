@@ -106,6 +106,7 @@ class LocatorChainIR(BaseModel):
     frames: list[FrameSelectorIR] = Field(default_factory=list)
     container: Optional[ContainerScopeIR] = None
     role: Optional[str] = None
+    observed_role: Optional[str] = None
     match_mode: MatchMode = MatchMode.EXACT
     value: Optional[str] = None
     exact: Optional[bool] = None
@@ -115,6 +116,12 @@ class LocatorChainIR(BaseModel):
     is_zero_box_wrapper: bool = False
     collection_item_role: Optional[Literal["listitem", "row", "treeitem", "gridcell"]] = None
     locator_source: Literal["live_captured", "offline_fallback"] = "offline_fallback"
+
+    @property
+    def semantic_role(self) -> Optional[str]:
+        """Return observed ARIA role even when locator syntax uses getByLabel/getByPlaceholder/getByTestId."""
+        val = (self.observed_role or self.role or "").strip().lower()
+        return val or None
 
     @model_validator(mode="after")
     def enforce_locator_invariants(self) -> LocatorChainIR:
@@ -144,6 +151,58 @@ class LocatorChainIR(BaseModel):
                 self.collection_item_role = "row" if self.role in ("table", "grid") else "listitem"
 
         return self
+
+
+TRACE_METADATA_KEYS: frozenset[str] = frozenset({
+    "rendered_control_delta",
+    "rendered_text_delta",
+    "semantic_delta",
+    "settled_rendered_control_delta",
+    "settled_semantic_delta",
+    "settled_rendered_text_delta",
+    "final_observed_text_lines",
+    "value_source",
+    "observed_primary_headings",
+    "observed_at",
+    "before_rendered",
+    "after_rendered",
+    "before_url",
+    "after_url",
+    "timestamp",
+    "before_snapshot",
+    "after_snapshot",
+    "snapshot",
+    "sequence",
+    "reason",
+    "intent_quote",
+    "status",
+    "observation_mode",
+    "outcome_ids",
+    "_evidence_context",
+    "persistence_baseline",
+    "dialog_events",
+    "before_input_values",
+    "after_input_values",
+    "before_control_states",
+    "after_control_states",
+    "observed_wait_ms",
+    "transient_mutations",
+})
+
+KNOWN_ACTION_FLAGS: frozenset[str] = frozenset({
+    "action", "target", "target_id", "role", "name", "selector", "url",
+    "value", "text", "submit", "slowly", "key", "key_name", "key_code", "option_value",
+    "option_id", "files", "paths", "dialog_action", "prompt_text", "handle_dialog",
+    "destination", "destination_target", "to_target", "source", "target_destination",
+    "contenteditable", "is_contenteditable",
+    "frames", "frame_chain", "frame_path", "frame_index", "iframe_id", "playwright_locator",
+    "captured_locator", "captured_locator_count", "captured_locator_verified",
+    "exact_match", "landmark", "snapshot_role_records", "context_index", "observed_index",
+    "id", "input_id", "credential_env", "text_source", "shadow_id", "cursor_id",
+    "parent_role", "frame_url", "coordinates", "button", "modifiers", "transient_events",
+})
+
+ALLOWED_TRACE_KEYS: frozenset[str] = KNOWN_ACTION_FLAGS | TRACE_METADATA_KEYS
 
 
 class IRCompilationError(Exception):
@@ -337,6 +396,9 @@ class TestPlanIR(BaseModel):
     pom_instance_name: str = Field(..., pattern=r"^[a-z][a-zA-Z0-9]*Page$")
     test_title: str
     base_url_fallback: str = "/"
+    storage_state_path: Optional[str] = None
+    run_id_env: str = "ABLATION_RUN_ID"
+    setup_boundary_steps: int = 0
     runtime_vars: list[RuntimeVarIR] = Field(default_factory=list)
     locators: list[LocatorChainIR]
     methods: list[PomMethodIR]

@@ -1720,8 +1720,25 @@ class SurgeonAgent:
                 outcome_items = (workflow_observations.get("outcome_tracker") or {}).get("outcomes", [])
                 workflow_outcomes = outcome_items if isinstance(outcome_items, list) else []
             except Exception as _trace_err:
-                self.log.warning("trace_synthesis_fallback", module=module, error=str(_trace_err))
-                compact_trace = {"status": "observed", "actions": [], "evidence_scope": "OBSERVED_TRACE_NOT_CORRECTNESS_PROOF"}
+                from utils.pipeline_contracts import PipelineStage, StageFailure
+
+                stage_failure = StageFailure(
+                    stage=PipelineStage.TRACE_SYNTHESIS,
+                    code="TARGET_BINDING_ERROR",
+                    message=str(_trace_err),
+                    recoverable=False,
+                    evidence={
+                        "module": module,
+                        "raw_action_count": len(workflow_observations.get("actions") or []),
+                    },
+                )
+                self.log.warning("trace_synthesis_failed", module=module, error=str(_trace_err))
+                compact_trace = {
+                    "status": "synthesis_error",
+                    "actions": [],
+                    "evidence_scope": "OBSERVED_TRACE_NOT_CORRECTNESS_PROOF",
+                    "stage_failure": stage_failure.to_dict(),
+                }
                 outcome_items = []
                 workflow_outcomes = []
             if outcome_items:
@@ -2452,6 +2469,11 @@ Return ONLY valid JSON matching SurgeonOutput.
                             f"EXPLORATION_INCOMPLETE: FlowExplorer ended with status='gap' ({gap_reason}); "
                             f"refusing to promote incomplete trace for {module!r}."
                         )
+                    if isinstance(compact_trace, dict) and compact_trace.get("stage_failure"):
+                        _sf = compact_trace["stage_failure"]
+                        raise IRCompilationError(
+                            f"[{_sf.get('stage')}:{_sf.get('code')}] {_sf.get('message')}"
+                        )
                     has_actions = bool(isinstance(compact_trace, dict) and compact_trace.get("actions"))
                     if not has_actions and trace_status != "read_only_observed":
                         raise IRCompilationError(
@@ -2866,25 +2888,42 @@ Actionable Fixes:
                 self.log.warning("ast_extract_exception", error=str(e))
 
         live_dom = "Live DOM fetch omitted during surgical fix."
+        _handoff_loaded = False
         try:
-            base_url = os.getenv("BASE_URL", "http://localhost:3000")
-            from agents.flow_explorer import FlowExplorer
-            explorer = FlowExplorer(base_url, use_auth=True)
-            goal = " ".join(failing_req_ids)[:300]
-            result = await explorer.explore(module, goal or f"Find elements for {module}")
-            if isinstance(result, dict) and "dom_observation" in result:
-                obs = result["dom_observation"].get("observed_reality", {})
-                live_dom = json.dumps({
-                    "buttons": obs.get("buttons_visible", []),
-                    "links": obs.get("store_links", []) or obs.get("sample_links", []),
-                    "has_email": obs.get("has_email_input", False),
-                    "has_password": obs.get("has_password_input", False),
-                    "has_submit": obs.get("has_submit_button", False),
-                })
-            else:
-                live_dom = str(result)
-        except Exception:
-            live_dom = "Live DOM fetch failed."
+            _hp = get_handoff_path(module)
+            if _hp.exists():
+                _hd = json.loads(_hp.read_text(encoding="utf-8"))
+                _dom = _hd.get("dom_observation") if isinstance(_hd, dict) else None
+                if isinstance(_dom, dict) and _dom:
+                    _summary = {
+                        "observed_reality": _dom.get("observed_reality"),
+                        "workflow_observations": _dom.get("workflow_observations"),
+                    }
+                    _summary = {k: v for k, v in _summary.items() if v}
+                    live_dom = json.dumps(_summary or _dom, default=str)[:8000]
+                    _handoff_loaded = True
+        except Exception as _hand_err:
+            self.log.warning("surgical_handoff_load_failed", error=str(_hand_err))
+        if not _handoff_loaded:
+            try:
+                base_url = os.getenv("BASE_URL", "http://localhost:3000")
+                from agents.flow_explorer import FlowExplorer
+                explorer = FlowExplorer(base_url, use_auth=True)
+                goal = " ".join(failing_req_ids)[:300]
+                result = await explorer.explore(module, goal or f"Find elements for {module}")
+                if isinstance(result, dict) and "dom_observation" in result:
+                    obs = result["dom_observation"].get("observed_reality", {})
+                    live_dom = json.dumps({
+                        "buttons": obs.get("buttons_visible", []),
+                        "links": obs.get("store_links", []) or obs.get("sample_links", []),
+                        "has_email": obs.get("has_email_input", False),
+                        "has_password": obs.get("has_password_input", False),
+                        "has_submit": obs.get("has_submit_button", False),
+                    })
+                else:
+                    live_dom = str(result)
+            except Exception:
+                live_dom = "Live DOM fetch failed."
 
         fb_text = "\n".join(feedback)
         reqs_text = "\n".join(f"- {r}" for r in failing_req_ids)
@@ -2910,7 +2949,6 @@ You MUST adhere strictly to the AST Gatekeeper rules:
 2. NEVER use `page.waitForTimeout()` or `page.evaluate()`.
 3. Use web-first assertions: `await expect(pageObj.element).toBeVisible()`.
 4. NO hardcoded URLs or credentials. Use process.env.TEST_EMAIL and process.env.TEST_PASSWORD.
-5. If the required elements do not exist in <live_dom_snapshot>, emit test.fixme('SPEC-DRIFT: ...').
 6. Incorporate the strategies from <self_discover_reasoning_plan> into the rewritten test.
 7. For modal buttons (Login, Sign Up), assert await expect(pageObj.loginModal.dialog).toBeVisible() and heading text; NEVER assert toHaveURL().
 </system>
@@ -2940,76 +2978,145 @@ Output ONLY valid JSON matching the SurgeonOutput schema.
 """
         from utils.assertion_policy import ASSERTION_GENERATION_CONTRACT
         prompt += "\n" + ASSERTION_GENERATION_CONTRACT
-        response_str = await asyncio.get_running_loop().run_in_executor(
-            None,
-            lambda: call_llm(prompt, response_schema=SurgeonOutput.model_json_schema())
+        from utils.surgical_patcher import (
+            PatchIndex,
+            PatchRecord,
+            apply_search_replace_blocks,
+            parse_search_replace_blocks,
         )
+        from utils.repair_integrity import monotonic_spec_repair
 
-        try:
-            data = json.loads(response_str)
-            fixed_code = data.get("playwright_code", "")
-        except Exception:
-            self.log.error("ast_surgical_fix_invalid_json")
-            return
+        prompt += (
+            "\nYou may EITHER return the full rewritten test(...) block, OR return SEARCH/REPLACE blocks "
+            "(<<<<<<< SEARCH / ======= / >>>>>>> REPLACE) inside playwright_code whose SEARCH text exactly "
+            "matches the current spec. Never delete or weaken existing assertions.\n"
+        )
+        max_reflections = 2
+        patch_index = PatchIndex()
+        reflection_feedback = ""
+        base_spec_text = original_spec_bytes.decode("utf-8")
 
-        if not fixed_code:
-            return
-
-        # Stage and validate the fixed code before touching production file
-        task_uuid = uuid.uuid4().hex[:12]
-        staging = TaskStagingDirectory(task_uuid=task_uuid)
-
-        with staging:
-            pom_file_name = get_pom_file_name(module, include_ext=True)
-            spec_file_name = get_spec_file_name(module, include_ext=True)
-            staged_pom, staged_spec = staging.prepare_paths(pom_file_name, spec_file_name)
-
-            # Copy or bind existing POM to staging
-            if target_pom.exists():
-                shutil.copy2(target_pom, staged_pom)
-            else:
-                # Stub minimal BasePage POM
-                staged_pom.write_text(
-                    f"import {{ type Page }} from '@playwright/test';\nimport {{ BasePage }} from './BasePage';\nexport class {class_name} extends BasePage {{ constructor(page: Page) {{ super(page); }} }}\n",
-                    encoding="utf-8"
+        for attempt_no in range(max_reflections + 1):
+            attempt_prompt = prompt
+            if attempt_no > 0:
+                attempt_prompt += (
+                    "\n<previous_patch_attempts>\n"
+                    f"{patch_index.format_feedback_history()}\n"
+                    f"Latest rejection:\n{reflection_feedback}\n"
+                    "</previous_patch_attempts>\n"
                 )
+            response_str = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda p=attempt_prompt: call_llm(p, response_schema=SurgeonOutput.model_json_schema())
+            )
 
-            # Apply candidate fix to staged spec
-            candidate_spec_code = fixed_code
-            if extract_res_success and Path("utils/ast_isolation.cjs").exists() and "test(" in fixed_code:
-                temp_snippet = staging.dir_path / "patch_snippet.ts"
-                temp_snippet.write_text(fixed_code, encoding="utf-8")
-                shutil.copy2(target_spec, staged_spec)
-                replace_cmd = ["node", "utils/ast_isolation.cjs", "replace", str(staged_spec), test_title, str(temp_snippet)]
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        *replace_cmd,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                        limit=10 * 1024 * 1024,
-                    )
-                    await proc.communicate()
-                    candidate_spec_code = staged_spec.read_text(encoding="utf-8")
-                except Exception as ex:
-                    self.log.warning("ast_replace_failed_fallback_full", error=str(ex))
-                    candidate_spec_code = fixed_code
-
-            # Synchronize imports on candidate spec code
-            mod_slug_lower = (get_module_slug(module) or "").lower()
-            is_auth = any(k in mod_slug_lower or k in module.lower() for k in ("login", "signin", "auth", "register", "signup"))
-            candidate_spec_code, _ = enforce_modal_aware_assertions(candidate_spec_code, staged_pom.read_text(encoding="utf-8") if staged_pom.exists() else "")
-            final_spec = bind_spec_imports(candidate_spec_code, class_name, pom_file_stem, is_auth_module=is_auth)
-            from utils.repair_integrity import locator_only_repair
-            if (target_spec.read_bytes() != original_spec_bytes or
-                    not locator_only_repair(original_spec_bytes.decode("utf-8"), final_spec)):
-                self.log.warning("surgical_repair_integrity_rejected", module=module)
+            try:
+                data = json.loads(response_str)
+                fixed_code = data.get("playwright_code", "")
+            except Exception:
+                self.log.error("ast_surgical_fix_invalid_json")
                 return
-            staged_spec.write_bytes(final_spec.encode("utf-8"))
 
-            # Run AST Gatekeeper asynchronously
-            ast_code, ast_output = await run_ast_validator_async(staged_pom, staged_spec)
+            if not fixed_code:
+                return
 
-            if ast_code == 0:
+            def _fail(stage: str, reason: str) -> str:
+                patch_index.register(PatchRecord(
+                    handle=module,
+                    attempt=attempt_no,
+                    stage=stage,
+                    passed=False,
+                    failure_reason=reason[:500],
+                    diff_preview=fixed_code[:300],
+                ))
+                patch_index.add_feedback(module, reason[:800])
+                self.log.warning("surgical_fix_attempt_rejected", module=module, stage=stage, attempt=attempt_no)
+                return reason
+
+            # Stage and validate the fixed code before touching production file
+            task_uuid = uuid.uuid4().hex[:12]
+            staging = TaskStagingDirectory(task_uuid=task_uuid)
+
+            with staging:
+                pom_file_name = get_pom_file_name(module, include_ext=True)
+                spec_file_name = get_spec_file_name(module, include_ext=True)
+                staged_pom, staged_spec = staging.prepare_paths(pom_file_name, spec_file_name)
+
+                # Copy or bind existing POM to staging
+                if target_pom.exists():
+                    shutil.copy2(target_pom, staged_pom)
+                else:
+                    # Stub minimal BasePage POM
+                    staged_pom.write_text(
+                        f"import {{ type Page }} from '@playwright/test';\nimport {{ BasePage }} from './BasePage';\nexport class {class_name} extends BasePage {{ constructor(page: Page) {{ super(page); }} }}\n",
+                        encoding="utf-8"
+                    )
+
+                # Apply candidate fix to staged spec
+                candidate_spec_code = fixed_code
+                sr_blocks = parse_search_replace_blocks(fixed_code)
+                if sr_blocks:
+                    sr_res = apply_search_replace_blocks(base_spec_text, sr_blocks, filename=spec_file_name)
+                    if not sr_res.ok:
+                        reflection_feedback = _fail("search_replace", sr_res.feedback)
+                        continue
+                    candidate_spec_code = sr_res.content
+                elif extract_res_success and Path("utils/ast_isolation.cjs").exists() and "test(" in fixed_code:
+                    temp_snippet = staging.dir_path / "patch_snippet.ts"
+                    temp_snippet.write_text(fixed_code, encoding="utf-8")
+                    shutil.copy2(target_spec, staged_spec)
+                    replace_cmd = ["node", "utils/ast_isolation.cjs", "replace", str(staged_spec), test_title, str(temp_snippet)]
+                    try:
+                        proc = await asyncio.create_subprocess_exec(
+                            *replace_cmd,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                            limit=10 * 1024 * 1024,
+                        )
+                        _so, _se = await proc.communicate()
+                        if proc.returncode != 0:
+                            self.log.warning(
+                                "ast_replace_nonzero_fallback_full",
+                                returncode=proc.returncode,
+                                error=_se.decode("utf-8", errors="ignore")[:300],
+                            )
+                            candidate_spec_code = fixed_code
+                        else:
+                            candidate_spec_code = staged_spec.read_text(encoding="utf-8")
+                    except Exception as ex:
+                        self.log.warning("ast_replace_failed_fallback_full", error=str(ex))
+                        candidate_spec_code = fixed_code
+
+                # Synchronize imports on candidate spec code
+                mod_slug_lower = (get_module_slug(module) or "").lower()
+                is_auth = any(k in mod_slug_lower or k in module.lower() for k in ("login", "signin", "auth", "register", "signup"))
+                candidate_spec_code, _ = enforce_modal_aware_assertions(candidate_spec_code, staged_pom.read_text(encoding="utf-8") if staged_pom.exists() else "")
+                final_spec = bind_spec_imports(candidate_spec_code, class_name, pom_file_stem, is_auth_module=is_auth)
+                if target_spec.read_bytes() != original_spec_bytes:
+                    self.log.warning("surgical_repair_concurrent_modification", module=module)
+                    return
+                if not monotonic_spec_repair(base_spec_text, final_spec):
+                    reflection_feedback = _fail(
+                        "monotonic_spec",
+                        "monotonic_spec_repair rejected the candidate: it is identical to the original, has invalid TypeScript, "
+                        "contains test.skip/test.fixme/test.only, or deletes/weakens an existing assertion. "
+                        "Keep every existing assertion (or replace it with a stronger matcher on the same locator).",
+                    )
+                    continue
+                staged_spec.write_bytes(final_spec.encode("utf-8"))
+
+                # Run AST Gatekeeper asynchronously
+                ast_code, ast_output = await run_ast_validator_async(staged_pom, staged_spec)
+
+                if ast_code != 0:
+                    self.log.warning(
+                        "ast_surgical_fix_rejected_by_gatekeeper",
+                        module=module,
+                        error=ast_output[:400]
+                    )
+                    reflection_feedback = _fail("ast_validator", f"AST validator rejected the candidate:\n{ast_output[:800]}")
+                    continue
+
                 # ── Phase 3: Meta LLM-as-a-Judge Quality Gate on Rewritten Test ──
                 try:
                     from agents.judge_agent import JudgeAgent
@@ -3035,7 +3142,8 @@ Output ONLY valid JSON matching the SurgeonOutput schema.
                             score=judge_eval.overall_score,
                             reason=judge_eval.critique[:300]
                         )
-                        return
+                        reflection_feedback = _fail("judge", f"Judge rejected the candidate: {judge_eval.critique[:500]}")
+                        continue
                 except Exception as _judge_err:
                     self.log.warning("judge_evaluation_error_rewrite", module=module, error_type=type(_judge_err).__name__)
                     return
@@ -3044,13 +3152,16 @@ Output ONLY valid JSON matching the SurgeonOutput schema.
                 tmp_target = target_spec.parent / f".{target_spec.name}.{task_uuid}.tmp"
                 shutil.copy2(staged_spec, tmp_target)
                 os.replace(tmp_target, target_spec)
+                patch_index.register(PatchRecord(handle=module, attempt=attempt_no, stage="applied", passed=True))
                 self.log.info("ast_surgical_fix_applied_and_verified", module=module)
-            else:
-                self.log.warning(
-                    "ast_surgical_fix_rejected_by_gatekeeper",
-                    module=module,
-                    error=ast_output[:400]
-                )
+                return
+
+        self.log.warning(
+            "surgical_fix_exhausted_reflections",
+            module=module,
+            attempts=max_reflections + 1,
+            history=patch_index.format_feedback_history()[:600],
+        )
 
     def _format_snapshot_for_surgeon(self, snapshot_json: str) -> str:
         """

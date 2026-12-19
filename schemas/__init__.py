@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from engine.run_workspace import current_workspace, owned_state_path
 
-from typing import Dict, List, Optional, Union, Literal, Annotated
+from typing import Dict, List, Optional, Union, Literal, Annotated, Any
 
 from enum import Enum
 
@@ -169,6 +169,40 @@ class NativeSelectObservation(BaseModel):
 
 
 
+class ControlSnapshot(BaseModel):
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    key: str
+
+    tag: str
+
+    input_type: str = ""
+
+    role: str
+
+    accessible_name: str = ""
+
+    dom_value: str = ""
+
+    selected_label: str = ""
+
+    checked: Optional[bool] = None
+
+    disabled: bool = False
+
+    visible: bool = True
+
+    container_role: str = ""
+
+    container_name: str = ""
+
+    role_index: int = Field(default=0, ge=0)
+
+
+
+
+
 class WorkflowActionObservation(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -199,7 +233,19 @@ class WorkflowActionObservation(BaseModel):
 
     after_input_values: Dict[str, str] = Field(default_factory=dict)
 
+    before_control_states: List[ControlSnapshot] = Field(default_factory=list)
+
+    after_control_states: List[ControlSnapshot] = Field(default_factory=list)
+
     observed_wait_ms: int = 0
+
+    transient_mutations: List[Dict[str, Any]] = Field(default_factory=list)
+
+    network_fatal_errors: List[Dict[str, Any]] = Field(default_factory=list)
+
+    network_warnings: List[Dict[str, Any]] = Field(default_factory=list)
+
+    same_origin_mutations: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 
@@ -541,7 +587,7 @@ class PipelineState(BaseModel):
 
 # --- V5 HARDENED STATE MACHINE SCHEMAS ---
 
-from typing import Dict, List, Optional, Any, Union, Tuple
+from typing import Dict, List, Optional, Any, Union, Tuple, Any
 
 from datetime import datetime, timezone
 

@@ -1161,21 +1161,15 @@ def _resolve_gridcell_container(
 
 
 def compile_trace_to_test_plan_ir(
-
     module_name: str,
-
     class_name: str,
-
     test_title: str,
-
     compact_trace: dict,
-
     workflow_outcomes: list | None = None,
-
     base_url: str = "/",
-
     ablation_feedback: AblationHardeningContext | None = None,
-
+    storage_state_path: str | None = None,
+    setup_boundary_steps: int = 0,
 ) -> TestPlanIR:
 
     from schemas.test_plan_ir import (
@@ -1305,55 +1299,7 @@ def compile_trace_to_test_plan_ir(
 
 
 
-        TRACE_METADATA_KEYS = {
-            "rendered_control_delta",
-            "rendered_text_delta",
-            "semantic_delta",
-            "settled_rendered_control_delta",
-            "settled_semantic_delta",
-            "settled_rendered_text_delta",
-            "final_observed_text_lines",
-            "value_source",
-            "observed_primary_headings",
-            "observed_at",
-            "before_rendered",
-            "after_rendered",
-            "before_url",
-            "after_url",
-            "timestamp",
-            "before_snapshot",
-            "after_snapshot",
-            "snapshot",
-            "sequence",
-            "reason",
-            "intent_quote",
-            "status",
-            "observation_mode",
-            "outcome_ids",
-            "_evidence_context",
-            "persistence_baseline",
-            "dialog_events",
-            "before_input_values",
-            "after_input_values",
-            "before_control_states",
-            "after_control_states",
-            "observed_wait_ms",
-        }
-
-        KNOWN_ACTION_FLAGS = {
-            "action", "target", "target_id", "role", "name", "selector", "url",
-            "value", "text", "submit", "slowly", "key", "key_name", "key_code", "option_value",
-            "option_id", "files", "paths", "dialog_action", "prompt_text", "handle_dialog",
-            "destination", "destination_target", "to_target", "source", "target_destination",
-            "contenteditable", "is_contenteditable",
-            "frames", "frame_chain", "frame_path", "frame_index", "iframe_id", "playwright_locator",
-            "captured_locator", "captured_locator_count", "captured_locator_verified",
-            "exact_match", "landmark", "snapshot_role_records", "context_index", "observed_index",
-            "id", "input_id", "credential_env", "text_source", "shadow_id", "cursor_id",
-            "parent_role", "frame_url", "coordinates", "button", "modifiers", "transient_events"
-        }
-
-        ALLOWED_TRACE_KEYS = KNOWN_ACTION_FLAGS | TRACE_METADATA_KEYS
+        from schemas.test_plan_ir import ALLOWED_TRACE_KEYS
 
         # Strict Fail-Loud Contract: Check for unmapped non-empty action flags
         unmapped_flags = [
@@ -2291,6 +2237,14 @@ def compile_trace_to_test_plan_ir(
                         )
                     ]
 
+            # Native <option> elements inside a closed <select> are always hidden in Chromium;
+            # never bind toBeVisible() outcome assertions to role="option".
+            unique_matched = [
+                (node, label_data)
+                for node, label_data in unique_matched
+                if str(getattr(node, "role", "") or "").lower() != "option"
+            ]
+
             if unique_matched:
                 for node, label_data in unique_matched:
                     if isinstance(label_data, tuple):
@@ -2637,7 +2591,68 @@ def compile_trace_to_test_plan_ir(
                             target_property=act_step.target_property,
                             was_created_earlier=was_created_earlier,
                         )
-                        if use_value_check and in_final:
+                        _t_loc_val = loc_lookup.get(act_step.target_property)
+                        _t_name_low = ((_t_loc_val.value if _t_loc_val else "") or "").strip().lower()
+                        _cs_retained = False
+                        _cs_cleared = False
+                        _last_a_cs = (actions[-1].get("after_control_states") or []) if actions and isinstance(actions[-1], dict) else []
+                        if isinstance(_last_a_cs, list) and _last_a_cs:
+                            for _c_st in _last_a_cs:
+                                if not isinstance(_c_st, dict):
+                                    continue
+                                if str(_c_st.get("role") or "").strip().lower() not in ("textbox", "searchbox", "combobox", "spinbutton"):
+                                    continue
+                                _cn_low = str(_c_st.get("accessible_name") or _c_st.get("key") or "").strip().lower()
+                                if _t_name_low and _cn_low and _cn_low != _t_name_low and _t_name_low not in _cn_low:
+                                    continue
+                                _dv = str(_c_st.get("dom_value") or "").strip().lower()
+                                if val_low in _dv:
+                                    _cs_retained = True
+                                elif _dv == "":
+                                    _cs_cleared = True
+                        _submitted_via_enter = False
+                        for _ra in actions:
+                            if not isinstance(_ra, dict):
+                                continue
+                            _ra_obj = _ra.get("action") if isinstance(_ra.get("action"), dict) else {}
+                            _ra_kind = str(_ra_obj.get("action") or _ra.get("action") or "").strip().lower()
+                            _ra_txt = str(_ra.get("text") or _ra_obj.get("text") or _ra.get("value") or "").strip().lower()
+                            if _ra_txt == val_low and bool(_ra.get("submit") or _ra_obj.get("submit")):
+                                _submitted_via_enter = True
+                                break
+                            if _ra_kind in ("press_key", "press") and str(_ra.get("key") or _ra_obj.get("key") or "").strip().lower() == "enter":
+                                _ra_tgt_n = str((_ra.get("target") or {}).get("name") or "").strip().lower()
+                                if not _t_name_low or _ra_tgt_n == _t_name_low:
+                                    _submitted_via_enter = True
+                                    break
+                        if _cs_retained:
+                            input_retains_val = True
+                        elif _cs_cleared:
+                            input_retains_val = False
+                        elif _submitted_via_enter:
+                            input_retains_val = any(
+                                val_low in ln and any(r in ln for r in ("textbox", "searchbox", "combobox", "spinbutton"))
+                                for ln in final_snap_lower.splitlines()
+                            ) if final_snap_lower else False
+                        else:
+                            input_retains_val = True
+                        _final_rn = compact_trace.get("final_role_names") if isinstance(compact_trace, dict) else None
+                        _input_visible_in_final = True
+                        if _final_rn:
+                            _input_visible_in_final = any(
+                                isinstance(rn, (list, tuple))
+                                and len(rn) >= 2
+                                and str(rn[0] or "").lower() in ("textbox", "searchbox", "combobox", "spinbutton")
+                                and (not _t_name_low or _t_name_low == str(rn[1] or "").strip().lower())
+                                for rn in _final_rn
+                            )
+                        elif final_snap_lower:
+                            _input_visible_in_final = any(
+                                any(r in ln for r in ("textbox", "searchbox", "combobox", "spinbutton"))
+                                and (not _t_name_low or _t_name_low in ln)
+                                for ln in final_snap_lower.splitlines()
+                            )
+                        if use_value_check and in_final and input_retains_val and _input_visible_in_final:
                             spec_flow.append(
                                 SpecCallIR(
                                     step_type="assertion",
@@ -3033,274 +3048,428 @@ def compile_trace_to_test_plan_ir(
 
 
 
-    # Synthesize TO_BE_CHECKED if a checkbox/switch was toggled and remains checked in the final snapshot
-    if locators and not any(c.assertion and c.assertion.kind == AssertionKind.TO_BE_CHECKED for c in spec_flow):
-        final_snap_str = str(final_snap or "") if "final_snap" in locals() else ""
-        if not final_snap_str and actions:
-            final_snap_str = str(actions[-1].get("after_snapshot") or actions[-1].get("before_snapshot") or "")
-        for act_step in action_steps:
-            t_loc = loc_lookup.get(act_step.target_property)
-            if t_loc and t_loc.role in ("checkbox", "switch") and t_loc.value:
-                chk_pat = re.compile(rf"-\s+{re.escape(t_loc.role)}\s+\"{re.escape(t_loc.value)}\"[^\n]*\[checked\]", re.I)
-                if chk_pat.search(final_snap_str):
-                    spec_flow.append(
-                        SpecCallIR(
-                            step_type="assertion",
-                            assertion=AssertionIR(
-                                obligation_id=f"O{obs_idx}",
-                                provenance=ProvenanceTag.OBSERVED_OUTCOME,
-                                description=f"Verify {t_loc.value} is checked",
-                                kind=AssertionKind.TO_BE_CHECKED,
-                                target_property=t_loc.property_name,
-                            ),
-                        )
-                    )
-                    obs_idx += 1
-                    assertion_added = True
-                    break
-
-    # Upgrade 4: Input-value delta checkpoints (e.g., open Shadow DOM GUID generator "" -> UUID)
+    # Gate 1: Single authoritative ControlSnapshot delta pass (redundant snapshot-regex TO_BE_CHECKED passes removed)
+    import ast as _ast_cs
     has_behavioral_assertion = any(
         c.assertion and c.assertion.kind != AssertionKind.TO_HAVE_URL
         for c in spec_flow
     )
-    if not has_behavioral_assertion:
-        _uuid_or_random_re = re.compile(
-            r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,})$",
-            re.I,
-        )
-        for rev_offset, act in enumerate(reversed(actions)):
-            if not isinstance(act, dict):
-                continue
-            act_obj = act.get("action") if isinstance(act.get("action"), dict) else {}
-            act_kind = str(act_obj.get("action") or act.get("action") or "").strip().lower()
-            if act_kind in ("type", "fill_form", "select"):
-                continue
-            orig_idx = len(actions) - 1 - rev_offset
-            has_later_submit_or_nav = False
-            for later in actions[orig_idx + 1:]:
-                if not isinstance(later, dict):
-                    continue
-                if str(later.get("before_url") or "") != str(later.get("after_url") or ""):
-                    has_later_submit_or_nav = True
-                    break
-                l_act = later.get("action") if isinstance(later.get("action"), dict) else {}
-                l_tgt = later.get("target") if isinstance(later.get("target"), dict) else {}
-                if bool(l_act.get("submit")) or re.search(
-                    r"\b(?:submit|register|sign\s*up|create|save|confirm|place\s*order|complete|checkout|pay|login|log\s*in|sign\s*in)\b",
-                    str(l_tgt.get("name") or ""),
-                    re.I,
-                ):
-                    has_later_submit_or_nav = True
-                    break
-            if has_later_submit_or_nav:
-                continue
+    _cs_toggle_by_action: dict[int, AssertionIR] = {}
+    _uuid_or_random_re = re.compile(
+        r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,})$",
+        re.I,
+    )
 
-            # Typed ControlSnapshot dispatch (Step 2): prefer structured control states over raw input dicts
-            b_cs_list = act.get("before_control_states") or []
-            a_cs_list = act.get("after_control_states") or []
-            if isinstance(a_cs_list, list) and a_cs_list:
-                b_by_key = {
-                    str(c.get("key") or ""): c
-                    for c in (b_cs_list if isinstance(b_cs_list, list) else [])
-                    if isinstance(c, dict) and c.get("key")
-                }
-                b_by_tuple = {
-                    (str(c.get("role") or ""), str(c.get("accessible_name") or "").strip(), int(c.get("role_index") or 0)): c
-                    for c in (b_cs_list if isinstance(b_cs_list, list) else [])
-                    if isinstance(c, dict)
-                }
-                vis_role_name_counts = Counter(
-                    (str(c.get("role") or "").strip().lower(), str(c.get("accessible_name") or "").strip().lower())
-                    for c in a_cs_list
-                    if isinstance(c, dict) and c.get("visible", True)
-                )
-                has_main_lm_cs = bool(re.search(r"^\s*-\s*main\b", str(final_snap or ""), re.M))
+    def _parse_target_container_scope(tgt_dict: dict) -> tuple[str, str]:
+        if not isinstance(tgt_dict, dict):
+            return "", ""
+        c_anchor = str(tgt_dict.get("container_anchor_text") or "").strip()
+        c_raw = tgt_dict.get("container")
+        c_role = ""
+        if isinstance(c_raw, dict):
+            c_role = str(c_raw.get("role") or "").strip().lower()
+            if not c_anchor:
+                c_anchor = str(c_raw.get("anchor") or c_raw.get("name") or c_raw.get("has_text") or "").strip()
+        elif isinstance(c_raw, str) and c_raw.strip().startswith("{"):
+            try:
+                parsed_c = _ast_cs.literal_eval(c_raw)
+                if isinstance(parsed_c, dict):
+                    c_role = str(parsed_c.get("role") or "").strip().lower()
+                    if not c_anchor:
+                        c_anchor = str(parsed_c.get("anchor") or parsed_c.get("name") or parsed_c.get("has_text") or "").strip()
+            except Exception:
+                pass
+        return c_role, c_anchor
 
-                def _cs_container(c_obj: dict) -> Optional[ContainerScopeIR]:
-                    cr = str(c_obj.get("container_role") or "").strip().lower()
-                    cn = str(c_obj.get("container_name") or "").strip()
-                    if cr in ("main", "dialog", "alertdialog", "region", "row", "listitem"):
-                        if cn:
-                            if cr in ("row", "listitem"):
-                                return ContainerScopeIR(role=cr, match_mode=MatchMode.NONE, has_text=cn)
-                            return ContainerScopeIR(role=cr, match_mode=MatchMode.EXACT, name=cn)
-                        if cr == "main":
-                            return ContainerScopeIR(role="main", match_mode=MatchMode.NONE)
-                    if has_main_lm_cs:
+    def _cs_scope_for_control(c_obj: dict, act_tgt: dict) -> tuple[str, str]:
+        cr = str(c_obj.get("container_role") or "").strip().lower()
+        cn = str(c_obj.get("container_name") or "").strip()
+        if not cn and isinstance(act_tgt, dict):
+            t_role = str(act_tgt.get("role") or "").strip().lower()
+            t_name = str(act_tgt.get("name") or "").strip().lower()
+            c_role = str(c_obj.get("role") or "").strip().lower()
+            c_name = str(c_obj.get("accessible_name") or "").strip().lower()
+            if t_role == c_role and (not t_name or t_name == c_name):
+                t_cr, t_cn = _parse_target_container_scope(act_tgt)
+                if t_cn and (not cr or not t_cr or cr == t_cr or {cr, t_cr} <= {"row", "listitem"}):
+                    cr = cr or t_cr
+                    cn = t_cn
+        return cr, cn
+
+    def _loc_matches_scope(loc: LocatorChainIR, cr: str, cn: str) -> bool:
+        l_cr = (loc.container.role or "").strip().lower() if loc.container else ""
+        l_cn = (loc.container.has_text or loc.container.name or "").strip() if loc.container else ""
+        if cn:
+            if not l_cn:
+                return False
+            if cr and l_cr and l_cr != cr and not ({cr, l_cr} <= {"row", "listitem"}):
+                return False
+            cn_l = cn.lower()
+            lcn_l = l_cn.lower()
+            return lcn_l == cn_l or lcn_l in cn_l or cn_l in lcn_l
+        # No row/container anchor on control: do not bind to a row/listitem-scoped locator
+        if l_cr in ("row", "listitem") and l_cn:
+            return False
+        return True
+
+    def _synthesize_legacy_toggle_cs(act_dict: dict) -> tuple[list[dict], list[dict]]:
+        """Adapter for legacy snapshot-only traces lacking before/after_control_states."""
+        tgt = act_dict.get("target") if isinstance(act_dict.get("target"), dict) else {}
+        t_role = str(tgt.get("role") or "").strip().lower()
+        t_name = str(tgt.get("name") or "").strip()
+        if t_role not in ("checkbox", "switch", "radio") or not t_name:
+            return [], []
+        b_s = str(act_dict.get("before_snapshot") or "")
+        a_s = str(act_dict.get("after_snapshot") or "")
+        if not b_s or not a_s:
+            return [], []
+        chk_re = re.compile(rf"-\s+{re.escape(t_role)}\s+\"{re.escape(t_name)}\"[^\n]*\[checked\]", re.I)
+        b_has = bool(chk_re.search(b_s))
+        a_has = bool(chk_re.search(a_s))
+        if b_has == a_has:
+            return [], []
+        t_cr, t_cn = _parse_target_container_scope(tgt)
+        base = {
+            "key": t_name,
+            "role": t_role,
+            "accessible_name": t_name,
+            "visible": True,
+            "container_role": t_cr,
+            "container_name": t_cn,
+            "role_index": int(tgt.get("observed_index") or 0),
+        }
+        return [{**base, "checked": b_has}], [{**base, "checked": a_has}]
+
+    _emitted_value_delta = False
+    for rev_offset, act in enumerate(reversed(actions)):
+        if not isinstance(act, dict):
+            continue
+        act_obj = act.get("action") if isinstance(act.get("action"), dict) else {}
+        act_kind = str(act_obj.get("action") or act.get("action") or "").strip().lower()
+        if act_kind in ("type", "fill_form", "select"):
+            continue
+        orig_idx = len(actions) - 1 - rev_offset
+        act_tgt = act.get("target") if isinstance(act.get("target"), dict) else {}
+        has_later_submit_or_nav = False
+        has_later_delete = False
+        for later in actions[orig_idx + 1:]:
+            if not isinstance(later, dict):
+                continue
+            if str(later.get("before_url") or "") != str(later.get("after_url") or ""):
+                has_later_submit_or_nav = True
+            l_act = later.get("action") if isinstance(later.get("action"), dict) else {}
+            l_tgt = later.get("target") if isinstance(later.get("target"), dict) else {}
+            l_name = str(l_tgt.get("name") or "")
+            if bool(l_act.get("submit")) or re.search(
+                r"\b(?:submit|register|sign\s*up|create|save|confirm|place\s*order|complete|checkout|pay|login|log\s*in|sign\s*in)\b",
+                l_name,
+                re.I,
+            ):
+                has_later_submit_or_nav = True
+            if re.search(r"\b(?:delete|remove|destroy|clear)\b", l_name, re.I):
+                has_later_delete = True
+
+        # Typed ControlSnapshot dispatch (sole TO_BE_CHECKED / select / value-delta engine)
+        b_cs_list = act.get("before_control_states") or []
+        a_cs_list = act.get("after_control_states") or []
+        _using_legacy_snap_adapter = False
+        if not (isinstance(a_cs_list, list) and a_cs_list):
+            b_cs_list, a_cs_list = _synthesize_legacy_toggle_cs(act)
+            _using_legacy_snap_adapter = bool(a_cs_list)
+
+        if isinstance(a_cs_list, list) and a_cs_list:
+            b_by_key = {
+                str(c.get("key") or ""): c
+                for c in (b_cs_list if isinstance(b_cs_list, list) else [])
+                if isinstance(c, dict) and c.get("key")
+            }
+            b_by_scoped_tuple = {
+                (
+                    str(c.get("role") or "").strip().lower(),
+                    str(c.get("accessible_name") or "").strip().lower(),
+                    str(c.get("container_role") or "").strip().lower(),
+                    str(c.get("container_name") or "").strip().lower(),
+                    int(c.get("role_index") or 0),
+                ): c
+                for c in (b_cs_list if isinstance(b_cs_list, list) else [])
+                if isinstance(c, dict)
+            }
+            b_by_tuple = {
+                (str(c.get("role") or ""), str(c.get("accessible_name") or "").strip(), int(c.get("role_index") or 0)): c
+                for c in (b_cs_list if isinstance(b_cs_list, list) else [])
+                if isinstance(c, dict)
+            }
+            vis_role_name_counts = Counter(
+                (str(c.get("role") or "").strip().lower(), str(c.get("accessible_name") or "").strip().lower())
+                for c in a_cs_list
+                if isinstance(c, dict) and c.get("visible", True)
+            )
+            has_main_lm_cs = bool(re.search(r"^\s*-\s*main\b", str(final_snap or ""), re.M))
+
+            def _cs_container(c_obj: dict, _cr: str, _cn: str) -> Optional[ContainerScopeIR]:
+                if _cr in ("main", "dialog", "alertdialog", "region", "row", "listitem"):
+                    if _cn:
+                        if _cr in ("row", "listitem"):
+                            return ContainerScopeIR(role=_cr, match_mode=MatchMode.NONE, has_text=_cn)
+                        return ContainerScopeIR(role=_cr, match_mode=MatchMode.EXACT, name=_cn)
+                    if _cr == "main":
                         return ContainerScopeIR(role="main", match_mode=MatchMode.NONE)
+                if has_main_lm_cs:
+                    return ContainerScopeIR(role="main", match_mode=MatchMode.NONE)
+                return None
+
+            def _reuse_or_alloc_cs_locator(c_obj: dict) -> Optional[str]:
+                nonlocal idx
+                c_role = str(c_obj.get("role") or "").strip().lower()
+                acc_name = str(c_obj.get("accessible_name") or "").strip()
+                c_key = str(c_obj.get("key") or "").strip()
+                r_idx = max(0, int(c_obj.get("role_index") or 0))
+                is_named = bool(acc_name and acc_name.lower() != c_role)
+                cr, cn = _cs_scope_for_control(c_obj, act_tgt)
+
+                for loc in locators:
+                    if loc.semantic_role != c_role:
+                        continue
+                    if not _loc_matches_scope(loc, cr, cn):
+                        continue
+                    if is_named and loc.value and loc.value.strip().lower() == acc_name.lower():
+                        return loc.property_name
+                    if not is_named and loc.match_mode == MatchMode.NONE and (loc.nth_index or 0) == r_idx:
+                        return loc.property_name
+
+                c_scope = _cs_container(c_obj, cr, cn)
+                if not is_named and c_scope is None:
                     return None
-
-                def _reuse_or_alloc_cs_locator(c_obj: dict) -> Optional[str]:
-                    nonlocal idx
-                    c_role = str(c_obj.get("role") or "").strip().lower()
-                    acc_name = str(c_obj.get("accessible_name") or "").strip()
-                    c_key = str(c_obj.get("key") or "").strip()
-                    r_idx = max(0, int(c_obj.get("role_index") or 0))
-                    is_named = bool(acc_name and acc_name.lower() != c_role)
-                    for loc in locators:
-                        if loc.role != c_role:
-                            continue
-                        if is_named and loc.value and loc.value.strip().lower() == acc_name.lower():
-                            return loc.property_name
-                        if not is_named and loc.match_mode == MatchMode.NONE and (loc.nth_index or 0) == r_idx:
-                            return loc.property_name
-                    c_scope = _cs_container(c_obj)
-                    if not is_named and c_scope is None:
-                        return None
-                    prop = make_property_name(c_role or "textbox", acc_name or c_key or f"{c_role}_{r_idx}", idx)
-                    dup_c = 2
-                    while prop in used_prop_names:
-                        prop = f"{make_property_name(c_role or 'textbox', acc_name or c_key or c_role, idx)}{dup_c}"
-                        dup_c += 1
-                    used_prop_names.add(prop)
-                    if is_named:
-                        dup_vis = vis_role_name_counts[(c_role, acc_name.lower())] > 1
-                        locators.append(
-                            LocatorChainIR(
-                                property_name=prop,
-                                role=c_role,
-                                match_mode=MatchMode.EXACT,
-                                value=acc_name,
-                                nth_index=r_idx if dup_vis else None,
-                                container=c_scope,
-                            )
+                prop = make_property_name(c_role or "textbox", acc_name or c_key or f"{c_role}_{r_idx}", idx)
+                dup_c = 2
+                while prop in used_prop_names:
+                    prop = f"{make_property_name(c_role or 'textbox', acc_name or c_key or c_role, idx)}{dup_c}"
+                    dup_c += 1
+                used_prop_names.add(prop)
+                if is_named:
+                    dup_vis = (vis_role_name_counts[(c_role, acc_name.lower())] > 1) and (c_scope is None or not (c_scope.has_text or c_scope.name))
+                    locators.append(
+                        LocatorChainIR(
+                            property_name=prop,
+                            role=c_role,
+                            match_mode=MatchMode.EXACT,
+                            value=acc_name,
+                            nth_index=r_idx if dup_vis else None,
+                            container=c_scope,
                         )
-                    else:
-                        locators.append(
-                            LocatorChainIR(
-                                property_name=prop,
-                                role=c_role,
-                                match_mode=MatchMode.NONE,
-                                value=None,
-                                nth_index=r_idx,
-                                container=c_scope,
-                            )
+                    )
+                else:
+                    locators.append(
+                        LocatorChainIR(
+                            property_name=prop,
+                            role=c_role,
+                            match_mode=MatchMode.NONE,
+                            value=None,
+                            nth_index=r_idx,
+                            container=c_scope,
                         )
-                    idx += 1
-                    return prop
+                    )
+                idx += 1
+                return prop
 
-                emitted_typed = False
-                for after_c in a_cs_list:
-                    if not isinstance(after_c, dict) or not after_c.get("visible", True):
+            emitted_typed = False
+            for after_c in a_cs_list:
+                if not isinstance(after_c, dict):
+                    continue
+                c_role = str(after_c.get("role") or "").strip().lower()
+                acc_name = str(after_c.get("accessible_name") or "").strip()
+                c_key = str(after_c.get("key") or "").strip()
+                r_idx = max(0, int(after_c.get("role_index") or 0))
+                a_cr = str(after_c.get("container_role") or "").strip().lower()
+                a_cn = str(after_c.get("container_name") or "").strip().lower()
+                before_c = (
+                    b_by_scoped_tuple.get((c_role, acc_name.lower(), a_cr, a_cn, r_idx))
+                    or b_by_key.get(c_key)
+                    or b_by_tuple.get((c_role, acc_name, r_idx))
+                    or {}
+                )
+
+                # 1. Boolean toggle (checkbox/radio/switch) ? allow opacity:0 hidden native inputs when checked flipped
+                if c_role in ("checkbox", "radio", "switch"):
+                    a_chk = after_c.get("checked")
+                    b_chk = before_c.get("checked")
+                    if not after_c.get("visible", True) and not (isinstance(a_chk, bool) and isinstance(b_chk, bool) and a_chk != b_chk):
                         continue
-                    c_role = str(after_c.get("role") or "").strip().lower()
-                    acc_name = str(after_c.get("accessible_name") or "").strip()
-                    c_key = str(after_c.get("key") or "").strip()
-                    r_idx = max(0, int(after_c.get("role_index") or 0))
-                    before_c = b_by_key.get(c_key) or b_by_tuple.get((c_role, acc_name, r_idx)) or {}
+                    is_true_flip = isinstance(a_chk, bool) and (
+                        (isinstance(b_chk, bool) and a_chk != b_chk)
+                        or (b_chk is None and a_chk is True and str(act_tgt.get("role") or "").strip().lower() == c_role)
+                    )
+                    if is_true_flip:
+                        t_prop = _reuse_or_alloc_cs_locator(after_c)
+                        if t_prop:
+                            chk_cp = AssertionCheckpoint(
+                                step_id=f"step_{orig_idx + 1}",
+                                requirement_id="O1",
+                                expected_state=f"Control '{acc_name or c_key}' checked state is {a_chk}",
+                                target_node_or_container=t_prop,
+                                assertion_type=AssertionKind.TO_BE_CHECKED,
+                                expected_value=str(a_chk).lower(),
+                                category=CheckpointCategory.STATE_TRANSITION if (has_later_submit_or_nav or has_later_delete) else CheckpointCategory.WORKFLOW_OUTCOME,
+                                evidence=f"ControlSnapshot checked delta: {c_key}: {b_chk!r} -> {a_chk!r}",
+                            )
+                            chk_assert = AssertionIR(
+                                obligation_id="O1",
+                                provenance=ProvenanceTag.EXPLICIT_INTENT,
+                                description=f"Verify {c_role} '{acc_name or c_key}' is {'checked' if a_chk else 'unchecked'}",
+                                kind=AssertionKind.TO_BE_CHECKED,
+                                negated=not a_chk,
+                                target_property=t_prop,
+                                checkpoint=chk_cp,
+                            )
+                            if orig_idx not in _cs_toggle_by_action:
+                                _cs_toggle_by_action[orig_idx] = chk_assert
+                            if (
+                                not has_later_submit_or_nav
+                                and not has_later_delete
+                                and not any(
+                                    c.assertion
+                                    and c.assertion.kind == AssertionKind.TO_BE_CHECKED
+                                    and c.assertion.target_property == t_prop
+                                    and c.assertion.negated == (not a_chk)
+                                    for c in spec_flow
+                                )
+                            ):
+                                _t_loc_chk = loc_lookup.get(t_prop) or next((l for l in locators if l.property_name == t_prop), None)
+                                _t_cont = getattr(_t_loc_chk, "container", None)
+                                _t_has_text = (getattr(_t_cont, "has_text", None) or "").strip() if _t_cont else ""
+                                _skip_stale_chk = False
+                                _final_rn_chk = compact_trace.get("final_role_names") if isinstance(compact_trace, dict) else []
+                                _has_text_missing_in_final = False
+                                if _t_has_text:
+                                    if isinstance(_final_rn_chk, list) and _final_rn_chk:
+                                        _has_text_missing_in_final = not any(
+                                            isinstance(_rn, (list, tuple))
+                                            and len(_rn) >= 2
+                                            and _t_has_text.lower() in str(_rn[1] or "").lower()
+                                            for _rn in _final_rn_chk
+                                        )
+                                    elif final_snap_lower:
+                                        _has_text_missing_in_final = _t_has_text.lower() not in final_snap_lower
+                                if _has_text_missing_in_final:
+                                    _lead_tok = _t_has_text.split()[0].lower() if _t_has_text.split() else ""
+                                    _updated_row_text = None
+                                    if _lead_tok and isinstance(_final_rn_chk, list):
+                                        for _rn in _final_rn_chk:
+                                            if (
+                                                isinstance(_rn, (list, tuple))
+                                                and len(_rn) >= 2
+                                                and str(_rn[0] or "").lower() == str(getattr(_t_cont, "role", "") or "").lower()
+                                                and _lead_tok in str(_rn[1] or "").lower()
+                                            ):
+                                                _updated_row_text = str(_rn[1]).strip()
+                                                break
+                                    if _updated_row_text and _t_loc_chk is not None:
+                                        _fresh_prop = f"{t_prop}Final"
+                                        _fc = 2
+                                        while _fresh_prop in used_prop_names:
+                                            _fresh_prop = f"{t_prop}Final{_fc}"
+                                            _fc += 1
+                                        used_prop_names.add(_fresh_prop)
+                                        _fresh_loc = _t_loc_chk.model_copy(deep=True)
+                                        _fresh_loc.property_name = _fresh_prop
+                                        if _fresh_loc.container is not None:
+                                            _fresh_loc.container.has_text = _updated_row_text
+                                        locators.append(_fresh_loc)
+                                        loc_lookup[_fresh_prop] = _fresh_loc
+                                        chk_assert = chk_assert.model_copy(deep=True)
+                                        chk_assert.target_property = _fresh_prop
+                                        if chk_assert.checkpoint is not None:
+                                            chk_assert.checkpoint.target_node_or_container = _fresh_prop
+                                    else:
+                                        _skip_stale_chk = True
+                                if not _skip_stale_chk:
+                                    spec_flow.append(SpecCallIR(step_type="assertion", assertion=chk_assert))
+                                    emitted_typed = True
+                                    has_behavioral_assertion = True
+                    continue
 
-                    # 1. Boolean toggle (checkbox/radio/switch)
-                    if c_role in ("checkbox", "radio", "switch"):
-                        a_chk = after_c.get("checked")
-                        b_chk = before_c.get("checked")
-                        if isinstance(a_chk, bool) and a_chk != b_chk:
-                            t_prop = _reuse_or_alloc_cs_locator(after_c)
-                            if t_prop:
-                                chk_cp = AssertionCheckpoint(
-                                    step_id=f"step_{len(actions)}",
-                                    requirement_id="O1",
-                                    expected_state=f"Control '{acc_name or c_key}' checked state is {a_chk}",
-                                    target_node_or_container=t_prop,
-                                    assertion_type=AssertionKind.TO_BE_CHECKED,
-                                    expected_value=str(a_chk).lower(),
-                                    category=CheckpointCategory.WORKFLOW_OUTCOME,
-                                    evidence=f"ControlSnapshot checked delta: {c_key}: {b_chk!r} -> {a_chk!r}",
-                                )
-                                spec_flow.append(
-                                    SpecCallIR(
-                                        step_type="assertion",
-                                        assertion=AssertionIR(
-                                            obligation_id="O1",
-                                            provenance=ProvenanceTag.EXPLICIT_INTENT,
-                                            description=f"Verify {c_role} '{acc_name or c_key}' is {'checked' if a_chk else 'unchecked'}",
-                                            kind=AssertionKind.TO_BE_CHECKED,
-                                            negated=not a_chk,
-                                            target_property=t_prop,
-                                            checkpoint=chk_cp,
-                                        ),
-                                    )
-                                )
-                                emitted_typed = True
-                                has_behavioral_assertion = True
-                        continue
+                if _using_legacy_snap_adapter or has_later_submit_or_nav or has_behavioral_assertion or _emitted_value_delta:
+                    continue
+                if not after_c.get("visible", True):
+                    continue
 
-                    # 2. Select (combobox/listbox)
-                    if c_role in ("combobox", "listbox"):
-                        new_s = str(after_c.get("dom_value") or "").strip()
-                        old_s = str(before_c.get("dom_value") or "").strip()
-                        if new_s and new_s != old_s:
-                            s_prop = _reuse_or_alloc_cs_locator(after_c)
-                            if s_prop:
-                                sel_cp = AssertionCheckpoint(
-                                    step_id=f"step_{len(actions)}",
-                                    requirement_id="O1",
-                                    expected_state=f"Select '{acc_name or c_key}' has DOM value {new_s!r}",
-                                    target_node_or_container=s_prop,
-                                    assertion_type=AssertionKind.TO_HAVE_VALUE,
-                                    expected_value=new_s,
-                                    category=CheckpointCategory.WORKFLOW_OUTCOME,
-                                    evidence=f"ControlSnapshot select delta: {c_key}: {old_s!r} -> {new_s!r}",
+                # 2. Select (combobox/listbox)
+                if c_role in ("combobox", "listbox"):
+                    new_s = str(after_c.get("dom_value") or "").strip()
+                    old_s = str(before_c.get("dom_value") or "").strip()
+                    if new_s and new_s != old_s:
+                        s_prop = _reuse_or_alloc_cs_locator(after_c)
+                        if s_prop:
+                            sel_cp = AssertionCheckpoint(
+                                step_id=f"step_{len(actions)}",
+                                requirement_id="O1",
+                                expected_state=f"Select '{acc_name or c_key}' has DOM value {new_s!r}",
+                                target_node_or_container=s_prop,
+                                assertion_type=AssertionKind.TO_HAVE_VALUE,
+                                expected_value=new_s,
+                                category=CheckpointCategory.WORKFLOW_OUTCOME,
+                                evidence=f"ControlSnapshot select delta: {c_key}: {old_s!r} -> {new_s!r}",
+                            )
+                            spec_flow.append(
+                                SpecCallIR(
+                                    step_type="assertion",
+                                    assertion=AssertionIR(
+                                        obligation_id="O1",
+                                        provenance=ProvenanceTag.EXPLICIT_INTENT,
+                                        description=f"Verify select '{acc_name or c_key}' has value {new_s!r}",
+                                        kind=AssertionKind.TO_HAVE_VALUE,
+                                        target_property=s_prop,
+                                        expected_value=new_s,
+                                        checkpoint=sel_cp,
+                                    ),
                                 )
-                                spec_flow.append(
-                                    SpecCallIR(
-                                        step_type="assertion",
-                                        assertion=AssertionIR(
-                                            obligation_id="O1",
-                                            provenance=ProvenanceTag.EXPLICIT_INTENT,
-                                            description=f"Verify select '{acc_name or c_key}' has value {new_s!r}",
-                                            kind=AssertionKind.TO_HAVE_VALUE,
-                                            target_property=s_prop,
-                                            expected_value=new_s,
-                                            checkpoint=sel_cp,
-                                        ),
-                                    )
-                                )
-                                emitted_typed = True
-                                has_behavioral_assertion = True
-                        continue
+                            )
+                            emitted_typed = True
+                            _emitted_value_delta = True
+                            has_behavioral_assertion = True
+                    continue
 
-                    # 3. Value input (textbox/searchbox/spinbutton/slider)
-                    if c_role in ("textbox", "searchbox", "spinbutton", "slider"):
-                        new_s = str(after_c.get("dom_value") or "").strip()
-                        old_s = str(before_c.get("dom_value") or "").strip()
-                        if new_s and new_s != old_s and new_s != "[FILLED]":
-                            v_prop = _reuse_or_alloc_cs_locator(after_c)
-                            if v_prop:
-                                is_random = bool(_uuid_or_random_re.match(new_s))
-                                val_cp = AssertionCheckpoint(
-                                    step_id=f"step_{len(actions)}",
-                                    requirement_id="O1",
-                                    expected_state=f"Input '{acc_name or c_key}' value updated from {old_s!r} to non-empty value",
-                                    target_node_or_container=v_prop,
-                                    assertion_type=AssertionKind.TO_HAVE_VALUE,
-                                    expected_value="/.+/" if is_random else new_s,
-                                    category=CheckpointCategory.WORKFLOW_OUTCOME,
-                                    evidence=f"ControlSnapshot value delta: {c_key}: {old_s!r} -> {new_s!r}",
+                # 3. Value input (textbox/searchbox/spinbutton/slider)
+                if c_role in ("textbox", "searchbox", "spinbutton", "slider"):
+                    new_s = str(after_c.get("dom_value") or "").strip()
+                    old_s = str(before_c.get("dom_value") or "").strip()
+                    if new_s and new_s != old_s and new_s != "[FILLED]":
+                        v_prop = _reuse_or_alloc_cs_locator(after_c)
+                        if v_prop:
+                            is_random = bool(_uuid_or_random_re.match(new_s))
+                            val_cp = AssertionCheckpoint(
+                                step_id=f"step_{len(actions)}",
+                                requirement_id="O1",
+                                expected_state=f"Input '{acc_name or c_key}' value updated from {old_s!r} to non-empty value",
+                                target_node_or_container=v_prop,
+                                assertion_type=AssertionKind.TO_HAVE_VALUE,
+                                expected_value="/.+/" if is_random else new_s,
+                                category=CheckpointCategory.WORKFLOW_OUTCOME,
+                                evidence=f"ControlSnapshot value delta: {c_key}: {old_s!r} -> {new_s!r}",
+                            )
+                            spec_flow.append(
+                                SpecCallIR(
+                                    step_type="assertion",
+                                    assertion=AssertionIR(
+                                        obligation_id="O1",
+                                        provenance=ProvenanceTag.EXPLICIT_INTENT,
+                                        description=f"Verify {c_role} '{acc_name or c_key}' has value {new_s!r}",
+                                        kind=AssertionKind.TO_HAVE_VALUE,
+                                        target_property=v_prop,
+                                        expected_value=None if is_random else new_s,
+                                        expected_regex_pattern=".+" if is_random else None,
+                                        expected_regex_flags="",
+                                        checkpoint=val_cp,
+                                    ),
                                 )
-                                spec_flow.append(
-                                    SpecCallIR(
-                                        step_type="assertion",
-                                        assertion=AssertionIR(
-                                            obligation_id="O1",
-                                            provenance=ProvenanceTag.EXPLICIT_INTENT,
-                                            description=f"Verify {c_role} '{acc_name or c_key}' has value {new_s!r}",
-                                            kind=AssertionKind.TO_HAVE_VALUE,
-                                            target_property=v_prop,
-                                            expected_value=None if is_random else new_s,
-                                            expected_regex_pattern=".+" if is_random else None,
-                                            expected_regex_flags="",
-                                            checkpoint=val_cp,
-                                        ),
-                                    )
-                                )
-                                emitted_typed = True
-                                has_behavioral_assertion = True
-                if emitted_typed:
-                    break
-                continue
+                            )
+                            emitted_typed = True
+                            _emitted_value_delta = True
+                            has_behavioral_assertion = True
+            continue
 
-            # Legacy fallback (only when after_control_states is empty)
+        # Legacy fallback (only when after_control_states is empty and no behavioral assertion yet)
+        if not has_behavioral_assertion and not has_later_submit_or_nav:
             b_vals = act.get("before_input_values") or {}
             a_vals = act.get("after_input_values") or {}
             if not isinstance(b_vals, dict) or not isinstance(a_vals, dict):
@@ -4115,53 +4284,20 @@ def compile_trace_to_test_plan_ir(
                     ))
                     continue
 
-            # 2. Checkbox/toggle state transition checkpoint (checked: False -> True)
-            if _tgt_role in ("checkbox", "switch", "radio") and _tgt_name:
-                _chk_re = re.compile(rf"-\s+{re.escape(_tgt_role)}\s+\"{re.escape(_tgt_name)}\"[^\n]*\[checked\]", re.I)
-                if not _chk_re.search(_b_snap) and _chk_re.search(_a_snap):
-                    # v1.1.4 Fix 2: Bind strictly to a checkbox/switch/radio locator (never by raw index offset)
-                    _chk_prop = None
-                    _chk_step_end = _step_end
-                    if _step_slice:
-                        _cand_prop = _step_slice[0].target_property
-                        _cand_loc = loc_by_prop.get(_cand_prop)
-                        if _cand_loc is not None and (_cand_loc.role or "").lower() in ("checkbox", "switch", "radio"):
-                            _chk_prop = _cand_prop
-                    if _chk_prop is None:
-                        for _si, _st in enumerate(action_steps):
-                            if _st.kind not in (ActionKind.CLICK, ActionKind.CHECK, ActionKind.UNCHECK):
-                                continue
-                            _sloc = loc_by_prop.get(_st.target_property)
-                            if (
-                                _sloc is not None
-                                and (_sloc.role or "").lower() == _tgt_role
-                                and (not _tgt_name or (_sloc.value or "").strip().lower() == _tgt_name.lower())
-                            ):
-                                _chk_prop = _st.target_property
-                                _chk_step_end = _si + 1
-                                break
-                    if _chk_prop is not None:
-                        _interleaved_points.append((
-                            _chk_step_end,
-                            AssertionIR(
-                                obligation_id="O1",
-                                provenance=ProvenanceTag.EXPLICIT_INTENT,
-                                description=f"Verify {_tgt_name!r} is checked",
-                                kind=AssertionKind.TO_BE_CHECKED,
-                                target_property=_chk_prop,
-                                checkpoint=AssertionCheckpoint(
-                                    step_id=f"step_{_r_idx + 1}",
-                                    requirement_id="O1",
-                                    expected_state=f"{_tgt_role} {_tgt_name!r} transitioned to checked=True",
-                                    target_node_or_container=f"{_tgt_role}:{_tgt_name}",
-                                    assertion_type=AssertionKind.TO_BE_CHECKED,
-                                    expected_value="true",
-                                    category=CheckpointCategory.STATE_TRANSITION,
-                                    evidence=f"{_tgt_role} {_tgt_name!r} gained [checked] in snapshot after step {_r_idx + 1}",
-                                ),
-                            ),
-                        ))
-                        continue
+            # 2. Consume pre-computed ControlSnapshot toggle delta (single source of truth; no regex pass)
+            _cs_toggle_assert = _cs_toggle_by_action.get(_r_idx)
+            if _cs_toggle_assert is not None:
+                _chk_step_end = _step_end
+                if not (_step_slice and _step_slice[0].target_property == _cs_toggle_assert.target_property):
+                    for _si, _st in enumerate(action_steps):
+                        if (
+                            _st.kind in (ActionKind.CLICK, ActionKind.CHECK, ActionKind.UNCHECK)
+                            and _st.target_property == _cs_toggle_assert.target_property
+                        ):
+                            _chk_step_end = _si + 1
+                            break
+                _interleaved_points.append((_chk_step_end, _cs_toggle_assert))
+                continue
 
             # 3. Filter/view transition checkpoint (filtered view preserves matching created item)
             if (
@@ -4301,10 +4437,16 @@ def compile_trace_to_test_plan_ir(
                 _tail_name = f"executeStep{len(_phase_methods) + 1}"
                 _phase_methods.append(PomMethodIR(method_name=_tail_name, params=[], steps=action_steps[_prev_idx:]))
                 _new_spec_flow.append(SpecCallIR(step_type="pom_call", pom_method=_tail_name))
-                # Preserve final destination assertions after trailing workflow steps
+                # Preserve final destination assertions after trailing workflow steps (dedup already interleaved toggles)
+                _interleaved_keys = {
+                    (_cp.kind, _cp.target_property, _cp.negated)
+                    for _, _cp in _interleaved_points
+                }
                 for _orig_call in filtered_spec_flow:
                     if _orig_call.step_type == "assertion" and _orig_call.assertion:
-                        _new_spec_flow.append(_orig_call)
+                        _oa = _orig_call.assertion
+                        if (_oa.kind, _oa.target_property, _oa.negated) not in _interleaved_keys:
+                            _new_spec_flow.append(_orig_call)
             methods = _phase_methods
             filtered_spec_flow = _new_spec_flow
 
@@ -4590,12 +4732,20 @@ def compile_trace_to_test_plan_ir(
                                     _tloc.exact = None
                             break
 
+    resolved_ss_path = storage_state_path or (
+        compact_trace.get("storage_state_path") if isinstance(compact_trace, dict) else None
+    )
+    resolved_setup_steps = setup_boundary_steps or (
+        int(compact_trace.get("setup_boundary_steps") or 0) if isinstance(compact_trace, dict) else 0
+    )
     return TestPlanIR(
         module_name=clean_module,
         pom_class_name=pom_class,
         pom_instance_name=pom_instance,
         test_title=clean_title,
         base_url_fallback=base_url,
+        storage_state_path=resolved_ss_path,
+        setup_boundary_steps=resolved_setup_steps,
         runtime_vars=runtime_vars,
         locators=final_locators,
         methods=methods,
@@ -4663,6 +4813,18 @@ def extract_frames_from_playwright_locator(loc_str: str) -> list[FrameSelectorIR
 
 
 def build_locator_chain_ir(
+    property_name: str,
+    target: dict,
+    snapshot_records: list[tuple[str, str, str, str]],
+) -> LocatorChainIR:
+    loc = _build_locator_chain_ir_impl(property_name, target, snapshot_records)
+    obs_role = (target.get("role") or "").strip().lower() or None
+    if obs_role and not loc.observed_role and (loc.role or "").strip().lower() != obs_role:
+        loc.observed_role = obs_role
+    return loc
+
+
+def _build_locator_chain_ir_impl(
 
     property_name: str,
 
@@ -4723,6 +4885,7 @@ def build_locator_chain_ir(
                 strip_trailing_index(_parsed_live),
                 property_name,
                 locator_source="live_captured",
+                observed_role=role or None,
             )
 
     raw_frame_entries = target.get("frames") or target.get("frame_chain") or []

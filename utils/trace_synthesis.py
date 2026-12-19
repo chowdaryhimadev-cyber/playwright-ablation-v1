@@ -6,6 +6,28 @@ from collections import Counter
 from schemas import WorkflowActionObservation
 
 
+class CompactionOverflowError(ValueError):
+    """Typed overflow error raised when strictly protected invariants exceed synthesis budget."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        step_index: int | None = None,
+        current_chars: int = 0,
+        max_characters: int = 0,
+        protected_breakdown: dict[str, int] | None = None,
+        recommended_scope: str = "main",
+    ) -> None:
+        prefixed = message if message.startswith("COMPACTION_OVERFLOW:") else f"COMPACTION_OVERFLOW: {message}"
+        super().__init__(prefixed)
+        self.step_index = step_index
+        self.current_chars = int(current_chars)
+        self.max_characters = int(max_characters)
+        self.protected_breakdown = dict(protected_breakdown or {})
+        self.recommended_scope = recommended_scope
+
+
 def _strip_pua_icons(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[\ue000-\uf8ff]", " ", text or "")).strip()
 
@@ -107,6 +129,10 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
               "evidence_scope": "OBSERVED_TRACE_NOT_CORRECTNESS_PROOF"}
     if observations.get("gap"):
         result["gap"] = observations.get("gap", "")
+    if observations.get("storage_state_path"):
+        result["storage_state_path"] = observations["storage_state_path"]
+    if observations.get("auth_state"):
+        result["auth_state"] = observations["auth_state"]
     if result["status"] not in ("observed", "read_only_observed", "gap"):
         result["status"] = "observed"
     for raw in observations.get("actions", []):
@@ -343,6 +369,14 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
             step["after_control_states"] = [c.model_dump() for c in record.after_control_states]
         if getattr(record, "observed_wait_ms", 0):
             step["observed_wait_ms"] = int(record.observed_wait_ms)
+        if getattr(record, "transient_mutations", None):
+            step["transient_mutations"] = list(record.transient_mutations)
+        if getattr(record, "network_fatal_errors", None):
+            step["network_fatal_errors"] = list(record.network_fatal_errors)
+        if getattr(record, "network_warnings", None):
+            step["network_warnings"] = list(record.network_warnings)
+        if getattr(record, "same_origin_mutations", None):
+            step["same_origin_mutations"] = list(record.same_origin_mutations)
         result["actions"].append(step)
     # Preserve changes that appeared after the immediate action observation.
     final_rendered_text = ""
@@ -561,6 +595,13 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
             for act_item in act_list:
                 if not isinstance(act_item, dict):
                     continue
+                act_item.pop("network_warnings", None)
+                t_muts = act_item.get("transient_mutations")
+                if isinstance(t_muts, list):
+                    act_item["transient_mutations"] = [
+                        m for m in t_muts
+                        if isinstance(m, dict) and (m.get("is_live_region") or m.get("aria_invalid") or m.get("aria_errormessage"))
+                    ]
                 for delta_k in ("rendered_text_delta", "rendered_control_delta", "semantic_delta"):
                     d_val = act_item.get(delta_k)
                     if isinstance(d_val, dict):
@@ -568,9 +609,71 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                             if isinstance(dv, list):
                                 d_val[dk] = _prune_non_invariant_list(dv, 5)
 
+    if _serialized_len(result) > max_characters:
+        # Stage 5: Adaptive per-step delta compaction — collapse unchanged non-target control entries
+        # while keeping every changed control (checked, selected, disabled, expanded, dom_value) and target intact.
+        _state_keys = ("checked", "selected", "disabled", "expanded", "dom_value")
+        act_list = result.get("actions")
+        if isinstance(act_list, list):
+            for act_item in act_list:
+                if not isinstance(act_item, dict):
+                    continue
+                b_cs = act_item.get("before_control_states")
+                a_cs = act_item.get("after_control_states")
+                if not (isinstance(b_cs, list) and isinstance(a_cs, list)):
+                    continue
+                tgt = act_item.get("target") or {}
+                tgt_name = str(tgt.get("name") or "").strip()
+                tgt_role = str(tgt.get("role") or "").strip()
+                b_by_key = {str(c.get("key") or ""): c for c in b_cs if isinstance(c, dict) and c.get("key")}
+                a_by_key = {str(c.get("key") or ""): c for c in a_cs if isinstance(c, dict) and c.get("key")}
+                kept_before: list[dict] = []
+                kept_after: list[dict] = []
+                for k, ac in a_by_key.items():
+                    bc = b_by_key.get(k)
+                    is_tgt = bool(
+                        (tgt_name and str(ac.get("accessible_name") or ac.get("name") or "").strip() == tgt_name)
+                        and (not tgt_role or str(ac.get("role") or "").strip() == tgt_role)
+                    )
+                    changed = bc is None or any(bc.get(sk) != ac.get(sk) for sk in _state_keys)
+                    if changed or is_tgt:
+                        if bc is not None:
+                            kept_before.append(bc)
+                        kept_after.append(ac)
+                act_item["before_control_states"] = kept_before
+                act_item["after_control_states"] = kept_after
+
     final_len = _serialized_len(result)
     if final_len > max_characters:
-        raise ValueError(
-            f"COMPACTION_OVERFLOW: Scoped workflow evidence ({final_len} chars) exceeds synthesis context budget ({max_characters} chars); refine observation scope before generation"
+        breakdown = {"controls": 0, "live_regions": 0, "mutations": 0, "network": 0, "other": 0}
+        has_dialog = False
+        max_step_idx: int | None = None
+        for act_item in (result.get("actions") or []):
+            if not isinstance(act_item, dict):
+                continue
+            seq = act_item.get("sequence")
+            if isinstance(seq, int):
+                max_step_idx = seq
+            breakdown["controls"] += len(json.dumps(act_item.get("before_control_states") or [], ensure_ascii=False))
+            breakdown["controls"] += len(json.dumps(act_item.get("after_control_states") or [], ensure_ascii=False))
+            t_muts = act_item.get("transient_mutations") or []
+            breakdown["live_regions"] += len(json.dumps(t_muts, ensure_ascii=False))
+            if any(isinstance(m, dict) and str(m.get("role") or "").lower() in ("dialog", "alertdialog") for m in t_muts):
+                has_dialog = True
+            if act_item.get("dialog_events"):
+                has_dialog = True
+                breakdown["live_regions"] += len(json.dumps(act_item.get("dialog_events"), ensure_ascii=False))
+            breakdown["mutations"] += len(json.dumps(act_item.get("same_origin_mutations") or [], ensure_ascii=False))
+            breakdown["network"] += len(json.dumps(act_item.get("network_fatal_errors") or [], ensure_ascii=False))
+        known_sum = breakdown["controls"] + breakdown["live_regions"] + breakdown["mutations"] + breakdown["network"]
+        breakdown["other"] = max(0, final_len - known_sum)
+        rec_scope = "dialog" if has_dialog else ("main" if breakdown["controls"] > 0 or breakdown["live_regions"] > 0 else "step_delta_only")
+        raise CompactionOverflowError(
+            f"Scoped workflow evidence ({final_len} chars) exceeds synthesis context budget ({max_characters} chars); refine observation scope ({rec_scope}) before generation",
+            step_index=max_step_idx,
+            current_chars=final_len,
+            max_characters=max_characters,
+            protected_breakdown=breakdown,
+            recommended_scope=rec_scope,
         )
     return result
