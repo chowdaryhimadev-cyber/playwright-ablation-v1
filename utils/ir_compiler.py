@@ -66,8 +66,6 @@ _GENERIC_CHROME_OUTCOME_LABELS = frozenset({
 
 
 
-COUNTER_BADGE_RE = re.compile(r"^(?P<base>.+?)\s*\(\d[\d,.kKmM]*\)$")
-
 FACET_COUNTER_ROLES = {"checkbox", "radio", "option", "tab", "link"}
 
 # Matches trailing count: bracketed '(241)', spaced ' 241', or unspaced '241' where base starts with non-digit
@@ -973,7 +971,7 @@ def _extract_changed_text_deltas(compact_trace: dict, action_labels: set[str]) -
                 matched_post = cand
         if matched_post is not None:
             clean_role = None if pre_n["role"] in ("text", "generic", "") else pre_n["role"]
-            if not (clean_role and False) and _is_bare_numeric_text(matched_post["text"]):
+            if _is_bare_numeric_text(matched_post["text"]):
                 continue
             deltas.append({
                 "role": clean_role,
@@ -1208,13 +1206,43 @@ def compile_trace_to_test_plan_ir(
 
     used_prop_names: set[str] = set()
 
+    def _alloc_unique_prop_name(role_hint: str, label_hint: str, idx_hint: int) -> str:
+        base_prop = make_property_name(role_hint, label_hint, idx_hint)
+        cand = base_prop
+        dup_c = 2
+        while cand in used_prop_names:
+            cand = f"{base_prop}{dup_c}"
+            dup_c += 1
+        used_prop_names.add(cand)
+        return cand
+
     raw_action_steps: list[ActionStepIR] = []
 
     locator_by_target_key: dict[str, str] = {}
 
 
 
-    actions = (compact_trace.get("actions") or []) if isinstance(compact_trace, dict) else []
+    raw_actions = (compact_trace.get("actions") or []) if isinstance(compact_trace, dict) else []
+    if raw_actions and all(
+        isinstance(a, dict)
+        and isinstance(a.get("sequence"), int)
+        and not isinstance(a.get("sequence"), bool)
+        for a in raw_actions
+    ):
+        actions = [
+            a
+            for _, a in sorted(
+                enumerate(raw_actions),
+                key=lambda item: (item[1]["sequence"], item[0]),
+            )
+        ]
+    else:
+        actions = list(raw_actions)
+    trace_for_helpers = (
+        {**compact_trace, "actions": actions}
+        if isinstance(compact_trace, dict)
+        else compact_trace
+    )
     trace_ctx = compact_trace.get("context") if isinstance(compact_trace, dict) and isinstance(compact_trace.get("context"), dict) else None
     snaps_val = compact_trace.get("snapshots") if isinstance(compact_trace, dict) else None
     snap_entries = list(snaps_val.values()) if isinstance(snaps_val, dict) else (snaps_val or [])
@@ -1283,13 +1311,7 @@ def compile_trace_to_test_plan_ir(
                 _prop_label = raw_name
                 if not _prop_label or _prop_label.lower() == role.lower():
                     _prop_label = str(tgt.get("container_anchor_text") or _c_obj.get("anchor") or "").strip()
-                base_prop = make_property_name(role, _prop_label, idx)
-                prop_name = base_prop
-                dup_c = 2
-                while prop_name in used_prop_names:
-                    prop_name = f"{base_prop}{dup_c}"
-                    dup_c += 1
-                used_prop_names.add(prop_name)
+                prop_name = _alloc_unique_prop_name(role, _prop_label, idx)
                 locator_by_target_key[prop_key] = prop_name
 
                 records = tgt.get("snapshot_role_records") or []
@@ -1397,7 +1419,6 @@ def compile_trace_to_test_plan_ir(
                     )
                 )
 
-            is_submit = bool(act.get("submit") or (act.get("action", {}).get("submit") if isinstance(act.get("action"), dict) else False))
             if is_submit:
                 raw_action_steps.append(
                     ActionStepIR(
@@ -1481,13 +1502,7 @@ def compile_trace_to_test_plan_ir(
             if d_key in locator_by_target_key:
                 dest_prop = locator_by_target_key[d_key]
             else:
-                base_dest = make_property_name(d_role or "region", d_name or "destination", idx)
-                dest_prop = base_dest
-                dup_c = 2
-                while dest_prop in used_prop_names:
-                    dest_prop = f"{base_dest}{dup_c}"
-                    dup_c += 1
-                used_prop_names.add(dest_prop)
+                dest_prop = _alloc_unique_prop_name(d_role or "region", d_name or "destination", idx)
                 locator_by_target_key[d_key] = dest_prop
                 locators.append(build_locator_chain_ir(dest_prop, dest_copy, dest_copy.get("snapshot_role_records") or []))
                 idx += 1
@@ -1518,44 +1533,7 @@ def compile_trace_to_test_plan_ir(
         else:
             hoisted_action_steps.append(step)
 
-    # Reorder submit/confirm clicks to execute AFTER input fills within the same form/frame
-    def is_submit_step(step: ActionStepIR) -> bool:
-        if step.kind != ActionKind.CLICK:
-            return False
-        name_l = step.target_property.lower()
-        return any(kw in name_l for kw in ("confirm", "submit", "apply", "save", "signin", "login"))
-
-    action_steps: list[ActionStepIR] = []
-    pending_submits: list[ActionStepIR] = []
-    for step in hoisted_action_steps:
-
-        if is_submit_step(step):
-
-            pending_submits.append(step)
-
-        elif step.kind in (ActionKind.FILL, ActionKind.PRESS_SEQUENTIALLY, ActionKind.SELECT_OPTION, ActionKind.CHECK, ActionKind.UNCHECK, ActionKind.SET_INPUT_FILES):
-
-            action_steps.append(step)
-
-            if pending_submits:
-
-                action_steps.extend(pending_submits)
-
-                pending_submits.clear()
-
-        else:
-
-            if pending_submits:
-
-                action_steps.extend(pending_submits)
-
-                pending_submits.clear()
-
-            action_steps.append(step)
-
-    if pending_submits:
-
-        action_steps.extend(pending_submits)
+    action_steps: list[ActionStepIR] = list(hoisted_action_steps)
 
     # Tag leading login-setup prefix as ActionRole.LOGIN_SETUP when trailing workflow steps exist
     if len(action_steps) >= 3:
@@ -1581,6 +1559,15 @@ def compile_trace_to_test_plan_ir(
             for _li in range(_login_end):
                 if action_steps[_li].action_role != ActionRole.SCAFFOLDING:
                     action_steps[_li].action_role = ActionRole.LOGIN_SETUP
+
+    _is_auth_trace = bool(
+        re.search(r"\b(?:log\s*in|sign\s*in|authenticate)\b", all_intent, re.I)
+        or any(
+            st.kind == ActionKind.FILL
+            and any(k in (st.target_property or "").lower() for k in ("password", "username", "passcode", "pin"))
+            for st in action_steps
+        )
+    )
 
 
 
@@ -1672,18 +1659,99 @@ def compile_trace_to_test_plan_ir(
         tgt_copy.setdefault("_evidence_context", evidence_ctx)
         if trace_ctx is not None:
             tgt_copy.setdefault("_trace_context", trace_ctx)
-        base_prop = make_property_name(t_role or default_role_hint, t_name or default_role_hint, idx)
-        p_name = base_prop
-        dup_c = 2
-        while p_name in used_prop_names:
-            p_name = f"{base_prop}{dup_c}"
-            dup_c += 1
-        used_prop_names.add(p_name)
+        p_name = _alloc_unique_prop_name(t_role or default_role_hint, t_name or default_role_hint, idx)
         locator_by_target_key[p_key] = p_name
         locators.append(build_locator_chain_ir(p_name, tgt_copy, tgt_copy.get("snapshot_role_records") or []))
         loc_lookup[p_name] = locators[-1]
         idx += 1
         return p_name
+
+    def _get_raw_select_actions() -> list[dict]:
+        return [
+            a for a in actions
+            if isinstance(a, dict)
+            and (
+                (isinstance(a.get("action"), dict) and a["action"].get("action") in ("select", "select_option"))
+                or a.get("action") in ("select", "select_option")
+            )
+        ]
+
+    def _resolve_select_dom_value(raw_sa: Optional[dict], target_prop: str, default_val: str) -> str:
+        if not isinstance(raw_sa, dict):
+            return default_val
+        sa_before_cs = raw_sa.get("before_control_states") or []
+        sa_after_cs = raw_sa.get("after_control_states") or []
+        sa_b_by_key = {
+            str(c.get("key") or ""): c
+            for c in sa_before_cs
+            if isinstance(c, dict) and c.get("key")
+        }
+        t_loc = loc_lookup.get(target_prop)
+        t_name = str(getattr(t_loc, "value", "") or "").strip().lower()
+        t_role = str(getattr(t_loc, "role", "") or "").strip().lower()
+        default_clean = str(default_val or "").strip()
+        for ac in sa_after_cs:
+            if not isinstance(ac, dict):
+                continue
+            ac_role = str(ac.get("role") or "").strip().lower()
+            if ac_role not in ("combobox", "listbox"):
+                continue
+            dv = str(ac.get("dom_value") or "").strip()
+            if not dv:
+                continue
+            sl = str(ac.get("selected_label") or "").strip()
+            ac_name = str(ac.get("accessible_name") or ac.get("name") or "").strip().lower()
+            bc = sa_b_by_key.get(str(ac.get("key") or "")) or {}
+            bdv = str(bc.get("dom_value") or "").strip()
+            name_match = bool(t_name and ac_name and t_name == ac_name)
+            role_match = bool(t_role and ac_role == t_role)
+            if (
+                name_match
+                or (sl and sl.lower() == default_clean.lower())
+                or dv == default_clean
+                or (dv != bdv and (role_match or not t_role))
+            ):
+                return dv
+        sa_bv = raw_sa.get("before_input_values") or {}
+        sa_av = raw_sa.get("after_input_values") or {}
+        if isinstance(sa_bv, dict) and isinstance(sa_av, dict):
+            for k, nv in sa_av.items():
+                nvs = str(nv or "").strip()
+                if nvs and nvs != str(sa_bv.get(k, "") or "").strip():
+                    return nvs
+        return default_val
+
+    def _resolve_node_frames_from_snapshot(target_text: str) -> list[FrameSelectorIR]:
+        act_frame_chain = next(
+            (list(l.frames) for l in reversed(locators) if l.frames),
+            [],
+        )
+        if not act_frame_chain or not target_text:
+            return []
+        _, after_snap_obj = _extract_before_after_snapshots(trace_for_helpers)
+        snap_for_frame = str(
+            after_snap_obj
+            or (compact_trace.get("final_snapshot") if isinstance(compact_trace, dict) else "")
+            or (actions[-1].get("after_snapshot") if actions and isinstance(actions[-1], dict) else "")
+            or ""
+        )
+        iframe_indents: list[int] = []
+        found_depth = 0
+        for fln in snap_for_frame.splitlines():
+            fstrip = fln.lstrip()
+            if not fstrip:
+                continue
+            findent = len(fln) - len(fstrip)
+            while iframe_indents and iframe_indents[-1] >= findent:
+                iframe_indents.pop()
+            if re.match(r"^-\s*iframe\b", fstrip, re.I):
+                iframe_indents.append(findent)
+                continue
+            if target_text.lower() in fstrip.lower():
+                found_depth = len(iframe_indents)
+                if found_depth > 0:
+                    break
+        return act_frame_chain[:found_depth] if found_depth > 0 else []
 
     # Explicit trace-level assertions (e.g. closing dialog not_visible, rejecting vacuous/static nav assertions)
     explicit_assertions = (compact_trace.get("assertions") or []) if isinstance(compact_trace, dict) else []
@@ -1822,7 +1890,7 @@ def compile_trace_to_test_plan_ir(
 
 
 
-    causal_candidates = compute_causal_deltas(compact_trace)
+    causal_candidates = compute_causal_deltas(trace_for_helpers)
 
     observed_nodes_map = {c.node_id: c for c in causal_candidates}
 
@@ -1832,7 +1900,7 @@ def compile_trace_to_test_plan_ir(
 
         verified_phrase_added = False
 
-        observed_texts = extract_observed_dom_texts(compact_trace)
+        observed_texts = extract_observed_dom_texts(trace_for_helpers)
 
 
 
@@ -1873,8 +1941,83 @@ def compile_trace_to_test_plan_ir(
             (n.get("landmark_role"), n.get("role"), n.get("name"))
             for n in post_nodes
         )
-        changed_text_deltas = _extract_changed_text_deltas(compact_trace, action_labels)
-        disappeared_dialogs = _find_disappeared_dialogs(compact_trace, actions)
+        changed_text_deltas = _extract_changed_text_deltas(trace_for_helpers, action_labels)
+        disappeared_dialogs = _find_disappeared_dialogs(trace_for_helpers, actions)
+
+        def _emit_changed_text_delta_assertion(
+            delta: dict,
+            oid: str,
+            provenance: ProvenanceTag,
+        ) -> None:
+            nonlocal idx, obs_idx, assertion_added, verified_phrase_added
+            before_txt = delta["before_text"]
+            after_txt = delta["after_text"]
+            d_role = delta.get("role")
+            d_name = delta.get("stable_name")
+            d_lm = delta.get("landmark_role")
+            d_lm_name = delta.get("landmark_name")
+
+            hint = delta.get("key_hint") or d_role or "text"
+            c_prop = _alloc_unique_prop_name(
+                d_role or "text",
+                d_name or after_txt or delta.get("label") or hint,
+                idx,
+            )
+
+            c_scope = None
+            if d_lm and d_lm in ("main", "dialog", "alertdialog", "region", "menu", "grid"):
+                if d_lm_name:
+                    c_scope = ContainerScopeIR(role=d_lm, match_mode=MatchMode.EXACT, name=d_lm_name)
+                elif d_lm in ("main", "menu"):
+                    c_scope = ContainerScopeIR(role=d_lm, match_mode=MatchMode.NONE)
+
+            if d_role and d_name:
+                c_loc = LocatorChainIR(
+                    property_name=c_prop,
+                    role=d_role,
+                    match_mode=MatchMode.EXACT,
+                    value=d_name,
+                    container=c_scope,
+                )
+            elif d_role and c_scope is not None:
+                c_loc = LocatorChainIR(
+                    property_name=c_prop,
+                    role=d_role,
+                    match_mode=MatchMode.NONE,
+                    container=c_scope,
+                )
+            else:
+                c_loc = LocatorChainIR(
+                    property_name=c_prop,
+                    match_mode=MatchMode.TEXT_EXACT,
+                    value=after_txt,
+                    container=c_scope,
+                )
+
+            locators.append(c_loc)
+            loc_lookup[c_prop] = c_loc
+            idx += 1
+            matched_obs_id = next(
+                (c.node_id for c in causal_candidates if c.exact_text == after_txt or c.name == after_txt),
+                None,
+            )
+            spec_flow.append(
+                SpecCallIR(
+                    step_type="assertion",
+                    assertion=AssertionIR(
+                        obligation_id=oid,
+                        provenance=provenance,
+                        description=f"Verify {hint} text changed from {before_txt!r}",
+                        kind=AssertionKind.NOT_TO_HAVE_TEXT,
+                        target_property=c_prop,
+                        expected_value=before_txt,
+                        observed_node_id=matched_obs_id,
+                    ),
+                )
+            )
+            obs_idx += 1
+            assertion_added = True
+            verified_phrase_added = True
 
         for outcome in (workflow_outcomes or []):
             if not isinstance(outcome, dict):
@@ -1939,51 +2082,10 @@ def compile_trace_to_test_plan_ir(
                 select_steps = [a for a in action_steps if a.kind == ActionKind.SELECT_OPTION and a.default_test_value]
                 if select_steps:
                     oid = outcome.get("outcome_id") or outcome.get("id") or f"O{obs_idx}"
-                    _raw_select_acts = [
-                        a for a in actions
-                        if isinstance(a, dict)
-                        and (
-                            (isinstance(a.get("action"), dict) and a["action"].get("action") == "select")
-                            or a.get("action") == "select"
-                        )
-                    ]
+                    _raw_select_acts = _get_raw_select_actions()
                     for _s_idx, sel_step in enumerate(select_steps):
-                        _expected_dom_val = sel_step.default_test_value
                         _raw_sa = _raw_select_acts[_s_idx] if _s_idx < len(_raw_select_acts) else (_raw_select_acts[-1] if _raw_select_acts else None)
-                        if isinstance(_raw_sa, dict):
-                            _sa_before_cs = _raw_sa.get("before_control_states") or []
-                            _sa_after_cs = _raw_sa.get("after_control_states") or []
-                            _sa_b_by_key = {
-                                str(c.get("key") or ""): c
-                                for c in _sa_before_cs
-                                if isinstance(c, dict) and c.get("key")
-                            }
-                            _resolved_from_cs = None
-                            for _ac in _sa_after_cs:
-                                if not isinstance(_ac, dict) or _ac.get("role") not in ("combobox", "listbox"):
-                                    continue
-                                _dv = str(_ac.get("dom_value") or "").strip()
-                                _sl = str(_ac.get("selected_label") or "").strip()
-                                _bc = _sa_b_by_key.get(str(_ac.get("key") or "")) or {}
-                                _bdv = str(_bc.get("dom_value") or "").strip()
-                                if _dv and (
-                                    (_sl and _sl.lower() == str(sel_step.default_test_value).strip().lower())
-                                    or _dv == str(sel_step.default_test_value).strip()
-                                    or (_dv != _bdv)
-                                ):
-                                    _resolved_from_cs = _dv
-                                    break
-                            if _resolved_from_cs:
-                                _expected_dom_val = _resolved_from_cs
-                            else:
-                                _sa_bv = _raw_sa.get("before_input_values") or {}
-                                _sa_av = _raw_sa.get("after_input_values") or {}
-                                if isinstance(_sa_bv, dict) and isinstance(_sa_av, dict):
-                                    for _k, _nv in _sa_av.items():
-                                        _nvs = str(_nv or "").strip()
-                                        if _nvs and _nvs != str(_sa_bv.get(_k, "") or "").strip():
-                                            _expected_dom_val = _nvs
-                                            break
+                        _expected_dom_val = _resolve_select_dom_value(_raw_sa, sel_step.target_property, sel_step.default_test_value)
                         spec_flow.append(
                             SpecCallIR(
                                 step_type="assertion",
@@ -2008,67 +2110,13 @@ def compile_trace_to_test_plan_ir(
                 changed_text_deltas
                 and re.search(r"\b(?:count|counts|results?|updat\w+|chang\w+|filter\w*|value|badge|shows?|displays?|total)\b", scope_lower)
             ):
-                delta = changed_text_deltas[0]
-                before_txt = delta["before_text"]
-                after_txt = delta["after_text"]
-                d_role = delta.get("role")
-                d_name = delta.get("stable_name")
-                d_lm = delta.get("landmark_role")
-                d_lm_name = delta.get("landmark_name")
-                hint = delta.get("key_hint") or d_role or "text"
-                base_prop = make_property_name(d_role or "text", d_name or after_txt or delta.get("label") or hint, idx)
-                c_prop = base_prop
-                dup_c = 2
-                while c_prop in used_prop_names:
-                    c_prop = f"{base_prop}{dup_c}"
-                    dup_c += 1
-                used_prop_names.add(c_prop)
-                idx += 1
-                c_scope = None
-                if d_lm and d_lm in ("main", "dialog", "alertdialog", "region", "menu", "grid"):
-                    if d_lm_name:
-                        c_scope = ContainerScopeIR(role=d_lm, match_mode=MatchMode.EXACT, name=d_lm_name)
-                    elif d_lm in ("main", "menu"):
-                        c_scope = ContainerScopeIR(role=d_lm, match_mode=MatchMode.NONE)
-                if d_role and d_name:
-                    c_loc = LocatorChainIR(
-                        property_name=c_prop,
-                        role=d_role,
-                        match_mode=MatchMode.EXACT,
-                        value=d_name,
-                        container=c_scope,
-                    )
-                else:
-                    c_loc = LocatorChainIR(
-                        property_name=c_prop,
-                        match_mode=MatchMode.TEXT_EXACT,
-                        value=after_txt,
-                        container=c_scope,
-                    )
-                locators.append(c_loc)
-                loc_lookup[c_prop] = c_loc
-                oid = outcome.get("outcome_id") or outcome.get("id") or f"O{obs_idx}"
-                _matched_obs_id = next(
-                    (c.node_id for c in causal_candidates if c.exact_text == after_txt or c.name == after_txt),
-                    f"D{idx}",
+                _raw_oid = outcome.get("outcome_id") or outcome.get("id") or f"O{obs_idx}"
+                _norm_oid = _raw_oid if re.match(r"^O\d+$", str(_raw_oid)) else f"O{obs_idx}"
+                _emit_changed_text_delta_assertion(
+                    changed_text_deltas[0],
+                    _norm_oid,
+                    ProvenanceTag.EXPLICIT_INTENT,
                 )
-                spec_flow.append(
-                    SpecCallIR(
-                        step_type="assertion",
-                        assertion=AssertionIR(
-                            obligation_id=oid if re.match(r"^O\d+$", str(oid)) else f"O{obs_idx}",
-                            provenance=ProvenanceTag.EXPLICIT_INTENT,
-                            description=f"Verify {hint} text changed from {before_txt!r}",
-                            kind=AssertionKind.NOT_TO_HAVE_TEXT,
-                            target_property=c_prop,
-                            expected_value=before_txt,
-                            observed_node_id=_matched_obs_id,
-                        ),
-                    )
-                )
-                obs_idx += 1
-                assertion_added = True
-                verified_phrase_added = True
                 continue
 
             # Priority 1: Match against Causal Delta candidates D1..Dk (nodes that changed or appeared after action)
@@ -2139,9 +2187,6 @@ def compile_trace_to_test_plan_ir(
                             continue
                     if _is_static_nav_target(c.role, c.landmark_role, scope_lower):
                         continue
-
-                clean_c_name, _, _ = separate_accessible_name_and_shortcut(c.name or '')
-                lbl = clean_c_name or c.name
 
                 # Exclude action targets (the controls we interacted with)
                 if lbl and (lbl.lower() in action_labels or (c.name and c.name.lower() in action_labels)):
@@ -2253,13 +2298,7 @@ def compile_trace_to_test_plan_ir(
                         label, custom_regex = label_data, None
 
                     role_clean = node.role if node.role not in ("text", "generic") else None
-                    base_prop = make_property_name(role_clean or "text", label, idx)
-                    prop_name = base_prop
-                    dup_c = 2
-                    while prop_name in used_prop_names:
-                        prop_name = f"{base_prop}{dup_c}"
-                        dup_c += 1
-                    used_prop_names.add(prop_name)
+                    prop_name = _alloc_unique_prop_name(role_clean or "text", label, idx)
 
                     # Add enclosing landmark container scope if available
                     container_scope = None
@@ -2271,32 +2310,7 @@ def compile_trace_to_test_plan_ir(
                     elif node.landmark_role and node.landmark_role in ("main", "dialog", "navigation", "region", "menu"):
                         container_scope = ContainerScopeIR(role=node.landmark_role, match_mode=MatchMode.NONE)
 
-                    _node_frames: list[FrameSelectorIR] = []
-                    _act_frame_chain = next(
-                        (list(l.frames) for l in reversed(locators) if l.frames),
-                        [],
-                    )
-                    if _act_frame_chain and label:
-                        _, _after_snap_obj = _extract_before_after_snapshots(compact_trace)
-                        _snap_for_frame = str(_after_snap_obj or compact_trace.get("final_snapshot") or (actions[-1].get("after_snapshot") if actions else "") or "")
-                        _iframe_indents: list[int] = []
-                        _found_depth = 0
-                        for _fln in _snap_for_frame.splitlines():
-                            _fstrip = _fln.lstrip()
-                            if not _fstrip:
-                                continue
-                            _findent = len(_fln) - len(_fstrip)
-                            while _iframe_indents and _iframe_indents[-1] >= _findent:
-                                _iframe_indents.pop()
-                            if re.match(r"^-\s*iframe\b", _fstrip, re.I):
-                                _iframe_indents.append(_findent)
-                                continue
-                            if label.lower() in _fstrip.lower():
-                                _found_depth = len(_iframe_indents)
-                                if _found_depth > 0:
-                                    break
-                        if _found_depth > 0:
-                            _node_frames = _act_frame_chain[:_found_depth]
+                    _node_frames = _resolve_node_frames_from_snapshot(label)
 
                     if custom_regex:
                         loc_ir = LocatorChainIR(
@@ -2553,20 +2567,12 @@ def compile_trace_to_test_plan_ir(
 
         # Dynamic Unique Payload Persistence Readback (Issue 6 CRUD Invariant)
         # Suppress readback on auth/login forms (username/password inputs are cleared/navigated away)
-        is_auth_form = bool(
-            re.search(r"\b(?:log\s*in|sign\s*in|authenticate)\b", all_intent, re.I)
-            or any(
-                a.kind == ActionKind.FILL
-                and any(k in (a.target_property or "").lower() for k in ("password", "username", "passcode", "pin"))
-                for a in action_steps
-            )
-        )
         final_snap_lower = str(final_snap or "").lower()
         earlier_snaps_lower = " ".join(
             [str(s or "").lower() for s in snaps_list[:-1]]
             + [str((a.get("after_snapshot") or "")).lower() for a in actions[:-1] if isinstance(a, dict)]
         )
-        if not is_auth_form:
+        if not _is_auth_trace:
             for act_step in action_steps:
                 if act_step.kind == ActionKind.FILL and act_step.default_test_value and (
                     len(act_step.default_test_value) >= 4
@@ -2775,13 +2781,7 @@ def compile_trace_to_test_plan_ir(
                         for c in spec_flow
                     ):
                         continue
-                    base_p = make_property_name(w_role or "text", text_target, idx)
-                    pin_p = base_p
-                    dup_i = 2
-                    while pin_p in used_prop_names:
-                        pin_p = f"{base_p}{dup_i}"
-                        dup_i += 1
-                    used_prop_names.add(pin_p)
+                    pin_p = _alloc_unique_prop_name(w_role or "text", text_target, idx)
                     idx += 1
                     locators.append(
                         LocatorChainIR(
@@ -2833,152 +2833,36 @@ def compile_trace_to_test_plan_ir(
                 verified_phrase_added = True
 
         if not verified_phrase_added and changed_text_deltas:
-            for delta in changed_text_deltas:
-                before_txt = delta["before_text"]
-                after_txt = delta["after_text"]
-                d_role = delta.get("role")
-                d_name = delta.get("stable_name")
-                d_lm = delta.get("landmark_role")
-                d_lm_name = delta.get("landmark_name")
-
-                hint = delta.get("key_hint") or d_role or "text"
-                base_prop = make_property_name(d_role or "text", d_name or after_txt or delta.get("label") or hint, idx)
-                c_prop = base_prop
-                dup_c = 2
-                while c_prop in used_prop_names:
-                    c_prop = f"{base_prop}{dup_c}"
-                    dup_c += 1
-                used_prop_names.add(c_prop)
-
-                c_scope = None
-                if d_lm and d_lm in ("main", "dialog", "alertdialog", "region", "menu", "grid"):
-                    if d_lm_name:
-                        c_scope = ContainerScopeIR(role=d_lm, match_mode=MatchMode.EXACT, name=d_lm_name)
-                    elif d_lm in ("main", "menu"):
-                        c_scope = ContainerScopeIR(role=d_lm, match_mode=MatchMode.NONE)
-
-                if d_role and d_name:
-                    c_loc = LocatorChainIR(
-                        property_name=c_prop,
-                        role=d_role,
-                        match_mode=MatchMode.EXACT,
-                        value=d_name,
-                        container=c_scope,
-                    )
-                elif d_role and c_scope is not None:
-                    c_loc = LocatorChainIR(
-                        property_name=c_prop,
-                        role=d_role,
-                        match_mode=MatchMode.NONE,
-                        container=c_scope,
-                    )
-                else:
-                    c_loc = LocatorChainIR(
-                        property_name=c_prop,
-                        match_mode=MatchMode.TEXT_EXACT,
-                        value=after_txt,
-                        container=c_scope,
-                    )
-
-                locators.append(c_loc)
-                loc_lookup[c_prop] = c_loc
-                idx += 1
-                primary_oid = "O1"
-                if workflow_outcomes and isinstance(workflow_outcomes, list):
-                    for wo in workflow_outcomes:
-                        if isinstance(wo, dict) and (wo.get("outcome_id") or wo.get("id")):
-                            cand_oid = str(wo.get("outcome_id") or wo.get("id"))
-                            if re.match(r"^O\d+$", cand_oid):
-                                primary_oid = cand_oid
-                                break
-                _obs_id2 = next(
-                    (c.node_id for c in causal_candidates if c.exact_text == after_txt or c.name == after_txt),
-                    None,
-                )
-                spec_flow.append(
-                    SpecCallIR(
-                        step_type="assertion",
-                        assertion=AssertionIR(
-                            obligation_id=primary_oid,
-                            provenance=ProvenanceTag.EXPLICIT_INTENT if workflow_outcomes else ProvenanceTag.OBSERVED_OUTCOME,
-                            description=f"Verify {hint} text changed from {before_txt!r}",
-                            kind=AssertionKind.NOT_TO_HAVE_TEXT,
-                            target_property=c_prop,
-                            expected_value=before_txt,
-                            observed_node_id=_obs_id2,
-                        ),
-                    )
-                )
-                obs_idx += 1
-                assertion_added = True
-                verified_phrase_added = True
-                break
+            primary_oid = "O1"
+            if workflow_outcomes and isinstance(workflow_outcomes, list):
+                for wo in workflow_outcomes:
+                    if isinstance(wo, dict) and (wo.get("outcome_id") or wo.get("id")):
+                        cand_oid = str(wo.get("outcome_id") or wo.get("id"))
+                        if re.match(r"^O\d+$", cand_oid):
+                            primary_oid = cand_oid
+                            break
+            _emit_changed_text_delta_assertion(
+                changed_text_deltas[0],
+                primary_oid,
+                ProvenanceTag.EXPLICIT_INTENT if workflow_outcomes else ProvenanceTag.OBSERVED_OUTCOME,
+            )
 
         if not verified_phrase_added:
-            _raw_select_acts = [
-                a for a in actions
-                if isinstance(a, dict)
-                and (
-                    (isinstance(a.get("action"), dict) and a["action"].get("action") in ("select", "select_option"))
-                    or a.get("action") in ("select", "select_option")
-                )
-            ]
+            _raw_select_acts = _get_raw_select_actions()
             _select_act_cursor = 0
             for act_step in action_steps:
                 if act_step.kind == ActionKind.SELECT_OPTION and act_step.default_test_value:
-                    _expected_dom_val = act_step.default_test_value
                     _raw_sa = (
                         _raw_select_acts[_select_act_cursor]
                         if _select_act_cursor < len(_raw_select_acts)
                         else (_raw_select_acts[-1] if _raw_select_acts else None)
                     )
                     _select_act_cursor += 1
-                    if isinstance(_raw_sa, dict):
-                        _sa_before_cs = _raw_sa.get("before_control_states") or []
-                        _sa_after_cs = _raw_sa.get("after_control_states") or []
-                        _sa_b_by_key = {
-                            str(c.get("key") or ""): c
-                            for c in _sa_before_cs
-                            if isinstance(c, dict) and c.get("key")
-                        }
-                        _t_loc = loc_lookup.get(act_step.target_property)
-                        _t_name = str(getattr(_t_loc, "value", "") or "").strip().lower()
-                        _t_role = str(getattr(_t_loc, "role", "") or "").strip().lower()
-                        _resolved_from_cs = None
-                        for _ac in _sa_after_cs:
-                            if not isinstance(_ac, dict):
-                                continue
-                            _ac_role = str(_ac.get("role") or "").strip().lower()
-                            if _ac_role not in ("combobox", "listbox"):
-                                continue
-                            _dv = str(_ac.get("dom_value") or "").strip()
-                            if not _dv:
-                                continue
-                            _sl = str(_ac.get("selected_label") or "").strip()
-                            _ac_name = str(_ac.get("accessible_name") or _ac.get("name") or "").strip().lower()
-                            _bc = _sa_b_by_key.get(str(_ac.get("key") or "")) or {}
-                            _bdv = str(_bc.get("dom_value") or "").strip()
-                            _name_match = bool(_t_name and _ac_name and _t_name == _ac_name)
-                            _role_match = bool(_t_role and _ac_role == _t_role)
-                            if (
-                                _name_match
-                                or (_sl and _sl.lower() == str(act_step.default_test_value).strip().lower())
-                                or _dv == str(act_step.default_test_value).strip()
-                                or (_dv != _bdv and (_role_match or not _t_role))
-                            ):
-                                _resolved_from_cs = _dv
-                                break
-                        if _resolved_from_cs:
-                            _expected_dom_val = _resolved_from_cs
-                        else:
-                            _sa_bv = _raw_sa.get("before_input_values") or {}
-                            _sa_av = _raw_sa.get("after_input_values") or {}
-                            if isinstance(_sa_bv, dict) and isinstance(_sa_av, dict):
-                                for _k, _nv in _sa_av.items():
-                                    _nvs = str(_nv or "").strip()
-                                    if _nvs and _nvs != str(_sa_bv.get(_k, "") or "").strip():
-                                        _expected_dom_val = _nvs
-                                        break
+                    _expected_dom_val = _resolve_select_dom_value(
+                        _raw_sa,
+                        act_step.target_property,
+                        act_step.default_test_value,
+                    )
                     spec_flow.append(
                         SpecCallIR(
                             step_type="assertion",
@@ -3240,12 +3124,7 @@ def compile_trace_to_test_plan_ir(
                 c_scope = _cs_container(c_obj, cr, cn)
                 if not is_named and c_scope is None:
                     return None
-                prop = make_property_name(c_role or "textbox", acc_name or c_key or f"{c_role}_{r_idx}", idx)
-                dup_c = 2
-                while prop in used_prop_names:
-                    prop = f"{make_property_name(c_role or 'textbox', acc_name or c_key or c_role, idx)}{dup_c}"
-                    dup_c += 1
-                used_prop_names.add(prop)
+                prop = _alloc_unique_prop_name(c_role or "textbox", acc_name or c_key or f"{c_role}_{r_idx}", idx)
                 if is_named:
                     dup_vis = (vis_role_name_counts[(c_role, acc_name.lower())] > 1) and (c_scope is None or not (c_scope.has_text or c_scope.name))
                     locators.append(
@@ -3505,12 +3384,7 @@ def compile_trace_to_test_plan_ir(
                     )
                     _fb_role = (_matched_snap.get("role") if _matched_snap else None) or "textbox"
                     _fb_name = (_matched_snap.get("name") if _matched_snap else None) or None
-                    val_prop = make_property_name(_fb_role, _fb_name or f_key or "generated_value", idx)
-                    dup_c = 2
-                    while val_prop in used_prop_names:
-                        val_prop = f"{make_property_name(_fb_role, _fb_name or f_key or 'generated_value', idx)}{dup_c}"
-                        dup_c += 1
-                    used_prop_names.add(val_prop)
+                    val_prop = _alloc_unique_prop_name(_fb_role, _fb_name or f_key or "generated_value", idx)
                     has_main_landmark = bool(
                         re.search(r"^\s*-\s*main\b", str(final_snap or ""), re.M)
                     ) if "final_snap" in locals() else False
@@ -3657,7 +3531,7 @@ def compile_trace_to_test_plan_ir(
             for loc in locators
             if loc.property_name in clicked_props and loc.value
         }
-        _b_url, _a_url = _extract_before_after_urls(compact_trace, base_url)
+        _b_url, _a_url = _extract_before_after_urls(trace_for_helpers, base_url)
         _url_transitioned = bool(
             _b_url and _a_url and _b_url.rstrip("/") != _a_url.rstrip("/")
         )
@@ -3715,38 +3589,11 @@ def compile_trace_to_test_plan_ir(
         if _best_cand:
             c_node, c_txt = _best_cand
             c_role = c_node.role if c_node.role not in ("text", "generic", "paragraph") else None
-            c_prop = make_property_name(c_role or "text", c_txt, idx)
-            dup_c = 2
-            while c_prop in used_prop_names:
-                c_prop = f"{make_property_name(c_role or 'text', c_txt, idx)}{dup_c}"
-                dup_c += 1
-            used_prop_names.add(c_prop)
+            c_prop = _alloc_unique_prop_name(c_role or "text", c_txt, idx)
             c_scope = None
             if c_node.landmark_role and c_node.landmark_role in ("main", "dialog", "navigation", "region", "menu"):
                 c_scope = ContainerScopeIR(role=c_node.landmark_role, match_mode=MatchMode.NONE)
-            c_frames: list[FrameSelectorIR] = []
-            _fb_act_frames = next((list(l.frames) for l in reversed(locators) if l.frames), [])
-            if _fb_act_frames and c_txt:
-                _, _fb_after_snap = _extract_before_after_snapshots(compact_trace)
-                _snap_for_fb = str(_fb_after_snap or compact_trace.get("final_snapshot") or (actions[-1].get("after_snapshot") if actions else "") or "")
-                _fb_indents: list[int] = []
-                _fb_depth = 0
-                for _fln in _snap_for_fb.splitlines():
-                    _fstrip = _fln.lstrip()
-                    if not _fstrip:
-                        continue
-                    _findent = len(_fln) - len(_fstrip)
-                    while _fb_indents and _fb_indents[-1] >= _findent:
-                        _fb_indents.pop()
-                    if re.match(r"^-\s*iframe\b", _fstrip, re.I):
-                        _fb_indents.append(_findent)
-                        continue
-                    if c_txt.lower() in _fstrip.lower():
-                        _fb_depth = len(_fb_indents)
-                        if _fb_depth > 0:
-                            break
-                if _fb_depth > 0:
-                    c_frames = _fb_act_frames[:_fb_depth]
+            c_frames = _resolve_node_frames_from_snapshot(c_txt)
             locators.append(
                 LocatorChainIR(
                     property_name=c_prop,
@@ -3822,12 +3669,7 @@ def compile_trace_to_test_plan_ir(
                     break
             if _toast_cand:
                 _t_role, _t_txt = _toast_cand
-                _t_prop = make_property_name("text", _t_txt, idx)
-                dup_t = 2
-                while _t_prop in used_prop_names:
-                    _t_prop = f"{make_property_name('text', _t_txt, idx)}{dup_t}"
-                    dup_t += 1
-                used_prop_names.add(_t_prop)
+                _t_prop = _alloc_unique_prop_name("text", _t_txt, idx)
                 locators.append(
                     LocatorChainIR(
                         property_name=_t_prop,
@@ -3869,7 +3711,7 @@ def compile_trace_to_test_plan_ir(
                 "All explicit assertions were rejected as vacuous self-assertions or static navigation assertions"
             )
 
-        before_url, after_url = _extract_before_after_urls(compact_trace, base_url)
+        before_url, after_url = _extract_before_after_urls(trace_for_helpers, base_url)
         b_parts = urlsplit(before_url)
         a_parts = urlsplit(after_url)
         nav_changed = (a_parts.path, a_parts.query, a_parts.fragment) != (b_parts.path, b_parts.query, b_parts.fragment)
@@ -4082,12 +3924,7 @@ def compile_trace_to_test_plan_ir(
                 _new_flow.append(_call)
             filtered_spec_flow = _new_flow
 
-            _ent_prop = make_property_name("text", _primary_entity, idx)
-            _dup_e = 2
-            while _ent_prop in used_prop_names:
-                _ent_prop = f"{make_property_name('text', _primary_entity, idx)}{_dup_e}"
-                _dup_e += 1
-            used_prop_names.add(_ent_prop)
+            _ent_prop = _alloc_unique_prop_name("text", _primary_entity, idx)
             _ent_container = (
                 ContainerScopeIR(role="row", match_mode=MatchMode.NONE, has_text=_primary_entity)
                 if _entity_data_row_found
@@ -4129,12 +3966,7 @@ def compile_trace_to_test_plan_ir(
             # If workflow requests quantity/price verification and the entity data row has a numeric value, bind BUSINESS_INVARIANT
             if _ent_container is not None and _entity_row_numeric_vals and re.search(r"\b(?:quantit(?:y|ies)|qty|price|total)\b", all_intent, re.I):
                 _qty_val = _entity_row_numeric_vals[0]
-                _row_prop = make_property_name("text", f"{_primary_entity} quantity", idx)
-                _dup_r = 2
-                while _row_prop in used_prop_names:
-                    _row_prop = f"{make_property_name('text', f'{_primary_entity} quantity', idx)}{_dup_r}"
-                    _dup_r += 1
-                used_prop_names.add(_row_prop)
+                _row_prop = _alloc_unique_prop_name("text", f"{_primary_entity} quantity", idx)
                 _row_loc = LocatorChainIR(
                     property_name=_row_prop,
                     match_mode=MatchMode.TEXT_EXACT,
@@ -4174,14 +4006,6 @@ def compile_trace_to_test_plan_ir(
         _step_cursor = 0
         _created_payloads: list[str] = []
         _interleaved_points: list[tuple[int, AssertionIR]] = []
-        _is_auth_trace = bool(
-            re.search(r"\b(?:log\s*in|sign\s*in|authenticate)\b", all_intent, re.I)
-            or any(
-                st.kind == ActionKind.FILL
-                and any(k in (st.target_property or "").lower() for k in ("password", "username", "passcode", "pin"))
-                for st in action_steps
-            )
-        )
         for _r_idx, _raw_act in enumerate(actions):
             if _step_cursor >= len(action_steps) or not isinstance(_raw_act, dict):
                 break
@@ -4246,12 +4070,7 @@ def compile_trace_to_test_plan_ir(
                 )
                 if _submitted_or_rendered and len(_f_val) >= 4 and not _already_in_b and _f_val.lower() in _a_snap.lower():
                     _created_payloads.append(_f_val)
-                    _cp_prop = make_property_name("text", f"created {_f_val}", idx)
-                    _dup_cp = 2
-                    while _cp_prop in used_prop_names:
-                        _cp_prop = f"{make_property_name('text', f'created {_f_val}', idx)}{_dup_cp}"
-                        _dup_cp += 1
-                    used_prop_names.add(_cp_prop)
+                    _cp_prop = _alloc_unique_prop_name("text", f"created {_f_val}", idx)
                     _cp_loc = LocatorChainIR(
                         property_name=_cp_prop,
                         match_mode=MatchMode.TEXT_SUBSTRING,
@@ -4308,12 +4127,7 @@ def compile_trace_to_test_plan_ir(
             ):
                 _p_val = _created_payloads[-1]
                 if _p_val.lower() in _a_snap.lower():
-                    _flt_prop = make_property_name("text", f"filtered {_p_val}", idx)
-                    _dup_f = 2
-                    while _flt_prop in used_prop_names:
-                        _flt_prop = f"{make_property_name('text', f'filtered {_p_val}', idx)}{_dup_f}"
-                        _dup_f += 1
-                    used_prop_names.add(_flt_prop)
+                    _flt_prop = _alloc_unique_prop_name("text", f"filtered {_p_val}", idx)
                     _flt_loc = LocatorChainIR(
                         property_name=_flt_prop,
                         match_mode=MatchMode.TEXT_SUBSTRING,
@@ -4350,12 +4164,7 @@ def compile_trace_to_test_plan_ir(
             if _created_payloads and _act_name == "click":
                 _p_val = _created_payloads[-1]
                 if _p_val.lower() in _b_snap.lower() and _p_val.lower() not in _a_snap.lower():
-                    _del_prop = make_property_name("text", f"removed {_p_val}", idx)
-                    _dup_d = 2
-                    while _del_prop in used_prop_names:
-                        _del_prop = f"{make_property_name('text', f'removed {_p_val}', idx)}{_dup_d}"
-                        _dup_d += 1
-                    used_prop_names.add(_del_prop)
+                    _del_prop = _alloc_unique_prop_name("text", f"removed {_p_val}", idx)
                     _del_loc = LocatorChainIR(
                         property_name=_del_prop,
                         match_mode=MatchMode.TEXT_SUBSTRING,

@@ -1,8 +1,8 @@
 """Offline regression tests for Gate 4 universal systemic fixes (zero site-specific logic)."""
 from __future__ import annotations
 
-from schemas.test_plan_ir import AssertionKind
-from utils.ir_compiler import compile_trace_to_test_plan_ir
+from schemas.test_plan_ir import ActionKind, ActionRole, AssertionKind
+from utils.ir_compiler import compile_trace_to_test_plan_ir, emit_test_plan_to_files
 
 
 def test_systemic_no_to_be_visible_bound_to_native_option_role():
@@ -253,4 +253,284 @@ def test_systemic_button_toggle_milestone_satisfies_without_breaking_checkbox_di
     )
     assert sat2 == ["M2"]
     assert tracker.pending_milestones() == []
+
+
+def test_systemic_strict_chronological_order_post_login_expense_flow(tmp_path):
+    """Post-login fills must stay strictly after Sign In click, and LOGIN_SETUP must stop at Sign In."""
+    compact_trace = {
+        "status": "observed",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": "type",
+                "value": "${ENV:TEST_USERNAME}",
+                "target": {"role": "textbox", "name": "Username", "observed_index": 0},
+                "before_url": "https://app.example.test/ledger",
+                "after_url": "https://app.example.test/ledger",
+            },
+            {
+                "sequence": 1,
+                "action": "type",
+                "value": "${ENV:TEST_PASSWORD}",
+                "target": {"role": "textbox", "name": "Password", "observed_index": 0},
+                "before_url": "https://app.example.test/ledger",
+                "after_url": "https://app.example.test/ledger",
+            },
+            {
+                "sequence": 2,
+                "action": "click",
+                "target": {"role": "button", "name": "Sign In", "observed_index": 0},
+                "before_url": "https://app.example.test/ledger",
+                "after_url": "https://app.example.test/ledger",
+            },
+            {
+                "sequence": 3,
+                "action": "type",
+                "value": "Team Flight",
+                "target": {"role": "textbox", "name": "Description", "observed_index": 0},
+                "before_url": "https://app.example.test/ledger",
+                "after_url": "https://app.example.test/ledger",
+            },
+            {
+                "sequence": 4,
+                "action": "type",
+                "value": "420",
+                "target": {"role": "textbox", "name": "Amount", "observed_index": 0},
+                "before_url": "https://app.example.test/ledger",
+                "after_url": "https://app.example.test/ledger",
+            },
+            {
+                "sequence": 5,
+                "action": "click",
+                "target": {"role": "button", "name": "Add Expense", "observed_index": 0},
+                "before_url": "https://app.example.test/ledger",
+                "after_url": "https://app.example.test/ledger",
+            },
+            {
+                "sequence": 6,
+                "action": "click",
+                "target": {"role": "button", "name": "Mark Reimbursed", "observed_index": 0},
+                "before_url": "https://app.example.test/ledger",
+                "after_url": "https://app.example.test/ledger",
+            },
+            {
+                "sequence": 7,
+                "action": "reload",
+                "before_url": "https://app.example.test/ledger",
+                "after_url": "https://app.example.test/ledger",
+            },
+            {
+                "sequence": 8,
+                "action": "click",
+                "target": {"role": "button", "name": "Delete", "observed_index": 0},
+                "before_url": "https://app.example.test/ledger",
+                "after_url": "https://app.example.test/ledger",
+            },
+        ],
+    }
+    plan = compile_trace_to_test_plan_ir(
+        module_name="home",
+        class_name="HomePage",
+        test_title="Sign in and manage expenses",
+        compact_trace=compact_trace,
+        base_url="https://app.example.test/ledger",
+    )
+    steps = plan.methods[0].steps
+    assert [(s.target_property, s.kind) for s in steps] == [
+        ("usernameTextbox", ActionKind.FILL),
+        ("passwordTextbox", ActionKind.FILL),
+        ("signInButton", ActionKind.CLICK),
+        ("descriptionTextbox", ActionKind.FILL),
+        ("amountTextbox", ActionKind.FILL),
+        ("addExpenseButton", ActionKind.CLICK),
+        ("markReimbursedButton", ActionKind.CLICK),
+        ("deleteButton", ActionKind.CLICK),
+    ]
+    assert [s.action_role for s in steps[:3]] == [
+        ActionRole.LOGIN_SETUP,
+        ActionRole.LOGIN_SETUP,
+        ActionRole.LOGIN_SETUP,
+    ]
+    assert steps[3].target_property == "descriptionTextbox"
+    assert steps[3].action_role == ActionRole.BUSINESS_MUTATION
+    assert all(s.action_role != ActionRole.LOGIN_SETUP for s in steps[3:])
+
+    pom_path = tmp_path / "pages" / "HomePage.ts"
+    spec_path = tmp_path / "tests" / "home.spec.ts"
+    emit_test_plan_to_files(plan, str(pom_path), str(spec_path))
+    pom_text = pom_path.read_text(encoding="utf-8")
+    signin_pos = pom_text.find("this.signInButton.click()")
+    desc_fill_pos = pom_text.find('this.descriptionTextbox.fill("Team Flight")')
+    assert signin_pos != -1
+    assert desc_fill_pos != -1
+    assert signin_pos < desc_fill_pos, "signInButton.click() must precede descriptionTextbox.fill()"
+
+
+def test_systemic_strict_chronological_order_generic_submit_confirm_save_apply_before_fill(tmp_path):
+    """Click actions (Confirm/Save/Apply/Submit) must never be deferred behind subsequent fills, selects, or checks."""
+    compact_trace = {
+        "status": "observed",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": "click",
+                "target": {"role": "button", "name": "Confirm", "observed_index": 0},
+                "before_url": "https://app.example.test/workflow",
+                "after_url": "https://app.example.test/workflow",
+            },
+            {
+                "sequence": 1,
+                "action": "fill",
+                "value": "Audit note",
+                "target": {"role": "textbox", "name": "Notes", "observed_index": 0},
+                "before_url": "https://app.example.test/workflow",
+                "after_url": "https://app.example.test/workflow",
+            },
+            {
+                "sequence": 2,
+                "action": "click",
+                "target": {"role": "button", "name": "Save", "observed_index": 0},
+                "before_url": "https://app.example.test/workflow",
+                "after_url": "https://app.example.test/workflow",
+            },
+            {
+                "sequence": 3,
+                "action": "select",
+                "option_value": "closed",
+                "target": {"role": "combobox", "name": "Status", "observed_index": 0},
+                "before_url": "https://app.example.test/workflow",
+                "after_url": "https://app.example.test/workflow",
+            },
+            {
+                "sequence": 4,
+                "action": "click",
+                "target": {"role": "button", "name": "Apply", "observed_index": 0},
+                "before_url": "https://app.example.test/workflow",
+                "after_url": "https://app.example.test/workflow",
+            },
+            {
+                "sequence": 5,
+                "action": "check",
+                "target": {"role": "checkbox", "name": "Acknowledge", "observed_index": 0},
+                "before_url": "https://app.example.test/workflow",
+                "after_url": "https://app.example.test/workflow",
+            },
+            {
+                "sequence": 6,
+                "action": "click",
+                "target": {"role": "button", "name": "Submit", "observed_index": 0},
+                "before_url": "https://app.example.test/workflow",
+                "after_url": "https://app.example.test/workflow",
+            },
+            {
+                "sequence": 7,
+                "action": "fill",
+                "value": "Done",
+                "target": {"role": "textbox", "name": "Follow-up", "observed_index": 0},
+                "before_url": "https://app.example.test/workflow",
+                "after_url": "https://app.example.test/workflow",
+            },
+        ],
+    }
+    plan = compile_trace_to_test_plan_ir(
+        module_name="workflow",
+        class_name="WorkflowPage",
+        test_title="Generic multi-step workflow preserves click order",
+        compact_trace=compact_trace,
+        base_url="https://app.example.test/workflow",
+    )
+    steps = plan.methods[0].steps
+    assert [(s.target_property, s.kind) for s in steps] == [
+        ("confirmButton", ActionKind.CLICK),
+        ("notesTextbox", ActionKind.FILL),
+        ("saveButton", ActionKind.CLICK),
+        ("statusCombobox", ActionKind.SELECT_OPTION),
+        ("applyButton", ActionKind.CLICK),
+        ("acknowledgeCheckbox", ActionKind.CHECK),
+        ("submitButton", ActionKind.CLICK),
+        ("followUpTextbox", ActionKind.FILL),
+    ]
+
+    pom_path = tmp_path / "pages" / "WorkflowPage.ts"
+    spec_path = tmp_path / "tests" / "workflow.spec.ts"
+    emit_test_plan_to_files(plan, str(pom_path), str(spec_path))
+    pom_text = pom_path.read_text(encoding="utf-8")
+    expected_calls = [
+        "this.confirmButton.click()",
+        'this.notesTextbox.fill("Audit note")',
+        "this.saveButton.click()",
+        'this.statusCombobox.selectOption("closed")',
+        "this.applyButton.click()",
+        "this.acknowledgeCheckbox.check()",
+        "this.submitButton.click()",
+        'this.followUpTextbox.fill("Done")',
+    ]
+    positions = [pom_text.find(call) for call in expected_calls]
+    assert all(p != -1 for p in positions), f"Missing emitted call in {pom_text}"
+    assert positions == sorted(positions), f"Emitted calls out of chronological order: {positions}"
+
+
+def test_systemic_unsorted_sequence_normalized_and_dialog_hoist_preserved(tmp_path):
+    """Out-of-order integer sequence values must be normalized monotonically while preserving HANDLE_DIALOG hoisting."""
+    compact_trace = {
+        "status": "observed",
+        "actions": [
+            {
+                "sequence": 2,
+                "action": "click",
+                "target": {"role": "button", "name": "Delete Account", "observed_index": 0},
+                "before_url": "https://app.example.test/account",
+                "after_url": "https://app.example.test/account",
+            },
+            {
+                "sequence": 0,
+                "action": "fill",
+                "value": "alice",
+                "target": {"role": "textbox", "name": "Username", "observed_index": 0},
+                "before_url": "https://app.example.test/account",
+                "after_url": "https://app.example.test/account",
+            },
+            {
+                "sequence": 1,
+                "action": "click",
+                "target": {"role": "button", "name": "Sign In", "observed_index": 0},
+                "before_url": "https://app.example.test/account",
+                "after_url": "https://app.example.test/account",
+            },
+            {
+                "sequence": 3,
+                "action": "handle_dialog",
+                "dialog_action": "accept",
+                "target": {"role": "button", "name": "Delete Account", "observed_index": 0},
+                "before_url": "https://app.example.test/account",
+                "after_url": "https://app.example.test/account",
+            },
+        ],
+    }
+    plan = compile_trace_to_test_plan_ir(
+        module_name="account",
+        class_name="AccountPage",
+        test_title="Unsorted sequence normalized with dialog hoist",
+        compact_trace=compact_trace,
+        base_url="https://app.example.test/account",
+    )
+    steps = plan.methods[0].steps
+    assert [(s.target_property, s.kind) for s in steps] == [
+        ("usernameTextbox", ActionKind.FILL),
+        ("signInButton", ActionKind.CLICK),
+        ("", ActionKind.HANDLE_DIALOG),
+        ("deleteAccountButton", ActionKind.CLICK),
+    ]
+
+    pom_path = tmp_path / "pages" / "AccountPage.ts"
+    spec_path = tmp_path / "tests" / "account.spec.ts"
+    emit_test_plan_to_files(plan, str(pom_path), str(spec_path))
+    pom_text = pom_path.read_text(encoding="utf-8")
+    signin_pos = pom_text.find("this.signInButton.click()")
+    dialog_pos = pom_text.find("this.page.once('dialog'")
+    if dialog_pos == -1:
+        dialog_pos = pom_text.find('this.page.once("dialog"')
+    delete_pos = pom_text.find("this.deleteAccountButton.click()")
+    assert signin_pos != -1 and dialog_pos != -1 and delete_pos != -1
+    assert signin_pos < dialog_pos < delete_pos
 
