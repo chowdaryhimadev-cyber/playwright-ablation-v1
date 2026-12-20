@@ -26,6 +26,7 @@ from agents.explorer_v2.perception import (
     is_same_origin,
     search_snapshot_raw,
 )
+from agents.explorer_v2.stage1_hygiene import is_fatal_landing_error
 from agents.explorer_v2.tool_guards import ToolGuards
 from schemas import ControlSnapshot, DialogState, WorkflowActionObservation, WorkflowActionPlan
 from utils.outcome_tracker import OutcomeTracker
@@ -234,6 +235,7 @@ class FlowExplorerV2Runner:
         effective_storage_state = storage_state_path or self.storage_state_path
         effective_headers = extra_http_headers if extra_http_headers is not None else self.extra_http_headers
         auth_state = "authenticated" if effective_storage_state else ("disabled" if not is_auth_workflow else "workflow")
+        landing_failure_class: Optional[str] = None
         try:
             async with asyncio.timeout(max_timeout_ceiling):
                 if effective_headers:
@@ -263,6 +265,29 @@ class FlowExplorerV2Runner:
                 initial_snapshot = state.snapshot
                 initial_rendered = state.rendered_text
                 snapshots[f"initial {state.url}"] = state.snapshot
+
+                fatal_landing = is_fatal_landing_error(
+                    state.url,
+                    getattr(state, "http_status", None),
+                    getattr(state, "page_title", ""),
+                    state.controls,
+                )
+                if fatal_landing:
+                    landing_failure_class = "INFRA_ERROR"
+                    log.warning(
+                        "explorer_v2_landing_infra_error",
+                        module=module,
+                        url=state.url,
+                        http_status=getattr(state, "http_status", None),
+                        code=fatal_landing,
+                    )
+                    ledger.mark_terminal(
+                        "error",
+                        goal_achieved=False,
+                        reason=f"INFRA_ERROR: {fatal_landing} ({state.url})",
+                        is_request_satisfied=False,
+                    )
+                    max_llm_turns = 0
 
                 _login_bounce_re = re.compile(r"/(?:log[-_]?in|sign[-_]?in|auth(?:enticate)?)(?:[/?#]|$)", re.I)
                 if (
@@ -1359,4 +1384,6 @@ class FlowExplorerV2Runner:
             out["storage_state_path"] = str(effective_storage_state)
         if capture_scope:
             out["capture_scope"] = capture_scope
+        if landing_failure_class:
+            out["failure_class"] = landing_failure_class
         return out

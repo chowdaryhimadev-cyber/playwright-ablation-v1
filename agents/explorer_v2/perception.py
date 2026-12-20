@@ -16,6 +16,14 @@ from agents.explorer_v2.dom_probes import (
     build_occluded_click_fallback_js,
     build_scroll_js,
 )
+from agents.explorer_v2.stage1_hygiene import (
+    build_custom_popover_select_js,
+    build_region_aware_rendered_js,
+    extract_http_status,
+    extract_page_title,
+    is_fatal_landing_error,
+    strip_pua_icons,
+)
 from utils.ax_snapshot_engine import diff_snapshots
 
 INTERACTIVE_ROLES = frozenset({
@@ -32,6 +40,8 @@ INTERACTIVE_ROLES = frozenset({
     "switch",
     "tab",
     "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
     "option",
 })
 
@@ -437,6 +447,8 @@ class ObservedState:
     select_options: dict[str, Any] = field(default_factory=dict)
     control_states: list[dict[str, Any]] = field(default_factory=list)
     portal_containers: list[dict[str, Any]] = field(default_factory=list)
+    http_status: Optional[int] = None
+    page_title: str = ""
 
 
 class LosslessPerception:
@@ -489,15 +501,10 @@ class LosslessPerception:
         return int((asyncio.get_running_loop().time() - t0) * 1000)
 
     async def capture_rendered_state(self, fallback_url: str) -> str:
-        """Capture bounded rendered page text JSON for downstream IR assertion grounding."""
+        """Capture bounded region-aware rendered page text JSON for downstream IR assertion grounding."""
         if _is_mock_mcp(self.mcp):
             return ""
-        script = (
-            "() => ({"
-            " url: location.href,"
-            " text: (document.body && document.body.innerText ? document.body.innerText : '').trim().slice(0, 12000)"
-            "})"
-        )
+        script = build_region_aware_rendered_js()
         try:
             raw = str(
                 await asyncio.wait_for(
@@ -534,8 +541,7 @@ class LosslessPerception:
         _CONTAINER_ROLES = {"listitem", "row", "article", "region", "group"}
 
         def _clean_text(raw: str) -> str:
-            cleaned = re.sub(r"[\ue000-\uf8ff]+", " ", raw or "")
-            return re.sub(r"\s+", " ", cleaned).strip()
+            return strip_pua_icons(raw or "")
 
         def _container_anchor(node: Any, own_name: str) -> str:
             if own_name and 2 <= len(own_name) <= 80:
@@ -608,13 +614,13 @@ class LosslessPerception:
         ) -> None:
             role = (getattr(node, "role", "") or "").strip().lower()
             attrs = getattr(node, "attributes", None) or {}
-            name = (
+            name = _clean_text(
                 getattr(node, "effective_name", None)
                 or getattr(node, "name", "")
                 or attrs.get("aria-label")
                 or attrs.get("title")
                 or ""
-            ).strip()
+            )
             ref = (getattr(node, "ref", "") or "").strip()
             disabled = bool(getattr(node, "disabled", False))
             raw_url = (getattr(node, "url", None) or "").strip()
@@ -922,7 +928,21 @@ class LosslessPerception:
             snapshot = str(await self.mcp.call_tool("browser_snapshot", {}))
 
         url = extract_page_url(snapshot, fallback_url)
+        http_status = extract_http_status(snapshot)
+        page_title = extract_page_title(snapshot)
         controls = self.parse_controls(snapshot, url)
+
+        # Short-circuit hydration polling immediately on fatal HTTP/browser error landing pages
+        if is_fatal_landing_error(url, http_status, page_title, controls):
+            return ObservedState(
+                url=url,
+                snapshot=snapshot,
+                controls=controls,
+                rendered_text="",
+                dialog_events=dialog_events,
+                http_status=http_status,
+                page_title=page_title,
+            )
 
         # Cold-boot / SPA transition path: run quick settle + poll when 0 interactive controls are mounted
         if not controls and not _is_mock_mcp(self.mcp):
@@ -934,8 +954,10 @@ class LosslessPerception:
                 elapsed += poll_interval
                 snapshot = str(await self.mcp.call_tool("browser_snapshot", {}))
                 url = extract_page_url(snapshot, fallback_url)
+                http_status = extract_http_status(snapshot)
+                page_title = extract_page_title(snapshot)
                 controls = self.parse_controls(snapshot, url)
-                if controls:
+                if controls or is_fatal_landing_error(url, http_status, page_title, controls):
                     break
 
         rendered = await self.capture_rendered_state(url) if include_rendered else ""
@@ -986,6 +1008,8 @@ class LosslessPerception:
             select_options=select_options,
             control_states=control_states,
             portal_containers=portal_containers,
+            http_status=http_status,
+            page_title=page_title,
         )
 
     async def generate_locator(self, target: dict[str, Any]) -> str:
@@ -1008,6 +1032,11 @@ class LosslessPerception:
             if text.startswith("page."):
                 text = text[len("page."):]
             if text.startswith(("getBy", "locator(", "frameLocator(")) and len(text) < 240:
+                # Strip Private-Use-Area icon glyphs from generated locator strings so icon fonts never break locators
+                if re.search(r"[\ue000-\uf8ff]|\\u[eEfF][0-9a-fA-F]{3}", text):
+                    text = re.sub(r"[\ue000-\uf8ff]+|\\u[eEfF][0-9a-fA-F]{3}", "", text)
+                    text = re.sub(r"(['\"])\s+", r"\1", text)
+                    text = re.sub(r",\s*exact:\s*true", "", text)
                 return text
         except Exception:
             pass
@@ -1352,34 +1381,90 @@ class LosslessPerception:
                 },
             )
         elif action == "select":
-            try:
-                await self.mcp.call_tool(
-                    "browser_select_option",
-                    {
-                        "target": target["ref"],
-                        "element": target.get("name", ""),
-                        "values": [option_value],
-                    },
+            t_name_sel = str(target.get("name") or "")
+            t_role_sel = str(target.get("role") or "").strip().lower()
+            sel_opts_map = getattr(before_state, "select_options", None) or {}
+            sel_keys_low = {str(k).strip().lower() for k in sel_opts_map.keys()}
+            is_confirmed_native_select = bool(
+                mock_mode
+                or (
+                    t_role_sel == "combobox"
+                    and (
+                        bool(target.get("options"))
+                        or (t_name_sel.strip().lower() in sel_keys_low)
+                        or (not t_name_sel.strip() and len(sel_keys_low) == 1)
+                    )
                 )
-            except Exception as sel_exc:
-                if mock_mode:
-                    raise sel_exc
-                # Fallback: ARIA combobox / custom dropdown selection
-                sel_raw = await asyncio.wait_for(
+            )
+            if is_confirmed_native_select:
+                try:
+                    await self.mcp.call_tool(
+                        "browser_select_option",
+                        {
+                            "target": target["ref"],
+                            "element": t_name_sel,
+                            "values": [option_value],
+                        },
+                    )
+                except Exception as sel_exc:
+                    if mock_mode:
+                        raise sel_exc
+                    # Fallback: ARIA combobox / custom dropdown selection
+                    sel_raw = await asyncio.wait_for(
+                        self.mcp.call_tool(
+                            "browser_evaluate",
+                            {"function": build_aria_select_js(t_name_sel, option_value)},
+                        ),
+                        timeout=5.0,
+                    )
+                    sel_res = _extract_json_from_mcp_result(sel_raw) or {}
+                    if not sel_res.get("ok"):
+                        avail = sel_res.get("available_options")
+                        if avail:
+                            raise RuntimeError(
+                                f"{sel_exc} | Available dropdown options: {', '.join(str(x) for x in avail[:8])}"
+                            ) from sel_exc
+                        raise sel_exc
+            else:
+                # Non-<select> custom ARIA popover/dropdown: click trigger -> wait for overlay -> click matching item
+                click_err = ""
+                if target.get("ref"):
+                    try:
+                        await self.mcp.call_tool(
+                            "browser_click",
+                            {"target": target["ref"], "element": t_name_sel},
+                        )
+                    except Exception as click_exc:
+                        click_err = str(click_exc)
+                    await self.settle(max_settle_checks=1)
+                pop_raw = await asyncio.wait_for(
                     self.mcp.call_tool(
                         "browser_evaluate",
-                        {"function": build_aria_select_js(str(target.get("name") or ""), option_value)},
+                        {"function": build_custom_popover_select_js(t_name_sel, option_value)},
                     ),
                     timeout=5.0,
                 )
-                sel_res = _extract_json_from_mcp_result(sel_raw) or {}
-                if not sel_res.get("ok"):
-                    avail = sel_res.get("available_options")
-                    if avail:
+                pop_res = _extract_json_from_mcp_result(pop_raw) or {}
+                if not pop_res.get("ok"):
+                    # Secondary attempt via build_aria_select_js for native <select> missed by label matching
+                    sel_raw = await asyncio.wait_for(
+                        self.mcp.call_tool(
+                            "browser_evaluate",
+                            {"function": build_aria_select_js(t_name_sel, option_value)},
+                        ),
+                        timeout=5.0,
+                    )
+                    sel_res = _extract_json_from_mcp_result(sel_raw) or {}
+                    if not sel_res.get("ok"):
+                        avail = pop_res.get("available_options") or sel_res.get("available_options")
+                        reason = pop_res.get("reason") or sel_res.get("reason") or "custom_popover_select_failed"
+                        if avail:
+                            raise RuntimeError(
+                                f"Custom ARIA popover selection failed ({reason}) for '{t_name_sel}'='{option_value}' | Available options: {', '.join(str(x) for x in avail[:8])}"
+                            )
                         raise RuntimeError(
-                            f"{sel_exc} | Available dropdown options: {', '.join(str(x) for x in avail[:8])}"
-                        ) from sel_exc
-                    raise sel_exc
+                            f"Custom ARIA popover selection failed ({reason}) for '{t_name_sel}'='{option_value}'"
+                        )
 
         await asyncio.sleep(0.25)
         after_state = await self.observe(current_url, include_rendered=True)

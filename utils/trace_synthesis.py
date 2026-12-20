@@ -3,6 +3,7 @@ import json
 import re
 from collections import Counter
 
+from agents.explorer_v2.stage1_hygiene import compact_ax_lines, strip_pua_icons
 from schemas import WorkflowActionObservation
 from schemas.test_plan_ir import TraceStep
 
@@ -35,7 +36,7 @@ class CompactionOverflowError(ValueError):
 
 
 def _strip_pua_icons(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[\ue000-\uf8ff]", " ", text or "")).strip()
+    return strip_pua_icons(text)
 
 
 def _ax_node_candidate_names(node) -> set[str]:
@@ -74,7 +75,8 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
         return result
 
     def semantic(node):
-        name = node.name or node.inline_text or node.value
+        raw_name = node.name or node.inline_text or node.value
+        name = strip_pua_icons(raw_name) if isinstance(raw_name, str) else raw_name
         if not name:
             return None
         row = {"role": node.role, "name": name}
@@ -83,13 +85,20 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
             if value is not None:
                 row[key] = value
         if node.parent and node.parent.name:
-            row["parent"] = {"role": node.parent.role, "name": node.parent.name}
+            row["parent"] = {"role": node.parent.role, "name": strip_pua_icons(node.parent.name)}
         from utils.trace_compiler import find_parent_role, get_unique_anchor_in_container
         parent_container = find_parent_role(node)
         if parent_container:
             anchor = get_unique_anchor_in_container(parent_container, node.effective_name)
             if anchor:
-                row["container"] = {"role": parent_container.role, "anchor": anchor}
+                row["container"] = {"role": parent_container.role, "anchor": strip_pua_icons(anchor)}
+        lm_node = find_parent_role(
+            node,
+            target_roles=('dialog', 'alertdialog', 'main', 'complementary', 'navigation', 'banner', 'contentinfo', 'region'),
+        )
+        if lm_node:
+            lm_name = strip_pua_icons(getattr(lm_node, "effective_name", None) or getattr(lm_node, "name", None) or "")
+            row["landmark"] = {"role": lm_node.role, "name": lm_name}
         return row
 
     def rows(snapshot):
@@ -377,7 +386,56 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 }
             step["semantic_delta"] = sem_delta
             step["rendered_control_delta"] = difference(old.get("controls", []), new.get("controls", []))
-            step["rendered_text_delta"] = difference(old["text"].splitlines(), new["text"].splitlines())
+            r_delta = difference(old["text"].splitlines(), new["text"].splitlines())
+            old_regions = old.get("regions") if isinstance(old.get("regions"), dict) else None
+            new_regions = new.get("regions") if isinstance(new.get("regions"), dict) else None
+            old_blocks = old.get("blocks") if isinstance(old.get("blocks"), list) else []
+            new_blocks = new.get("blocks") if isinstance(new.get("blocks"), list) else []
+            if old_regions is not None or new_regions is not None:
+                or_map = old_regions or {}
+                nr_map = new_regions or {}
+                by_region: dict[str, dict[str, list[str]]] = {}
+                for rk in sorted(set(or_map.keys()) | set(nr_map.keys())):
+                    rd = difference(or_map.get(rk) or [], nr_map.get(rk) or [])
+                    if rd["added"] or rd["removed"]:
+                        by_region[rk] = rd
+                tgt_lm_role = ""
+                if isinstance(target.get("landmark"), dict):
+                    tgt_lm_role = str(target["landmark"].get("role") or "").strip().lower()
+                tgt_name_low = strip_pua_icons(str(target.get("name") or "")).lower()
+                tgt_block_id = ""
+                if not tgt_lm_role and tgt_name_low and (old_blocks or new_blocks):
+                    for blk in (old_blocks + new_blocks):
+                        if not isinstance(blk, dict):
+                            continue
+                        b_lines = blk.get("lines") or []
+                        if any(tgt_name_low in str(bl).lower() for bl in b_lines):
+                            tgt_block_id = str(blk.get("id") or "")
+                            if blk.get("landmark") and blk.get("landmark") != "other":
+                                tgt_lm_role = str(blk.get("landmark"))
+                            break
+                if new.get("active_modal"):
+                    r_delta["active_modal"] = True
+                if by_region:
+                    r_delta["by_region"] = by_region
+                if tgt_lm_role or tgt_block_id:
+                    r_delta["target_region"] = tgt_lm_role or tgt_block_id
+                    # Separate delta lines in the interacted region/block vs unrelated sibling regions
+                    same_lines: set[str] = set()
+                    if tgt_lm_role and tgt_lm_role in nr_map:
+                        same_lines.update(str(x) for x in (nr_map.get(tgt_lm_role) or []))
+                    if tgt_lm_role and tgt_lm_role in or_map:
+                        same_lines.update(str(x) for x in (or_map.get(tgt_lm_role) or []))
+                    if tgt_block_id:
+                        for blk in (old_blocks + new_blocks):
+                            if isinstance(blk, dict) and str(blk.get("id") or "") == tgt_block_id:
+                                same_lines.update(str(x) for x in (blk.get("lines") or []))
+                    if same_lines:
+                        r_delta["same_region_added"] = [ln for ln in r_delta["added"] if ln in same_lines][:10]
+                        r_delta["other_region_added"] = [ln for ln in r_delta["added"] if ln not in same_lines][:10]
+                        r_delta["same_region_removed"] = [ln for ln in r_delta["removed"] if ln in same_lines][:10]
+                        r_delta["other_region_removed"] = [ln for ln in r_delta["removed"] if ln not in same_lines][:10]
+            step["rendered_text_delta"] = r_delta
         if record.dialog_events:
             step["dialog_events"] = [d.model_dump() for d in record.dialog_events]
         if record.before_input_values:
@@ -588,13 +646,17 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
             for act_item in act_list:
                 if not isinstance(act_item, dict):
                     continue
+                tgt_ref = str((act_item.get("target") or {}).get("ref") or "").strip()
+                pres_refs = {tgt_ref} if tgt_ref else None
                 for snap_k in ("before_snapshot", "after_snapshot"):
                     s_val = act_item.get(snap_k)
                     if isinstance(s_val, str) and len(s_val) > 2000:
-                        act_item[snap_k] = (
-                            s_val[:1200]
-                            + "\n... [snapshot compacted for synthesis budget] ...\n"
-                            + s_val[-800:]
+                        act_item[snap_k] = compact_ax_lines(
+                            s_val,
+                            keep_text=True,
+                            max_siblings_per_container=6,
+                            max_chars=2000,
+                            preserve_refs=pres_refs,
                         )
                 for delta_k in ("rendered_text_delta", "rendered_control_delta", "semantic_delta"):
                     d_val = act_item.get(delta_k)
@@ -619,6 +681,10 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 if not isinstance(act_item, dict):
                     continue
                 act_item.pop("network_warnings", None)
+                # Drop raw snapshot strings once structured deltas exist so dense SPAs stay under budget
+                if act_item.get("semantic_delta") or act_item.get("rendered_text_delta"):
+                    act_item.pop("before_snapshot", None)
+                    act_item.pop("after_snapshot", None)
                 t_muts = act_item.get("transient_mutations")
                 if isinstance(t_muts, list):
                     act_item["transient_mutations"] = [
@@ -664,19 +730,58 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 a_by_key = {str(c.get("key") or ""): c for c in a_cs if isinstance(c, dict) and c.get("key")}
                 kept_before: list[dict] = []
                 kept_after: list[dict] = []
+                newly_mounted_default = 0
                 for k, ac in a_by_key.items():
                     bc = b_by_key.get(k)
                     is_tgt = bool(
                         (tgt_name and str(ac.get("accessible_name") or ac.get("name") or "").strip() == tgt_name)
                         and (not tgt_role or str(ac.get("role") or "").strip() == tgt_role)
                     )
-                    changed = bc is None or any(bc.get(sk) != ac.get(sk) for sk in _state_keys)
-                    if changed or is_tgt:
-                        if bc is not None:
+                    if bc is not None:
+                        changed = any(bc.get(sk) != ac.get(sk) for sk in _state_keys)
+                        if changed or is_tgt:
                             kept_before.append(bc)
-                        kept_after.append(ac)
+                            kept_after.append(ac)
+                    else:
+                        has_active_state = bool(
+                            is_tgt
+                            or ac.get("checked") is True
+                            or ac.get("selected") is True
+                            or ac.get("expanded") is True
+                            or ac.get("aria_invalid")
+                            or ac.get("dom_value")
+                            or ac.get("portal_role")
+                        )
+                        if has_active_state:
+                            kept_after.append(ac)
+                        elif newly_mounted_default < 12:
+                            newly_mounted_default += 1
+                            kept_after.append(ac)
                 act_item["before_control_states"] = kept_before
                 act_item["after_control_states"] = kept_after
+                # Deduplicate and bound repetitive live-region transient_mutations per step
+                t_muts = act_item.get("transient_mutations")
+                if isinstance(t_muts, list) and len(t_muts) > 20:
+                    seen_tm: set[tuple[str, str, str]] = set()
+                    priority_tm: list[dict] = []
+                    other_tm: list[dict] = []
+                    for tm in t_muts:
+                        if not isinstance(tm, dict):
+                            continue
+                        tm_role = str(tm.get("role") or "").lower()
+                        tm_kind = str(tm.get("kind") or "")
+                        tm_txt = _cap_str(str(tm.get("text") or ""), 180)
+                        sig = (tm_kind, tm_role, tm_txt)
+                        if sig in seen_tm:
+                            continue
+                        seen_tm.add(sig)
+                        entry = dict(tm)
+                        entry["text"] = tm_txt
+                        if tm_role in ("alert", "alertdialog", "dialog") or tm.get("aria_invalid") or tm.get("aria_errormessage"):
+                            priority_tm.append(entry)
+                        else:
+                            other_tm.append(entry)
+                    act_item["transient_mutations"] = (priority_tm + other_tm)[:20]
 
     final_len = _serialized_len(result)
     if final_len > max_characters:
