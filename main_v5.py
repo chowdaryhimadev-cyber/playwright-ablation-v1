@@ -16,6 +16,7 @@ import hashlib
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -83,6 +84,46 @@ def validate_storage_state_file(path: str | Path) -> Path:
     return p.resolve()
 
 
+def parse_extra_http_headers(raw: str | Path) -> dict[str, str]:
+    """Parse extra HTTP headers from an inline JSON object string or UTF-8 JSON file path."""
+    if not isinstance(raw, (str, Path)):
+        raise ValueError("extra_http_headers must be a JSON object string or file path")
+    s = str(raw).strip()
+    if not s:
+        raise ValueError("extra_http_headers must not be empty")
+    if s.startswith(("{", "[", '"')):
+        try:
+            data = json.loads(s)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in --extra-http-headers: {exc}") from exc
+    else:
+        p = Path(s)
+        if p.exists() and p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Invalid UTF-8 JSON in --extra-http-headers file {p}: {exc}") from exc
+        else:
+            try:
+                data = json.loads(s)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"--extra-http-headers is neither a valid JSON object nor an existing file: {s}"
+                ) from exc
+    if not isinstance(data, dict):
+        raise ValueError("extra_http_headers must be a JSON object mapping header names to string values")
+    cleaned: dict[str, str] = {}
+    for k, v in data.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise ValueError("extra_http_headers keys and values must all be strings")
+        if not k.strip():
+            raise ValueError("extra_http_headers header names must not be empty")
+        if any(ch in k or ch in v for ch in ("\r", "\n", "\x00")):
+            raise ValueError("CR/LF/NUL characters are not allowed in extra_http_headers")
+        cleaned[k] = v
+    return cleaned
+
+
 class PipelineOrchestratorV5:
     """
     Deterministic file-based pipeline controller managing lifecycle transitions
@@ -119,6 +160,7 @@ class PipelineOrchestratorV5:
         max_wall_seconds: Optional[float] = None,
         max_llm_tokens: Optional[int] = None,
         min_mutation_score: Optional[float] = None,
+        extra_http_headers: Optional[dict[str, str]] = None,
     ):
         if (prd_path is None) == (workflow is None):
             raise ValueError('Provide exactly one PRD path or workflow')
@@ -137,6 +179,21 @@ class PipelineOrchestratorV5:
         self.storage_state_path: Optional[Path] = (
             validate_storage_state_file(storage_state_path) if storage_state_path is not None else None
         )
+        self.extra_http_headers: Optional[dict[str, str]] = None
+        if extra_http_headers is not None:
+            if isinstance(extra_http_headers, (str, Path)):
+                self.extra_http_headers = parse_extra_http_headers(extra_http_headers)
+            elif isinstance(extra_http_headers, dict):
+                cleaned_hdrs: dict[str, str] = {}
+                for hk, hv in extra_http_headers.items():
+                    if not isinstance(hk, str) or not isinstance(hv, str) or not hk.strip():
+                        raise ValueError("extra_http_headers keys and values must be non-empty strings")
+                    if any(ch in hk or ch in hv for ch in ("\r", "\n", "\x00")):
+                        raise ValueError("CR/LF/NUL characters are not allowed in extra_http_headers")
+                    cleaned_hdrs[hk] = hv
+                self.extra_http_headers = cleaned_hdrs
+            else:
+                raise ValueError("extra_http_headers must be a dict[str, str]")
         self.run_id_prefix = run_id_prefix or f"ablation-{int(time.time() * 1000)}-{uuid4().hex[:4]}"
         self.setup_cmd = setup_cmd
         self.teardown_cmd = teardown_cmd
@@ -202,6 +259,16 @@ class PipelineOrchestratorV5:
         if not url.startswith("http://") and not url.startswith("https://"):
             url = f"https://{url}"
         return url.rstrip("/")
+    def _effective_storage_state_path(self) -> Optional[Path]:
+        if not getattr(self, "use_auth", False):
+            return None
+        ss_path = getattr(self, "storage_state_path", None)
+        auth_file = getattr(self, "auth_file", None)
+        if ss_path is not None:
+            return auth_file if (auth_file is not None and auth_file.is_file()) else ss_path
+        if auth_file is not None and auth_file.is_file() and auth_file.stat().st_size > 2:
+            return auth_file
+        return None
     def _register_signals(self):
         def _handle(sig, frame):
             log.warning("signal_received", signal=sig)
@@ -254,14 +321,15 @@ class PipelineOrchestratorV5:
                 return True
             else:
                 log.warning("auth_preflight_cached_session_invalid", path=str(self.auth_file))
-        email = os.getenv("TEST_EMAIL")
+        email = os.getenv("TEST_EMAIL") or os.getenv("TEST_USERNAME")
         password = os.getenv("TEST_PASSWORD")
         if not email or not password:
             try:
                 from playwright.async_api import async_playwright
                 async with async_playwright() as p:
                     b = await p.chromium.launch(headless=self.headless)
-                    ctx = await b.new_context()
+                    ctx_kwargs = {"extra_http_headers": self.extra_http_headers} if getattr(self, "extra_http_headers", None) else {}
+                    ctx = await b.new_context(**ctx_kwargs)
                     pg = await ctx.new_page()
                     resp = await pg.goto(self.base_url, timeout=15000)
                     has_pw = await pg.locator('input[type="password"]').first.is_visible(timeout=3000)
@@ -290,6 +358,8 @@ class PipelineOrchestratorV5:
         cmd = ["npx.cmd" if sys.platform == "win32" else "npx", "playwright", "test", "--config=playwright.config.ts", "--project=setup"]
         env = subprocess_environment()
         env["AUTH_STATE_PATH"] = str(self.auth_file.resolve())
+        if getattr(self, "extra_http_headers", None):
+            env["EXTRA_HTTP_HEADERS"] = json.dumps(self.extra_http_headers)
         try:
             from engine.managed_process import run_managed
             returncode, _ = await run_managed(cmd, env=env, timeout=90)
@@ -302,7 +372,13 @@ class PipelineOrchestratorV5:
         # 4. Fallback: MCP Bridge dynamic force_login
         try:
             from agents.mcp_bridge import PlaywrightMCPBridge
-            bridge = PlaywrightMCPBridge(base_url=self.base_url, use_auth=False, headless=self.headless)
+            bridge = PlaywrightMCPBridge(
+                base_url=self.base_url,
+                auth_path=self.auth_file,
+                use_auth=False,
+                headless=self.headless,
+                extra_http_headers=getattr(self, "extra_http_headers", None),
+            )
             try:
                 await bridge.connect()
                 await bridge.force_login(self.base_url)
@@ -473,11 +549,13 @@ class PipelineOrchestratorV5:
                     contract.save()
                 return
             async with sem:
+                eff_ss = self._effective_storage_state_path()
                 explorer = FlowExplorer(
                     self.base_url,
                     use_auth=self.use_auth,
                     headless=self.headless,
-                    storage_state_path=str(self.auth_file) if self.storage_state_path else None,
+                    storage_state_path=str(eff_ss) if eff_ss is not None else None,
+                    extra_http_headers=getattr(self, "extra_http_headers", None),
                 )
                 try:
                     result = await asyncio.wait_for(
@@ -486,6 +564,9 @@ class PipelineOrchestratorV5:
                          else explorer.explore(module, "\n".join(contract.steps))),
                         timeout=TIMEOUT_EXPLORER,
                     )
+                    if self.use_auth and not self.auth_file.exists() and self.auth_seed.is_file():
+                        self.auth_file.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(self.auth_seed, self.auth_file)
                     contract.target_url        = self.base_url
                     contract.stable_locators   = result.get("stable_locators", [])
                     contract.moderate_locators = result.get("moderate_locators", [])
@@ -941,21 +1022,31 @@ class PipelineOrchestratorV5:
                 if check.check_id not in self.required_cleanup_checks:
                     self.required_cleanup_checks.append(check.check_id)
             from validators.action_ablation import run_lifecycle_hook
+            eff_ss = self._effective_storage_state_path()
             _baseline_run_id = f"{self.run_id_prefix}-baseline"
             _prev_run_id_env = os.environ.get("ABLATION_RUN_ID")
             _prev_ss_env = os.environ.get("PLAYWRIGHT_STORAGE_STATE")
             os.environ["ABLATION_RUN_ID"] = _baseline_run_id
-            if self.storage_state_path is not None:
-                os.environ["PLAYWRIGHT_STORAGE_STATE"] = str(self.storage_state_path)
+            if eff_ss is not None:
+                os.environ["PLAYWRIGHT_STORAGE_STATE"] = str(eff_ss)
             _baseline_t0 = time.monotonic()
             try:
                 if self.setup_cmd:
                     _setup_proc = run_lifecycle_hook(self.setup_cmd, env=os.environ.copy(), cwd=Path.cwd())
                     if _setup_proc.returncode != 0:
                         raise RuntimeError(f"setup_cmd failed before baseline ({_setup_proc.returncode}): {_setup_proc.stderr}")
-                results = await execute_suite(specs, suite, self.run_id, self.run_artifacts,
-                                              self.base_url, self.use_auth, self.headless,
-                                              cleanup_fixtures=cleanup_fixtures)
+                results = await execute_suite(
+                    specs,
+                    suite,
+                    self.run_id,
+                    self.run_artifacts,
+                    self.base_url,
+                    self.use_auth,
+                    self.headless,
+                    cleanup_fixtures=cleanup_fixtures,
+                    storage_state_path=eff_ss,
+                    extra_http_headers=getattr(self, "extra_http_headers", None),
+                )
             finally:
                 _baseline_elapsed_ms = max(100.0, (time.monotonic() - _baseline_t0) * 1000.0)
                 _baseline_step_ms = _baseline_elapsed_ms / max(1, len(specs) * 3)
@@ -994,17 +1085,23 @@ class PipelineOrchestratorV5:
                         self._ablation_reports = {}
                     try:
                         from validators.action_ablation import run_action_ablation
+                        from validators.run_budget import evaluate_mutation_score_threshold
+                        from validators.report_exporters import write_ci_reports
+
                         spec_f = getattr(getattr(contract, "generated_files", None), "spec_file", None)
                         pom_f = getattr(getattr(contract, "generated_files", None), "pom_file", None)
                         if spec_f and Path(spec_f).exists():
                             _spec_p = Path(spec_f)
+                            _pom_p = Path(pom_f) if pom_f and Path(pom_f).exists() else None
                             _cand_ir = _spec_p.parent.parent / "ir" / f"{_spec_p.name.removesuffix('.spec.ts')}.test_plan_ir.json"
+                            _ab_env_extra = {"BASE_URL": self.base_url, "PLAYWRIGHT_BASE_URL": self.base_url}
                             ab_res = run_action_ablation(
                                 _spec_p,
-                                Path(pom_f) if pom_f and Path(pom_f).exists() else None,
+                                _pom_p,
                                 normal_passed=True,
+                                env_extra=_ab_env_extra,
                                 ir_path=_cand_ir if _cand_ir.exists() else None,
-                                storage_state_path=self.storage_state_path,
+                                storage_state_path=eff_ss,
                                 run_id_prefix=self.run_id_prefix,
                                 setup_cmd=self.setup_cmd,
                                 teardown_cmd=self.teardown_cmd,
@@ -1014,16 +1111,45 @@ class PipelineOrchestratorV5:
                                 serialize_hooks=self.serialize_hooks,
                                 budget_tracker=self.budget_tracker,
                                 baseline_step_ms=_baseline_step_ms,
+                                baseline_total_ms=_baseline_elapsed_ms,
+                                extra_http_headers=getattr(self, "extra_http_headers", None),
                             )
                             if self.pr_diff_filter_result is not None:
                                 ab_res["pr_diff_filter"] = self.pr_diff_filter_result
-                            from validators.run_budget import evaluate_mutation_score_threshold
                             _thresh = evaluate_mutation_score_threshold(ab_res.get("mutation_score"), self.min_mutation_score)
                             ab_res["mutation_score_threshold"] = _thresh
                             if _thresh["enforced"] and not _thresh["passed"]:
                                 ab_res["verdict"] = "SURVIVED"
+
+                            pre_hardening_score = ab_res.get("mutation_score")
+                            ab_res["pre_hardening_score"] = pre_hardening_score
+                            ab_res["post_hardening_score"] = ab_res.get("mutation_score")
+                            ab_res.setdefault("hardening_attempts", 0)
+                            ab_res.setdefault("baseline_verified_consecutive_passes", 1)
+
+                            needs_hardening = (
+                                ab_res.get("verdict") == "SURVIVED"
+                                or int(ab_res.get("survived_count") or 0) > 0
+                            ) and ab_res.get("verdict") != "APP_REGRESSION"
+                            if needs_hardening:
+                                ab_res, result = await self._run_closed_loop_ablation_hardening(
+                                    suite=suite,
+                                    check_id=check_id,
+                                    contract=contract,
+                                    result=result,
+                                    spec_p=_spec_p,
+                                    pom_p=_pom_p,
+                                    ir_path=_cand_ir,
+                                    ab_res=ab_res,
+                                    pre_hardening_score=pre_hardening_score,
+                                    baseline_step_ms=_baseline_step_ms,
+                                    baseline_elapsed_ms=_baseline_elapsed_ms,
+                                    cleanup_fixtures=cleanup_fixtures,
+                                    eff_ss=eff_ss,
+                                    plan=plan,
+                                )
+
                             try:
-                                from validators.report_exporters import write_ci_reports
                                 write_ci_reports(
                                     ab_res,
                                     report_md=self.report_md,
@@ -1053,11 +1179,336 @@ class PipelineOrchestratorV5:
                                 contract.save()
                             except Exception as ab_io_err:
                                 log.warning("ablation_report_write_error", check_id=check_id, error=str(ab_io_err))
-                            log.info("action_ablation_result", check_id=check_id, verdict=ab_res["verdict"], ablated_count=len(ab_res["ablated_lines"]), ablation_mode=ab_res.get("ablation_mode"), ablation_engine=ab_res.get("ablation_engine"))
+                            log.info(
+                                "action_ablation_result",
+                                check_id=check_id,
+                                verdict=ab_res["verdict"],
+                                ablated_count=len(ab_res.get("ablated_lines") or []),
+                                ablation_mode=ab_res.get("ablation_mode"),
+                                ablation_engine=ab_res.get("ablation_engine"),
+                                pre_hardening_score=ab_res.get("pre_hardening_score"),
+                                post_hardening_score=ab_res.get("post_hardening_score"),
+                                hardening_attempts=ab_res.get("hardening_attempts"),
+                            )
                     except Exception as ab_err:
                         self._ablation_verdicts[(suite, check_id)] = "ERROR"
                         log.warning("action_ablation_error", check_id=check_id, error=str(ab_err))
         log.info("phase_done", phase="AUDITOR", evidence_root=str(self.run_artifacts))
+
+    async def _run_closed_loop_ablation_hardening(
+        self,
+        *,
+        suite: str,
+        check_id: str,
+        contract: Any,
+        result: Any,
+        spec_p: Path,
+        pom_p: Optional[Path],
+        ir_path: Path,
+        ab_res: dict,
+        pre_hardening_score: Any,
+        baseline_step_ms: float,
+        baseline_elapsed_ms: float,
+        cleanup_fixtures: dict,
+        eff_ss: Optional[Path],
+        plan: Any,
+    ) -> tuple[dict, Any]:
+        """Run bounded (max 2 attempts) closed-loop hardening with AST gate + 2x consecutive baseline verification."""
+        from agents.surgeon_unified import run_ast_validator_async
+        from engine.pipeline_context import PipelineContext
+        from engine.playwright_runner import execute_suite
+        from utils.ablation_hardener import classify_ablation_survivor
+        from utils.ir_compiler import compile_trace_to_test_plan_ir, emit_test_plan_to_files
+        from utils.naming import get_pom_class_name, get_pom_path
+        from utils.trace_synthesis import CompactionOverflowError, compact_workflow_trace
+        from validators.action_ablation import run_action_ablation, run_lifecycle_hook
+        from validators.report_exporters import write_ci_reports
+        from validators.run_budget import evaluate_mutation_score_threshold
+
+        observations = (contract.dom_observation or {}).get("workflow_observations", {})
+        if not observations:
+            return ab_res, result
+
+        try:
+            compact_trace = compact_workflow_trace(observations)
+        except CompactionOverflowError as ov_err:
+            log.warning(
+                "compaction_overflow_detected",
+                module=check_id,
+                recommended_scope=ov_err.recommended_scope,
+                current_chars=ov_err.current_chars,
+                max_characters=ov_err.max_characters,
+                protected_breakdown=ov_err.protected_breakdown,
+            )
+            if not hasattr(self, "_compaction_overflow_records"):
+                self._compaction_overflow_records = {}
+            self._compaction_overflow_records[check_id] = {
+                "failure_class": "COMPACTION_OVERFLOW",
+                "recommended_scope": ov_err.recommended_scope,
+                "current_chars": ov_err.current_chars,
+                "max_characters": ov_err.max_characters,
+                "protected_breakdown": ov_err.protected_breakdown,
+                "step_index": ov_err.step_index,
+            }
+            ab_res["verdict"] = "ERROR"
+            return ab_res, result
+        except Exception as comp_err:
+            log.warning("hardening_trace_compaction_failed", module=check_id, error=str(comp_err))
+            return ab_res, result
+
+        target_pom_p = pom_p if pom_p is not None else get_pom_path(check_id)
+        _snaps = observations.get("snapshots") or []
+        _acts = observations.get("actions") or []
+        _init_snap = (
+            observations.get("initial_snapshot")
+            or (_snaps[0] if isinstance(_snaps, list) and _snaps else "")
+            or (_acts[0].get("before_snapshot") if isinstance(_acts, list) and _acts and isinstance(_acts[0], dict) else "")
+        )
+        _final_snap = (
+            (_snaps[-1] if isinstance(_snaps, list) and _snaps else "")
+            or (_acts[-1].get("after_snapshot") if isinstance(_acts, list) and _acts and isinstance(_acts[-1], dict) else "")
+        )
+
+        req_id = "FR-1"
+        req_desc = f"Workflow execution for {check_id}"
+        p_ctx = PipelineContext.load(check_id)
+        workflow_outcomes = (observations.get("outcome_tracker") or {}).get("outcomes") or []
+        if p_ctx is not None:
+            try:
+                recs = p_ctx.requirement_records()
+                if recs and isinstance(recs[0], dict):
+                    r0 = recs[0]
+                    req_id = r0.get("req_id") or r0.get("id") or "FR-1"
+                    req_desc = r0.get("description") or r0.get("feature_name") or req_desc
+                if not workflow_outcomes:
+                    workflow_outcomes = [
+                        {
+                            "outcome_id": r.get("req_id") or f"O{i + 1}",
+                            "requested": r.get("description") or r.get("feature_name") or "",
+                        }
+                        for i, r in enumerate(recs)
+                        if isinstance(r, dict)
+                    ]
+            except Exception:
+                pass
+        test_title = f"{req_id}: {req_desc[:100]}"
+        class_name = get_pom_class_name(check_id)
+        _ab_env_extra = {"BASE_URL": self.base_url, "PLAYWRIGHT_BASE_URL": self.base_url}
+
+        for attempt in (1, 2):
+            hardening_ctx = classify_ablation_survivor(
+                ab_res,
+                initial_snapshot=str(_init_snap or ""),
+                final_snapshot=str(_final_snap or ""),
+                attempt=attempt,
+                max_attempts=2,
+                normal_observation={
+                    "url": observations.get("final_url") or "",
+                    "aria_snapshot": str(_final_snap or ""),
+                    "input_states": observations.get("live_input_values") or {},
+                },
+                compact_trace=compact_trace,
+                survived_mutations=ab_res.get("survived_mutations"),
+            )
+            if not hardening_ctx.can_harden:
+                break
+
+            pom_backup = target_pom_p.read_bytes() if target_pom_p.exists() else None
+            spec_backup = spec_p.read_bytes() if spec_p.exists() else None
+            ir_backup = ir_path.read_bytes() if ir_path.exists() else None
+
+            def _restore_backups() -> None:
+                if pom_backup is not None:
+                    target_pom_p.write_bytes(pom_backup)
+                if spec_backup is not None:
+                    spec_p.write_bytes(spec_backup)
+                if ir_backup is not None:
+                    ir_path.write_bytes(ir_backup)
+                elif ir_path.exists():
+                    ir_path.unlink(missing_ok=True)
+
+            try:
+                ir = compile_trace_to_test_plan_ir(
+                    module_name=check_id,
+                    class_name=class_name,
+                    test_title=test_title,
+                    compact_trace=compact_trace,
+                    workflow_outcomes=workflow_outcomes,
+                    base_url=self.base_url,
+                    ablation_feedback=hardening_ctx,
+                    storage_state_path=str(eff_ss) if eff_ss is not None else None,
+                    extra_http_headers=getattr(self, "extra_http_headers", None) or {},
+                )
+                emit_test_plan_to_files(ir, str(target_pom_p), str(spec_p))
+                try:
+                    from utils.failure_observation_codegen import bind_failure_observation
+                    raw_spec_txt = spec_p.read_text(encoding="utf-8")
+                    if "./_qa/failure_observation" not in raw_spec_txt:
+                        bound_spec_txt = bind_failure_observation(raw_spec_txt, spec_p.parent)
+                        spec_p.write_text(bound_spec_txt, encoding="utf-8")
+                except Exception as _bind_err:
+                    log.debug("hardening_failure_observation_bind_skipped", module=check_id, error=str(_bind_err))
+                ir_path.parent.mkdir(parents=True, exist_ok=True)
+                ir_path.write_text(ir.model_dump_json(indent=2), encoding="utf-8")
+            except Exception as compile_err:
+                _restore_backups()
+                log.error("hardening_recompile_failed", module=check_id, attempt=attempt, error=str(compile_err))
+                ab_res["verdict"] = "ERROR"
+                ab_res["hardening_attempts"] = attempt
+                ab_res["baseline_verified_consecutive_passes"] = 0
+                break
+
+            ast_extra_env = {}
+            if compact_trace.get("non_visible_targets"):
+                ast_extra_env["QA_NON_VISIBLE_TARGETS"] = json.dumps(compact_trace["non_visible_targets"])
+            if compact_trace.get("duplicate_roles"):
+                ast_extra_env["QA_DUPLICATE_ROLES"] = json.dumps(compact_trace["duplicate_roles"])
+            ast_code, ast_output = await run_ast_validator_async(target_pom_p, spec_p, extra_env=ast_extra_env or None)
+            if ast_code != 0:
+                _restore_backups()
+                log.error("hardening_ast_validation_failed", module=check_id, attempt=attempt, error=ast_output[:500])
+                ab_res["verdict"] = "ERROR"
+                ab_res["hardening_attempts"] = attempt
+                ab_res["baseline_verified_consecutive_passes"] = 0
+                break
+
+            consecutive_passes = 0
+            pass_2_res = None
+            pass_failed = False
+            single_cleanup = {check_id: list(cleanup_fixtures.get(check_id, []))}
+            for pass_num in (1, 2):
+                _prev_run_id_env = os.environ.get("ABLATION_RUN_ID")
+                _prev_ss_env = os.environ.get("PLAYWRIGHT_STORAGE_STATE")
+                os.environ["ABLATION_RUN_ID"] = f"{self.run_id_prefix}-hardened-a{attempt}-b{pass_num}"
+                if eff_ss is not None:
+                    os.environ["PLAYWRIGHT_STORAGE_STATE"] = str(eff_ss)
+                pass_res_map = {}
+                setup_failed = False
+                try:
+                    if self.setup_cmd:
+                        _setup_proc = run_lifecycle_hook(self.setup_cmd, env=os.environ.copy(), cwd=Path.cwd())
+                        if _setup_proc.returncode != 0:
+                            setup_failed = True
+                            log.warning("hardening_setup_cmd_failed", module=check_id, attempt=attempt, pass_num=pass_num, code=_setup_proc.returncode)
+                    if not setup_failed:
+                        pass_res_map = await execute_suite(
+                            {check_id: spec_p},
+                            suite,
+                            self.run_id,
+                            self.run_artifacts,
+                            self.base_url,
+                            self.use_auth,
+                            self.headless,
+                            cleanup_fixtures=single_cleanup,
+                            storage_state_path=eff_ss,
+                            extra_http_headers=getattr(self, "extra_http_headers", None),
+                        )
+                finally:
+                    if self.teardown_cmd:
+                        try:
+                            run_lifecycle_hook(self.teardown_cmd, env=os.environ.copy(), cwd=Path.cwd())
+                        except Exception as _td_err:
+                            log.warning("hardening_teardown_failed", module=check_id, error=str(_td_err))
+                    if _prev_run_id_env is None:
+                        os.environ.pop("ABLATION_RUN_ID", None)
+                    else:
+                        os.environ["ABLATION_RUN_ID"] = _prev_run_id_env
+                    if _prev_ss_env is None:
+                        os.environ.pop("PLAYWRIGHT_STORAGE_STATE", None)
+                    else:
+                        os.environ["PLAYWRIGHT_STORAGE_STATE"] = _prev_ss_env
+
+                p_res = pass_res_map.get(check_id) if not setup_failed else None
+                pass_ok = bool(
+                    p_res is not None
+                    and p_res.passed
+                    and p_res.fail_count == 0
+                    and not p_res.runner_error
+                    and p_res.assertions_executed > 0
+                )
+                if not pass_ok:
+                    pass_failed = True
+                    break
+                consecutive_passes += 1
+                if pass_num == 2:
+                    pass_2_res = p_res
+
+            if pass_failed or consecutive_passes < 2 or pass_2_res is None:
+                _restore_backups()
+                log.warning(
+                    "hardening_baseline_verification_failed",
+                    module=check_id,
+                    attempt=attempt,
+                    consecutive_passes=consecutive_passes,
+                )
+                ab_res["hardening_attempts"] = attempt
+                ab_res["baseline_verified_consecutive_passes"] = consecutive_passes
+                break
+
+            # Sync contract and execution evidence from the 2nd consecutive clean pass
+            contract.ast_validation = AstValidationModel(
+                exit_code=0,
+                passed=True,
+                attempts=attempt,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+            )
+            if contract.generation_binding is not None:
+                contract.generation_binding.pom_sha256 = hashlib.sha256(target_pom_p.read_bytes()).hexdigest()
+                contract.generation_binding.spec_sha256 = hashlib.sha256(spec_p.read_bytes()).hexdigest()
+            contract.test_results = pass_2_res
+            contract.status = LifecycleStatus.PASSED
+            contract.execute.status = "complete"
+            result = pass_2_res
+            self._executed_results[(suite, check_id)] = pass_2_res.model_copy(deep=True)
+            if getattr(pass_2_res, "cleanup_evidence_path", None):
+                self._cleanup_plans[suite] = (plan, Path(pass_2_res.cleanup_evidence_path))
+            contract.save()
+
+            new_ab_res = run_action_ablation(
+                spec_p,
+                target_pom_p if target_pom_p.exists() else None,
+                normal_passed=True,
+                env_extra=_ab_env_extra,
+                ir_path=ir_path if ir_path.exists() else None,
+                storage_state_path=eff_ss,
+                run_id_prefix=f"{self.run_id_prefix}-h{attempt}",
+                setup_cmd=self.setup_cmd,
+                teardown_cmd=self.teardown_cmd,
+                ablation_mode=self.ablation_mode,
+                max_mutations=self.max_mutations,
+                ablation_workers=self.ablation_workers,
+                serialize_hooks=self.serialize_hooks,
+                budget_tracker=self.budget_tracker,
+                baseline_step_ms=baseline_step_ms,
+                baseline_total_ms=baseline_elapsed_ms,
+                extra_http_headers=getattr(self, "extra_http_headers", None),
+            )
+            if self.pr_diff_filter_result is not None:
+                new_ab_res["pr_diff_filter"] = self.pr_diff_filter_result
+            _thresh = evaluate_mutation_score_threshold(new_ab_res.get("mutation_score"), self.min_mutation_score)
+            new_ab_res["mutation_score_threshold"] = _thresh
+            if _thresh["enforced"] and not _thresh["passed"]:
+                new_ab_res["verdict"] = "SURVIVED"
+            new_ab_res["pre_hardening_score"] = pre_hardening_score
+            new_ab_res["post_hardening_score"] = new_ab_res.get("mutation_score")
+            new_ab_res["hardening_attempts"] = attempt
+            new_ab_res["baseline_verified_consecutive_passes"] = 2
+            ab_res = new_ab_res
+
+            try:
+                write_ci_reports(
+                    ab_res,
+                    report_md=self.report_md,
+                    report_junit=self.report_junit,
+                    report_sarif=self.report_sarif,
+                )
+            except Exception as _rep_err:
+                log.warning("ci_report_export_failed", error=str(_rep_err))
+
+            if ab_res.get("verdict") == "KILLED" and int(ab_res.get("survived_count") or 0) == 0:
+                break
+
+        return ab_res, result
 
     def _check_compiler_trace_divergence(self, suite: str, check_id: str, contract: Any, result: Any) -> None:
         """Structured diagnostic mapping failing Playwright test step back to FlowExplorer trace action."""
@@ -1399,26 +1850,7 @@ class PipelineOrchestratorV5:
                 runtime_passed = bool(runtime and runtime.passed and runtime.fail_count == 0
                                       and runtime.test_count > 0 and runtime.assertions_executed > 0)
                 ablation_verdict = getattr(self, "_ablation_verdicts", {}).get(("core", module))
-                if getattr(self, "verify_ablation", False) and runtime_passed and ablation_verdict == "SURVIVED":
-                    from utils.ablation_hardener import classify_ablation_survivor
-                    _ab_report = getattr(self, "_ablation_reports", {}).get(("core", module), {})
-                    _snaps = observations.get("snapshots") or []
-                    _init_snap = observations.get("initial_snapshot") or (_snaps[0] if isinstance(_snaps, list) and _snaps else "")
-                    _final_snap = _snaps[-1] if isinstance(_snaps, list) and _snaps else ""
-                    hardening_ctx = classify_ablation_survivor(
-                        _ab_report,
-                        initial_snapshot=str(_init_snap or ""),
-                        final_snapshot=str(_final_snap or ""),
-                        attempt=1,
-                        normal_observation={
-                            "url": observations.get("final_url") or "",
-                            "aria_snapshot": str(_final_snap or ""),
-                            "input_states": observations.get("live_input_values") or {},
-                        },
-                    )
-                    if hardening_ctx.can_harden:
-                        ablation_verdict = self._attempt_ablation_hardening(module, contract, hardening_ctx)
-                if getattr(self, "verify_ablation", False) and runtime_passed and ablation_verdict in ("SURVIVED", "ERROR"):
+                if getattr(self, "verify_ablation", False) and runtime_passed and ablation_verdict in ("SURVIVED", "ERROR", "APP_REGRESSION"):
                     return f"Final workflow action ablation failed closed: verdict={ablation_verdict}"
                 coverage = inspect_requirement_coverage(requirements, manifest)
                 outcome_coverage = inspect_outcome_assertion_coverage(
@@ -1431,65 +1863,6 @@ class PipelineOrchestratorV5:
                     return "Final workflow outcome coverage incomplete: " + "; ".join(map(str, problems))
         except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
             return "Final generation qualification unavailable"
-
-    def _attempt_ablation_hardening(self, module: str, contract: Any, hardening_ctx: Any) -> str:
-        """Run a single bounded IR-recompilation + Playwright + Action Ablation hardening pass."""
-        try:
-            from utils.ir_compiler import compile_trace_to_test_plan_ir, emit_test_plan_to_files
-            from utils.trace_synthesis import CompactionOverflowError, compact_workflow_trace
-            from validators.action_ablation import run_action_ablation
-
-            observations = contract.dom_observation.get("workflow_observations", {})
-            try:
-                compact_trace = compact_workflow_trace(observations, module=module)
-            except CompactionOverflowError as ov_err:
-                log.warning(
-                    "compaction_overflow_detected",
-                    module=module,
-                    recommended_scope=ov_err.recommended_scope,
-                    current_chars=ov_err.current_chars,
-                    max_characters=ov_err.max_characters,
-                    protected_breakdown=ov_err.protected_breakdown,
-                )
-                if not hasattr(self, "_compaction_overflow_records"):
-                    self._compaction_overflow_records = {}
-                self._compaction_overflow_records[module] = {
-                    "failure_class": "COMPACTION_OVERFLOW",
-                    "recommended_scope": ov_err.recommended_scope,
-                    "current_chars": ov_err.current_chars,
-                    "max_characters": ov_err.max_characters,
-                    "protected_breakdown": ov_err.protected_breakdown,
-                    "step_index": ov_err.step_index,
-                }
-                return "ERROR"
-            pom_p = Path(contract.generated_files.pom_file)
-            spec_p = Path(contract.generated_files.spec_file)
-            ir_path = spec_p.parent.parent / "ir" / f"{spec_p.name.removesuffix('.spec.ts')}.test_plan_ir.json"
-            class_name = f"{module.capitalize()}Page"
-            ir = compile_trace_to_test_plan_ir(
-                module_name=module,
-                class_name=class_name,
-                test_title=f"Hardened workflow for {module}",
-                compact_trace=compact_trace,
-                workflow_outcomes=(observations.get("outcome_tracker") or {}).get("outcomes", []),
-                base_url=getattr(self, "base_url", "/"),
-                ablation_feedback=hardening_ctx,
-            )
-            emit_test_plan_to_files(ir, pom_p, spec_p)
-            if ir_path.parent.exists():
-                ir_path.write_text(ir.model_dump_json(indent=2), encoding="utf-8")
-            ab_res = run_action_ablation(
-                spec_p,
-                pom_p if pom_p.exists() else None,
-                normal_passed=True,
-                ir_path=ir_path if ir_path.exists() else None,
-            )
-            new_verdict = ab_res.get("verdict", "ERROR")
-            self._ablation_verdicts[("core", module)] = new_verdict
-            self._ablation_reports[("core", module)] = ab_res
-            return new_verdict
-        except Exception:
-            return "ERROR"
         return ""
     @workspace_scoped
     def _evaluate_exit_code(self) -> int:
@@ -1703,6 +2076,7 @@ def main():
     parser.add_argument("--no-auth", action="store_true", default=False, help="Disable authentication requirement")
     parser.add_argument("--use-auth", action="store_true", default=False, help="Explicitly enable authentication requirement")
     parser.add_argument("--storage-state", help="Path to Playwright storageState JSON file for authenticated sessions")
+    parser.add_argument("--extra-http-headers", help="JSON object string or UTF-8 JSON file path of extra HTTP headers")
     parser.add_argument("--run-id-prefix", help="Optional prefix for per-run ABLATION_RUN_ID isolation")
     parser.add_argument("--setup-cmd", help="Optional shell command run before baseline and each ablated run")
     parser.add_argument("--teardown-cmd", help="Optional shell command run after baseline and each ablated run")
@@ -1754,6 +2128,13 @@ def main():
         except ValueError as ss_err:
             print(json.dumps({"error": "INVALID_STORAGE_STATE", "message": str(ss_err)}), file=sys.stderr)
             sys.exit(2)
+    parsed_extra_headers: Optional[dict[str, str]] = None
+    if args.extra_http_headers is not None:
+        try:
+            parsed_extra_headers = parse_extra_http_headers(args.extra_http_headers)
+        except ValueError as hdr_err:
+            print(json.dumps({"error": "INVALID_EXTRA_HTTP_HEADERS", "message": str(hdr_err)}), file=sys.stderr)
+            sys.exit(2)
     use_auth = True if (args.use_auth or validated_storage_state is not None) else (not args.no_auth)
     workflow = args.workflow
     diff_obligations = []
@@ -1795,6 +2176,7 @@ def main():
         max_wall_seconds=args.max_wall_seconds,
         max_llm_tokens=args.max_llm_tokens,
         min_mutation_score=args.min_mutation_score,
+        extra_http_headers=parsed_extra_headers,
     )
     exit_code = asyncio.run(orchestrator.run())
     sys.exit(exit_code)

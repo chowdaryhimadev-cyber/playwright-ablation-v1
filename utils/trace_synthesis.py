@@ -4,6 +4,12 @@ import re
 from collections import Counter
 
 from schemas import WorkflowActionObservation
+from schemas.test_plan_ir import TraceStep
+
+
+def _normalize_trace_step(step: dict) -> dict:
+    """Validate and normalize a compact trace step against the shared TraceStep contract."""
+    return TraceStep.model_validate(step).model_dump(exclude_unset=True, by_alias=True)
 
 
 class CompactionOverflowError(ValueError):
@@ -143,14 +149,25 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 raise ValueError('Reload must bind to the observed document URL')
             before_rows = rows(record.before_snapshot)
             persistence = [row for row in before_rows if row['role'] in ('row', 'cell', 'heading', 'spinbutton')]
-            result['actions'].append({'sequence': record.sequence, 'action': 'reload',
+            reload_entry: dict = {
+                'sequence': record.sequence,
+                'step_index': record.sequence,
+                'action': 'reload',
                 'target': {'role': 'document', 'name': record.before_url},
-                'before_url': record.before_url, 'after_url': record.after_url,
-                'persistence_baseline': persistence[:20]})
+                'before_url': record.before_url,
+                'after_url': record.after_url,
+                'persistence_baseline': persistence[:20],
+            }
+            for _meta_k in ('network_fatal_errors', 'network_warnings', 'same_origin_mutations', 'portal_containers'):
+                _meta_v = getattr(record, _meta_k, None)
+                if _meta_v:
+                    reload_entry[_meta_k] = list(_meta_v)
+            result['actions'].append(_normalize_trace_step(reload_entry))
             continue
         if record.action.action == 'handle_dialog':
             dlg_entry: dict = {
                 'sequence': record.sequence,
+                'step_index': record.sequence,
                 'action': 'handle_dialog',
                 'target': {'role': 'document', 'name': record.before_url},
                 'dialog_action': record.action.dialog_action or 'accept',
@@ -161,7 +178,11 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 dlg_entry['prompt_text'] = record.action.prompt_text
             if record.dialog_events:
                 dlg_entry['dialog_events'] = [d.model_dump() for d in record.dialog_events]
-            result['actions'].append(dlg_entry)
+            for _meta_k in ('network_fatal_errors', 'network_warnings', 'same_origin_mutations', 'portal_containers'):
+                _meta_v = getattr(record, _meta_k, None)
+                if _meta_v:
+                    dlg_entry[_meta_k] = list(_meta_v)
+            result['actions'].append(_normalize_trace_step(dlg_entry))
             continue
         ref_val = str(record.target.get("ref") or "")
         matched = None
@@ -312,7 +333,7 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                     action_role_records.append([br, bn, blm_r, blm_n])
         if action_role_records:
             target["snapshot_role_records"] = action_role_records[:30]
-        step = {"sequence": record.sequence, "action": record.action.action, "target": target,
+        step = {"sequence": record.sequence, "step_index": record.sequence, "action": record.action.action, "target": target,
                 "before_url": record.before_url, "after_url": record.after_url}
         # Deduplicate consecutive identical clicks on toggle or repeating controls
         if step["action"] == "click" and result["actions"]:
@@ -377,7 +398,9 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
             step["network_warnings"] = list(record.network_warnings)
         if getattr(record, "same_origin_mutations", None):
             step["same_origin_mutations"] = list(record.same_origin_mutations)
-        result["actions"].append(step)
+        if getattr(record, "portal_containers", None):
+            step["portal_containers"] = list(record.portal_containers)
+        result["actions"].append(_normalize_trace_step(step))
     # Preserve changes that appeared after the immediate action observation.
     final_rendered_text = ""
     if observations.get("decision_states") and result["actions"]:
@@ -612,7 +635,19 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
     if _serialized_len(result) > max_characters:
         # Stage 5: Adaptive per-step delta compaction — collapse unchanged non-target control entries
         # while keeping every changed control (checked, selected, disabled, expanded, dom_value) and target intact.
-        _state_keys = ("checked", "selected", "disabled", "expanded", "dom_value")
+        _state_keys = (
+            "checked",
+            "selected",
+            "disabled",
+            "expanded",
+            "dom_value",
+            "aria_checked",
+            "aria_selected",
+            "aria_expanded",
+            "aria_pressed",
+            "aria_invalid",
+            "aria_valuetext",
+        )
         act_list = result.get("actions")
         if isinstance(act_list, list):
             for act_item in act_list:
@@ -651,7 +686,7 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
         for act_item in (result.get("actions") or []):
             if not isinstance(act_item, dict):
                 continue
-            seq = act_item.get("sequence")
+            seq = act_item.get("step_index") if act_item.get("step_index") is not None else act_item.get("sequence")
             if isinstance(seq, int):
                 max_step_idx = seq
             breakdown["controls"] += len(json.dumps(act_item.get("before_control_states") or [], ensure_ascii=False))
@@ -676,4 +711,6 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
             protected_breakdown=breakdown,
             recommended_scope=rec_scope,
         )
+    if result.get("actions"):
+        result["actions"] = [_normalize_trace_step(a) for a in result["actions"]]
     return result

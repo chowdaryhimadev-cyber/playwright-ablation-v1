@@ -46,15 +46,15 @@ from schemas import HandoffContract, LifecycleStatus, StageState, WorkflowAction
 log = StructuredLogger("FlowExplorer")
 
 STANDARD_ARIA_ROLES = {
-    "button", "link", "textbox", "searchbox", "checkbox", "radio",
-    "combobox", "menuitem", "tab", "switch", "option", "heading",
+    "button", "link", "textbox", "searchbox", "spinbutton", "checkbox", "radio",
+    "combobox", "listbox", "menuitem", "tab", "switch", "option", "slider", "heading",
     "dialog", "alert", "list", "listitem", "table", "row", "cell",
     "img"
 }
 
 INTERACTIVE_ROLES = {
-    "button", "link", "textbox", "searchbox", "checkbox", "radio",
-    "combobox", "menuitem", "tab", "switch", "option"
+    "button", "link", "textbox", "searchbox", "spinbutton", "checkbox", "radio",
+    "combobox", "listbox", "menuitem", "tab", "switch", "option", "slider"
 }
 
 _HOVER_INTENT_RE = re.compile(
@@ -683,11 +683,19 @@ def save_handoff_contract(module: str, result: dict, base_dir: Optional[Path] = 
 # =============================================================================
 
 class FlowExplorer:
-    def __init__(self, base_url: str, use_auth: bool = True, headless: bool = True, storage_state_path: str | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        use_auth: bool = True,
+        headless: bool = True,
+        storage_state_path: str | None = None,
+        extra_http_headers: dict[str, str] | None = None,
+    ):
         self.base_url = base_url
         self.use_auth = use_auth
         self.headless = headless
         self.storage_state_path = storage_state_path
+        self.extra_http_headers = dict(extra_http_headers) if extra_http_headers else None
         self.history = []
         self.mcp = None
         self.loop_detector = LoopDetector(window_size=10, stall_threshold=3)
@@ -2883,6 +2891,7 @@ Return JSON with:
             use_auth=self.use_auth,
             headless=self.headless,
             storage_state_path=self.storage_state_path,
+            extra_http_headers=self.extra_http_headers,
         )
         try:
             await self.mcp.connect()
@@ -2892,6 +2901,7 @@ Return JSON with:
                     self.mcp,
                     self.base_url,
                     storage_state_path=self.storage_state_path,
+                    extra_http_headers=self.extra_http_headers,
                 ).run(module, intent)
             else:
                 observations = await self._observe_workflow_actions(module, intent, capture_rendered=True,
@@ -2934,7 +2944,14 @@ Return JSON with:
         from agents.mcp_bridge import PlaywrightMCPBridge
 
         start_url = resolve_target_route(self.base_url, module)
-        self.mcp = PlaywrightMCPBridge(base_url=self.base_url, use_auth=self.use_auth, headless=self.headless)
+        self.mcp = PlaywrightMCPBridge(
+            base_url=self.base_url,
+            auth_path=self.storage_state_path,
+            use_auth=self.use_auth,
+            headless=self.headless,
+            storage_state_path=self.storage_state_path,
+            extra_http_headers=self.extra_http_headers,
+        )
 
         # ── Auth-gap retry state ──────────────────────────────────────────────
         # AGENTS.md §4 Rule 5: max retry_count capped at 2
@@ -3190,12 +3207,26 @@ Return JSON with:
                 )
                 # Reconnect MCP to flush stale storage state, then re-auth and reinject
                 await self.mcp.disconnect()
-                self.mcp = PlaywrightMCPBridge(base_url=self.base_url, use_auth=self.use_auth, headless=self.headless)
+                self.mcp = PlaywrightMCPBridge(
+                    base_url=self.base_url,
+                    auth_path=self.storage_state_path,
+                    use_auth=self.use_auth,
+                    headless=self.headless,
+                    storage_state_path=self.storage_state_path,
+                    extra_http_headers=self.extra_http_headers,
+                )
                 await self.mcp.connect()
                 await self.mcp.force_login(start_url)
                 # Reconnect once more so the new auth file is injected at MCP startup
                 await self.mcp.disconnect()
-                self.mcp = PlaywrightMCPBridge(base_url=self.base_url, use_auth=self.use_auth, headless=self.headless)
+                self.mcp = PlaywrightMCPBridge(
+                    base_url=self.base_url,
+                    auth_path=self.storage_state_path,
+                    use_auth=self.use_auth,
+                    headless=self.headless,
+                    storage_state_path=self.storage_state_path,
+                    extra_http_headers=self.extra_http_headers,
+                )
                 await self.mcp.connect()
                 log.info("auth_gap_recovery_reconnected", module=module, attempt=auth_retry_count)
                 # Loop: re-navigate with fresh auth

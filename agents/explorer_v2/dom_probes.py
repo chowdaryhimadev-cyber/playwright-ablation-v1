@@ -115,6 +115,14 @@ DOM_PROBE_JS = r"""
   const getFieldLabel = (el) => {
     const aria = el.getAttribute('aria-label');
     if (aria && aria.trim()) return aria.trim();
+    const lb = (el.getAttribute && el.getAttribute('aria-labelledby') || '').trim();
+    if (lb) {
+      const parts = lb.split(/\s+/).map((id) => {
+        const ref = document.getElementById(id);
+        return ref ? (ref.innerText || ref.textContent || '').trim() : '';
+      }).filter(Boolean);
+      if (parts.length) return parts.join(' ').trim().slice(0, 80);
+    }
     if (el.id) {
       try {
         const assoc = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
@@ -132,6 +140,40 @@ DOM_PROBE_JS = r"""
     return (el.placeholder || el.id || el.name || '').trim();
   };
 
+  const getCustomWidgetLabel = (el, role) => {
+    const aria = el.getAttribute && el.getAttribute('aria-label');
+    if (aria && aria.trim()) return aria.trim().slice(0, 120);
+    const lb = (el.getAttribute && el.getAttribute('aria-labelledby') || '').trim();
+    if (lb) {
+      const parts = lb.split(/\s+/).map((id) => {
+        const ref = document.getElementById(id);
+        return ref ? (ref.innerText || ref.textContent || '').trim() : '';
+      }).filter(Boolean);
+      if (parts.length) return parts.join(' ').trim().slice(0, 120);
+    }
+    if (el.id) {
+      try {
+        const assoc = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        if (assoc) {
+          const lt = (assoc.innerText || assoc.textContent || '').trim();
+          if (lt) return lt.slice(0, 120);
+        }
+      } catch (_) {}
+    }
+    const wrapLabel = el.closest && el.closest('label');
+    if (wrapLabel) {
+      const wt = (wrapLabel.innerText || wrapLabel.textContent || '').trim();
+      if (wt) return wt.slice(0, 120);
+    }
+    const titleAttr = (el.getAttribute && (el.getAttribute('title') || el.getAttribute('placeholder')) || '').trim();
+    if (titleAttr) return titleAttr.slice(0, 120);
+    if (role !== 'listbox' && !el.isContentEditable) {
+      const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (txt) return txt.slice(0, 120);
+    }
+    return (el.id || (el.getAttribute && el.getAttribute('name')) || '').trim().slice(0, 120);
+  };
+
   const getImplicitRole = (el, tag, type) => {
     const explicit = (el.getAttribute && el.getAttribute('role') || '').trim().toLowerCase();
     if (explicit) return explicit;
@@ -141,6 +183,7 @@ DOM_PROBE_JS = r"""
     if (type === 'number') return 'spinbutton';
     if (type === 'search') return 'searchbox';
     if (type === 'range') return 'slider';
+    if (el.isContentEditable || (el.getAttribute && (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === ''))) return 'textbox';
     return 'textbox';
   };
 
@@ -167,16 +210,176 @@ DOM_PROBE_JS = r"""
     return { container_role: cRole, container_name: cName.slice(0, 80) };
   };
 
-  const walk = (root) => {
-    if (!root || !root.querySelectorAll) return;
-    for (const el of root.querySelectorAll('input, textarea, select')) {
-      const tag = (el.tagName || '').toLowerCase();
-      const type = (el.type || '').toLowerCase();
-      if (type === 'hidden' || type === 'submit' || type === 'button') continue;
-      const accName = getFieldLabel(el);
-      const lbl = accName || `${tag}_${idx}`;
-      idx += 1;
-      const key = vals[lbl] === undefined ? lbl : `${lbl}_${idx}`;
+  // Portal container resolution (aria-controls / aria-owns linkage + body-mounted overlay portals)
+  const PORTAL_ROLES = new Set(['dialog', 'alertdialog', 'listbox', 'menu']);
+  const portalMetaByEl = new Map();
+  const portalContainers = [];
+  const seenPortalEls = new Set();
+
+  for (const trig of document.querySelectorAll('[aria-controls], [aria-owns]')) {
+    const rawIds = ((trig.getAttribute('aria-controls') || '') + ' ' + (trig.getAttribute('aria-owns') || '')).trim();
+    if (!rawIds) continue;
+    const trigRole = (trig.getAttribute('role') || '').trim().toLowerCase();
+    const trigName = getCustomWidgetLabel(trig, trigRole) || getFieldLabel(trig) || '';
+    for (const refId of rawIds.split(/\s+/)) {
+      if (!refId) continue;
+      const pEl = document.getElementById(refId);
+      if (!pEl || !isVis(pEl)) continue;
+      const pTag = (pEl.tagName || '').toLowerCase();
+      const rawRole = (pEl.getAttribute('role') || (pTag === 'dialog' ? 'dialog' : '')).trim().toLowerCase();
+      const pRole = PORTAL_ROLES.has(rawRole) ? rawRole : '';
+      if (!portalMetaByEl.has(pEl)) {
+        portalMetaByEl.set(pEl, {
+          role: pRole,
+          triggerKey: trigName,
+          triggerName: trigName,
+        });
+      }
+    }
+  }
+
+  const addPortalContainer = (pEl, triggerName) => {
+    if (!pEl || seenPortalEls.has(pEl) || portalContainers.length >= 10 || !isVis(pEl)) return;
+    const pTag = (pEl.tagName || '').toLowerCase();
+    const rawRole = (pEl.getAttribute('role') || (pTag === 'dialog' ? 'dialog' : '')).trim().toLowerCase();
+    if (!PORTAL_ROLES.has(rawRole)) return;
+    seenPortalEls.add(pEl);
+    let pName = getCustomWidgetLabel(pEl, 'listbox');
+    if (!pName && (rawRole === 'dialog' || rawRole === 'alertdialog')) {
+      const hdr = pEl.querySelector('h1, h2, h3, [role="heading"]');
+      if (hdr) pName = (hdr.innerText || hdr.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    }
+    const itemEls = Array.from(pEl.querySelectorAll('[role="option"], [role="menuitem"], li, button, a')).filter((ch) => isVis(ch));
+    const sampleItems = [];
+    const seenSample = new Set();
+    for (const ch of itemEls) {
+      const txt = (ch.getAttribute('aria-label') || ch.innerText || ch.textContent || '').replace(/\s+/g, ' ').trim();
+      if (txt && !seenSample.has(txt)) {
+        seenSample.add(txt);
+        sampleItems.push(txt.slice(0, 120));
+        if (sampleItems.length >= 12) break;
+      }
+    }
+    portalContainers.push({
+      role: rawRole,
+      name: pName,
+      trigger_name: triggerName || '',
+      item_count: itemEls.length,
+      sample_items: sampleItems,
+    });
+  };
+
+  for (const [pEl, meta] of portalMetaByEl.entries()) {
+    if (meta.role) {
+      addPortalContainer(pEl, meta.triggerName);
+    }
+  }
+
+  for (const pEl of document.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"], dialog[open]')) {
+    if (portalContainers.length >= 10) break;
+    if (!isVis(pEl) || seenPortalEls.has(pEl)) continue;
+    const pTag = (pEl.tagName || '').toLowerCase();
+    const rawRole = (pEl.getAttribute('role') || (pTag === 'dialog' ? 'dialog' : '')).trim().toLowerCase();
+    const cs = window.getComputedStyle(pEl);
+    const isOverlay = rawRole === 'dialog' || rawRole === 'alertdialog' || rawRole === 'menu'
+      || pEl.parentElement === document.body
+      || (cs && (cs.position === 'fixed' || cs.position === 'absolute'))
+      || !(pEl.closest && pEl.closest('main, form'));
+    if (isOverlay) {
+      const linked = portalMetaByEl.get(pEl);
+      addPortalContainer(pEl, linked ? linked.triggerName : '');
+    }
+  }
+
+  const getPortalInfo = (el) => {
+    let cur = el;
+    let portalTriggerKey = '';
+    let portalRole = '';
+    while (cur && cur.nodeType === 1) {
+      const meta = portalMetaByEl.get(cur);
+      if (meta) {
+        if (!portalTriggerKey && meta.triggerKey) portalTriggerKey = meta.triggerKey;
+        if (!portalRole && meta.role) portalRole = meta.role;
+      }
+      const curTag = (cur.tagName || '').toLowerCase();
+      const curRole = (cur.getAttribute && cur.getAttribute('role') || (curTag === 'dialog' ? 'dialog' : '')).trim().toLowerCase();
+      if (!portalRole && PORTAL_ROLES.has(curRole) && (seenPortalEls.has(cur) || curRole === 'dialog' || curRole === 'alertdialog' || curRole === 'menu')) {
+        portalRole = curRole;
+      }
+      if (portalTriggerKey && portalRole) break;
+      cur = cur.parentElement;
+    }
+    return { portal_trigger_key: portalTriggerKey, portal_role: portalRole };
+  };
+
+  const normAriaTri = (raw, allowMixed) => {
+    const v = String(raw || '').trim().toLowerCase();
+    if (v === 'true' || v === 'false') return v;
+    if (allowMixed && v === 'mixed') return v;
+    return '';
+  };
+
+  const seenControls = new Set();
+  const CUSTOM_ARIA_SELECTOR = '[role="combobox"], [role="listbox"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="slider"], [role="spinbutton"], [contenteditable="true"], [contenteditable=""]';
+
+  const recordControl = (el, isNative) => {
+    if (!el || seenControls.has(el)) return;
+    seenControls.add(el);
+    const tag = (el.tagName || '').toLowerCase();
+    const type = (el.type || '').toLowerCase();
+    if (isNative && (type === 'hidden' || type === 'submit' || type === 'button')) return;
+    const vis = isVis(el);
+    if (!isNative && !vis) return;
+
+    const role = getImplicitRole(el, tag, type);
+    const accName = isNative ? getFieldLabel(el) : getCustomWidgetLabel(el, role);
+    const lbl = accName || `${tag}_${idx}`;
+    idx += 1;
+    const key = vals[lbl] === undefined ? lbl : `${lbl}_${idx}`;
+
+    const isCe = Boolean(
+      el.isContentEditable
+      || (el.getAttribute && (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === ''))
+    );
+    const ariaChecked = normAriaTri(el.getAttribute && el.getAttribute('aria-checked'), true);
+    const ariaSelected = normAriaTri(el.getAttribute && el.getAttribute('aria-selected'), false);
+    const ariaExpanded = normAriaTri(el.getAttribute && el.getAttribute('aria-expanded'), false);
+    const ariaPressed = normAriaTri(el.getAttribute && el.getAttribute('aria-pressed'), true);
+    const ariaInvalid = normAriaTri(el.getAttribute && el.getAttribute('aria-invalid'), false);
+
+    let ariaValueText = (el.getAttribute && el.getAttribute('aria-valuetext') || '').trim();
+    if (!ariaValueText && (role === 'slider' || role === 'spinbutton')) {
+      ariaValueText = (
+        (el.getAttribute && el.getAttribute('aria-valuenow'))
+        || (el.value !== undefined && String(el.value || '').trim())
+        || (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+        || ''
+      ).toString().trim();
+    }
+    ariaValueText = ariaValueText.slice(0, 120);
+
+    let domValue = '';
+    if (isNative) {
+      domValue = type === 'password' ? (el.value ? '[FILLED]' : '') : String(el.value || '').slice(0, 200);
+    } else if (isCe) {
+      domValue = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    } else if (role === 'slider' || role === 'spinbutton') {
+      domValue = String((el.value !== undefined && el.value !== '' ? el.value : '') || (el.getAttribute && el.getAttribute('aria-valuenow')) || ariaValueText || '').slice(0, 200);
+    } else if (role === 'combobox' || role === 'listbox') {
+      domValue = String((el.value !== undefined && el.value !== '' ? el.value : '') || (el.getAttribute && el.getAttribute('data-value')) || (role === 'combobox' ? (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim() : '')).slice(0, 200);
+    } else {
+      domValue = String((el.getAttribute && el.getAttribute('data-value')) || '').slice(0, 200);
+    }
+
+    let checkedVal = null;
+    if (isNative && (type === 'checkbox' || type === 'radio')) {
+      checkedVal = Boolean(el.checked);
+    } else if (role === 'switch' || role === 'checkbox' || role === 'radio') {
+      if (ariaChecked === 'true') checkedVal = true;
+      else if (ariaChecked === 'false') checkedVal = false;
+    }
+
+    if (isNative) {
       if (type === 'password') {
         vals[key] = el.value ? '[FILLED]' : '';
       } else if (type === 'checkbox' || type === 'radio') {
@@ -184,46 +387,80 @@ DOM_PROBE_JS = r"""
       } else {
         vals[key] = String(el.value || '').slice(0, 200);
       }
-      const vis = isVis(el);
-      const role = getImplicitRole(el, tag, type);
-      const rIdx = vis ? (roleCounts[role] || 0) : 0;
-      if (vis) roleCounts[role] = rIdx + 1;
-      const selLabel = (tag === 'select' && el.selectedOptions && el.selectedOptions[0])
-        ? String(el.selectedOptions[0].text || '').trim().slice(0, 120)
-        : '';
-      if (controlStates.length < 120) {
-        const { container_role, container_name } = getContainerInfo(el);
-        controlStates.push({
-          key,
-          tag,
-          input_type: tag === 'select' ? (el.multiple ? 'select-multiple' : 'select-one') : type,
-          role,
-          accessible_name: accName.slice(0, 120),
-          dom_value: type === 'password' ? (el.value ? '[FILLED]' : '') : String(el.value || '').slice(0, 200),
-          selected_label: selLabel,
-          checked: (type === 'checkbox' || type === 'radio') ? Boolean(el.checked) : null,
-          disabled: Boolean(el.disabled),
-          visible: Boolean(vis),
-          container_role,
-          container_name,
-          role_index: rIdx,
-        });
+    } else if (role === 'switch' || role === 'checkbox' || role === 'radio') {
+      if (checkedVal !== null) vals[key] = checkedVal ? 'true' : 'false';
+    } else if (isCe || role === 'slider' || role === 'spinbutton' || role === 'combobox') {
+      vals[key] = domValue;
+    }
+
+    const rIdx = vis ? (roleCounts[role] || 0) : 0;
+    if (vis) roleCounts[role] = rIdx + 1;
+
+    let selLabel = '';
+    if (tag === 'select' && el.selectedOptions && el.selectedOptions[0]) {
+      selLabel = String(el.selectedOptions[0].text || '').trim().slice(0, 120);
+    } else if (role === 'combobox' && !isNative) {
+      selLabel = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    } else if (role === 'listbox' && !isNative) {
+      const selOpt = el.querySelector && el.querySelector('[role="option"][aria-selected="true"]');
+      if (selOpt) selLabel = (selOpt.innerText || selOpt.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    }
+
+    const isDisabled = Boolean(el.disabled || (el.getAttribute && (el.getAttribute('aria-disabled') || '').trim().toLowerCase() === 'true'));
+
+    if (controlStates.length < 200) {
+      const { container_role, container_name } = getContainerInfo(el);
+      const { portal_trigger_key, portal_role } = getPortalInfo(el);
+      controlStates.push({
+        key,
+        tag,
+        input_type: tag === 'select' ? (el.multiple ? 'select-multiple' : 'select-one') : type,
+        role,
+        accessible_name: accName.slice(0, 120),
+        dom_value: domValue,
+        selected_label: selLabel,
+        checked: checkedVal,
+        disabled: isDisabled,
+        visible: Boolean(vis),
+        container_role,
+        container_name,
+        role_index: rIdx,
+        aria_checked: ariaChecked,
+        aria_selected: ariaSelected,
+        aria_expanded: ariaExpanded,
+        aria_pressed: ariaPressed,
+        aria_invalid: ariaInvalid,
+        aria_valuetext: ariaValueText,
+        contenteditable: isCe,
+        portal_trigger_key,
+        portal_role,
+      });
+    }
+
+    if (tag === 'select' && el.options && el.options.length > 0 && vis) {
+      const opts = [];
+      for (let oi = 0; oi < Math.min(el.options.length, 6); oi++) {
+        const o = el.options[oi];
+        const t = (o.text || '').trim();
+        const v = String(o.value || '');
+        if (t || v) opts.push({ text: t.slice(0, 40), value: v.slice(0, 40) });
       }
-      if (tag === 'select' && el.options && el.options.length > 0 && vis) {
-        const opts = [];
-        for (let oi = 0; oi < Math.min(el.options.length, 6); oi++) {
-          const o = el.options[oi];
-          const t = (o.text || '').trim();
-          const v = String(o.value || '');
-          if (t || v) opts.push({ text: t.slice(0, 40), value: v.slice(0, 40) });
-        }
-        if (opts.length > 0) {
-          selectOptions[lbl] = { count: el.options.length, first_options: opts };
-        }
+      if (opts.length > 0) {
+        selectOptions[lbl] = { count: el.options.length, first_options: opts };
       }
-      if (isVis(el) && el.validity && !el.validity.valid && el.validationMessage) {
-        invalid[key] = String(el.validationMessage).slice(0, 160);
-      }
+    }
+    if (isVis(el) && el.validity && !el.validity.valid && el.validationMessage) {
+      invalid[key] = String(el.validationMessage).slice(0, 160);
+    }
+  };
+
+  const walk = (root) => {
+    if (!root || !root.querySelectorAll) return;
+    for (const el of root.querySelectorAll('input, textarea, select')) {
+      recordControl(el, true);
+    }
+    for (const el of root.querySelectorAll(CUSTOM_ARIA_SELECTOR)) {
+      recordControl(el, false);
     }
     for (const errEl of root.querySelectorAll('.error, [role="alert"], [aria-invalid="true"]')) {
       if (!isVis(errEl)) continue;
@@ -349,6 +586,7 @@ DOM_PROBE_JS = r"""
     select_options: selectOptions,
     transient_events: drainedToasts,
     control_states: controlStates,
+    portal_containers: portalContainers,
   };
 }
 """

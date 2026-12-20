@@ -411,11 +411,21 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
     };
     for (const call of ir.spec_flow) {
         if (call.step_type === "goto") {
-            const route = JSON.stringify(call.url_path || ir.base_url_fallback);
+            const rawGoto = (call.url_path || ir.base_url_fallback || "/").trim();
+            let relRoute = rawGoto || "/";
+            if (/^https?:\/\//i.test(rawGoto)) {
+                try {
+                    const parsed = new URL(rawGoto);
+                    relRoute = (parsed.pathname || "/") + (parsed.search || "") + (parsed.hash || "");
+                }
+                catch {
+                    relRoute = "/";
+                }
+            }
             specLines.push(`// Pre-run ephemeral clean-state reset (zero cross-run pollution)`);
             specLines.push(`await page.addInitScript(() => { try { window.localStorage.clear(); window.sessionStorage.clear(); } catch (_) {} });`);
             specLines.push(`await page.context().clearCookies();`);
-            specLines.push(`await page.goto(process.env.BASE_URL || ${route});`);
+            specLines.push(`await page.goto(${JSON.stringify(relRoute)});`);
         }
         else if (call.step_type === "pom_call" && call.pom_method) {
             const varArgs = call.pom_var_args || [];
@@ -483,6 +493,9 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                 case "not_to_be_visible":
                     specLines.push(`await expect(${targetExpr}).not.toBeVisible(${timeoutOpt});`);
                     break;
+                case "to_be_hidden":
+                    specLines.push(`await expect(${targetExpr}).toBeHidden(${timeoutOpt});`);
+                    break;
                 case "to_be_checked":
                     specLines.push(a.negated
                         ? `await expect(${targetExpr}).not.toBeChecked(${timeoutOpt});`
@@ -510,6 +523,20 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                     specLines.push(`await expect(${targetExpr}).toContainText(${formatExpectedTextExpr(a)}${timeoutArg});`);
                     break;
                 }
+                case "not_to_contain_text": {
+                    const nctExpected = (a.expected_regex_pattern && !a.expected_var_name)
+                        ? toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "i")
+                        : formatExpectedTextExpr(a);
+                    specLines.push(`await expect(${targetExpr}).not.toContainText(${nctExpected}${timeoutArg});`);
+                    break;
+                }
+                case "to_have_attribute": {
+                    const attrExpected = (a.expected_regex_pattern && !a.expected_var_name)
+                        ? toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "i")
+                        : formatExpectedTextExpr(a);
+                    specLines.push(`await expect(${targetExpr}).toHaveAttribute(${JSON.stringify(a.attribute_name || "")}, ${attrExpected}${timeoutArg});`);
+                    break;
+                }
                 case "to_have_value": {
                     if (a.expected_regex_pattern && !a.expected_var_name) {
                         specLines.push(`await expect(${targetExpr}).toHaveValue(${toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "")}${timeoutArg});`);
@@ -521,6 +548,9 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                 }
                 case "to_have_count_min":
                     specLines.push(`expect(await ${targetExpr}.count()).toBeGreaterThanOrEqual(${a.min_count ?? 1});`);
+                    break;
+                case "to_have_count_max":
+                    specLines.push(`await expect.poll(async () => await ${targetExpr}.count()).toBeLessThanOrEqual(${a.max_count ?? 0});`);
                     break;
             }
         }

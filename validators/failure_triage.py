@@ -14,8 +14,13 @@ _AUTH_EXPIRED_RE = re.compile(
 )
 _INFRA_TIMEOUT_RE = re.compile(
     r"(?:browserType\.launch|Executable doesn't exist|Target page, context or browser has been closed|"
-    r"ERR_CONNECTION_REFUSED|ECONNREFUSED|setup_cmd failed|SETUP_CMD_FAILED|"
-    r"Ablated run timed out|TimeoutExpired|SIGKILL|SIGTERM)",
+    r"ERR_CONNECTION_REFUSED|ERR_NAME_NOT_RESOLVED|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|"
+    r"429\s+Too\s+Many\s+Requests|too\s+many\s+requests|rate\s*limit|captcha|verify you are human|"
+    r"setup_cmd failed|SETUP_CMD_FAILED|Ablated run timed out|TimeoutExpired|SIGKILL|SIGTERM)",
+    re.I,
+)
+_APP_REGRESSION_RE = re.compile(
+    r"(?:Backend HTTP 5xx regression detected|\[QA_APP_REGRESSION_5XX\]|same_origin_mutation_[A-Z]+_5\d{2})",
     re.I,
 )
 _LOCATOR_DRIFT_RE = re.compile(
@@ -33,6 +38,30 @@ _AX_LINE_RE = re.compile(
 )
 
 
+def _is_app_regression_network_entry(entry: Any, combined_lower: str) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    try:
+        status = int(entry.get("status") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not (500 <= status <= 599):
+        return False
+    if str(entry.get("origin_class") or "") != "same_origin":
+        return False
+    reason = str(entry.get("reason") or "")
+    return bool(
+        entry.get("after_step_k")
+        or entry.get("app_regression")
+        or "same_origin_mutation" in reason
+        or "same_origin_fetch" in reason
+        or "same_origin_xhr" in reason
+        or "same_origin_document" in reason
+        or "5xx" in combined_lower
+        or "app_regression" in combined_lower
+    )
+
+
 def classify_failure(
     stderr: str,
     stdout: str,
@@ -42,6 +71,7 @@ def classify_failure(
 ) -> dict[str, Any]:
     """Classify a Playwright failure into an explicit root-cause category without auto-patching."""
     combined = f"{stdout or ''}\n{stderr or ''}".strip()
+    combined_lower = combined.lower()
     snippet = combined[-300:] if len(combined) > 300 else combined
     net_fatals = network_fatal_errors or []
 
@@ -60,8 +90,12 @@ def classify_failure(
             "recommended_action": "Refresh --storage-state session JSON and re-run.",
         }
 
-    # 2. infra_timeout
-    if (setup_exit_code is not None and setup_exit_code != 0) or _INFRA_TIMEOUT_RE.search(combined):
+    # 2. infra_timeout (429 rate-limit, unreachable host/DNS/timeout, browser launch, setup_cmd failure)
+    has_429_event = any(
+        isinstance(e, dict) and str(e.get("status") or "").isdigit() and int(e.get("status") or 0) == 429
+        for e in net_fatals
+    )
+    if (setup_exit_code is not None and setup_exit_code != 0) or has_429_event or _INFRA_TIMEOUT_RE.search(combined):
         return {
             "category": "infra_timeout",
             "confidence": "high",
@@ -69,7 +103,21 @@ def classify_failure(
             "recommended_action": "Check browser launch, server availability, or setup_cmd exit status.",
         }
 
-    # 3. network_fatal
+    # 3. app_regression (same-origin HTTP 5xx regression detected during/after workflow interaction)
+    app_reg_entries = [e for e in net_fatals if _is_app_regression_network_entry(e, combined_lower)]
+    if _APP_REGRESSION_RE.search(combined) or app_reg_entries:
+        ev_snip = snippet
+        if not ev_snip and app_reg_entries:
+            first_reg = app_reg_entries[0]
+            ev_snip = f"{first_reg.get('method', '')} {first_reg.get('url', '')} -> {first_reg.get('status', '')}".strip()
+        return {
+            "category": "app_regression",
+            "confidence": "high",
+            "evidence_snippet": ev_snip,
+            "recommended_action": "Investigate same-origin HTTP 5xx application regression triggered by user workflow.",
+        }
+
+    # 4. network_fatal
     if net_fatals:
         first_err = net_fatals[0]
         return {

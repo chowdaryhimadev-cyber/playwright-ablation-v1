@@ -24,6 +24,14 @@ def _derive_overall_status(report: dict[str, Any]) -> str:
     return "FAIL"
 
 
+def _is_app_regression_entry(item: dict[str, Any]) -> bool:
+    return (
+        item.get("classification") == "app_regression"
+        or item.get("detailed_verdict") == "APP_REGRESSION"
+        or str(item.get("verdict") or "").upper() == "APP_REGRESSION"
+    )
+
+
 def render_markdown_summary(report: dict[str, Any]) -> str:
     """Render a compact PR-comment-ready Markdown summary from a run/ablation report."""
     badge = _derive_overall_status(report)
@@ -41,14 +49,28 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
     survived = report.get("survived_count")
     if survived is None:
         survived = sum(1 for r in single_res if r.get("classification") == "survived")
+    app_regression = report.get("app_regression_count")
+    if app_regression is None:
+        app_regression = sum(1 for r in single_res if _is_app_regression_entry(r))
+        if not single_res and str(report.get("verdict") or "").upper() == "APP_REGRESSION":
+            app_regression = 1
     infra_errors = report.get("infra_error_count")
     if infra_errors is None:
-        infra_errors = sum(1 for r in single_res if r.get("classification") == "errored")
+        infra_errors = sum(
+            1 for r in single_res
+            if r.get("classification") == "errored" and not _is_app_regression_entry(r)
+        )
     budget_obj = report.get("budget_status") or {}
     cap_reached = bool(report.get("CAP_REACHED") or budget_obj.get("CAP_REACHED") or budget_obj.get("cap_reached"))
     budget_exceeded = bool(report.get("BUDGET_EXCEEDED") or budget_obj.get("BUDGET_EXCEEDED") or budget_obj.get("exceeded"))
     score = report.get("mutation_score")
     score_str = f"{score:.2%}" if isinstance(score, (int, float)) else "N/A"
+    pre_score = report.get("pre_hardening_score")
+    pre_score_str = f"{pre_score:.2%}" if isinstance(pre_score, (int, float)) else "N/A"
+    post_score = report.get("post_hardening_score")
+    if post_score is None and pre_score is not None:
+        post_score = score
+    post_score_str = f"{post_score:.2%}" if isinstance(post_score, (int, float)) else "N/A"
     flaky_count = len(report.get("quarantined_specs") or []) + (1 if report.get("flaky") and not report.get("quarantined_specs") else 0)
     duration = budget_obj.get("elapsed_seconds") or report.get("duration_seconds") or 0
     pr_diff = report.get("pr_diff_filter") or {}
@@ -61,10 +83,13 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
         "| Metric | Value |",
         "| --- | --- |",
         f"| Mutation Score | `{score_str}` |",
+        f"| Pre-Hardening Score | `{pre_score_str}` |",
+        f"| Post-Hardening Score | `{post_score_str}` |",
         f"| KILLED_DIRECT | `{killed_direct}` |",
         f"| KILLED_COUPLED | `{killed_coupled}` |",
         f"| SURVIVED | `{survived}` |",
         f"| INFRA_ERROR | `{infra_errors}` |",
+        f"| APP_REGRESSION | `{app_regression}` |",
         f"| CAP_REACHED | `{cap_reached}` |",
         f"| BUDGET_EXCEEDED | `{budget_exceeded}` |",
         f"| Flaky Specs | `{flaky_count}` |",
@@ -110,9 +135,22 @@ def render_junit_xml(report: dict[str, Any]) -> str:
     single_res = report.get("single_action_results") or []
     flaky_specs = report.get("quarantined_specs") or []
 
-    failures = sum(1 for r in single_res if r.get("classification") == "survived")
-    errors = sum(1 for r in single_res if r.get("classification") == "errored")
-    total = len(single_res) + len(flaky_specs)
+    coarse_app_reg = (
+        not single_res
+        and (
+            int(report.get("app_regression_count") or 0) > 0
+            or str(report.get("verdict") or "").upper() == "APP_REGRESSION"
+        )
+    )
+    failures = sum(
+        1 for r in single_res
+        if r.get("classification") == "survived" or _is_app_regression_entry(r)
+    ) + (1 if coarse_app_reg else 0)
+    errors = sum(
+        1 for r in single_res
+        if r.get("classification") == "errored" and not _is_app_regression_entry(r)
+    )
+    total = len(single_res) + len(flaky_specs) + (1 if coarse_app_reg else 0)
 
     testsuites = ET.Element("testsuites")
     suite = ET.SubElement(
@@ -124,6 +162,15 @@ def render_junit_xml(report: dict[str, Any]) -> str:
         errors=str(errors),
     )
 
+    pre_score = report.get("pre_hardening_score")
+    post_score = report.get("post_hardening_score")
+    if pre_score is not None or post_score is not None:
+        props = ET.SubElement(suite, "properties")
+        if pre_score is not None:
+            ET.SubElement(props, "property", name="pre_hardening_score", value=str(pre_score))
+        if post_score is not None:
+            ET.SubElement(props, "property", name="post_hardening_score", value=str(post_score))
+
     for m in single_res:
         tc = ET.SubElement(
             suite,
@@ -133,7 +180,15 @@ def render_junit_xml(report: dict[str, Any]) -> str:
         )
         cls = m.get("classification")
         det = m.get("detailed_verdict")
-        if cls == "survived":
+        if _is_app_regression_entry(m):
+            fail = ET.SubElement(
+                tc,
+                "failure",
+                type="APP_REGRESSION",
+                message=str(m.get("error") or "Same-origin HTTP 5xx application regression detected"),
+            )
+            fail.text = str(m.get("output") or f"Step {m.get('step_index')} ({m.get('target_property')}) triggered APP_REGRESSION.")
+        elif cls == "survived":
             fail = ET.SubElement(tc, "failure", type="SURVIVED_MUTATION", message="Test passed after removing action")
             fail.text = f"Step {m.get('step_index')} ({m.get('target_property')}) survived ablation."
         elif cls == "errored":
@@ -142,6 +197,16 @@ def render_junit_xml(report: dict[str, Any]) -> str:
         elif det == "KILLED_COUPLED":
             sys_out = ET.SubElement(tc, "system-out")
             sys_out.text = f"KILLED_COUPLED: Downstream locator/visibility timeout after step {m.get('step_index')} ({m.get('target_property')})."
+
+    if coarse_app_reg:
+        tc = ET.SubElement(suite, "testcase", classname="ablation.workflow", name="app_regression")
+        fail = ET.SubElement(
+            tc,
+            "failure",
+            type="APP_REGRESSION",
+            message=str(report.get("failed_assertion_or_condition") or "Same-origin HTTP 5xx application regression detected"),
+        )
+        fail.text = str(report.get("output") or "APP_REGRESSION detected during workflow ablation.")
 
     for fl in flaky_specs:
         spec_name = fl.get("spec") if isinstance(fl, dict) else str(fl)
@@ -153,7 +218,7 @@ def render_junit_xml(report: dict[str, Any]) -> str:
 
 
 def render_sarif_json(report: dict[str, Any]) -> dict[str, Any]:
-    """Render valid SARIF v2.1.0 dict for survived mutations, locator drift, and network fatals."""
+    """Render valid SARIF v2.1.0 dict for survived mutations, locator drift, network fatals, and app regressions."""
     rules = [
         {
             "id": "ABLATION-SURVIVED-MUTATION",
@@ -166,6 +231,10 @@ def render_sarif_json(report: dict[str, Any]) -> dict[str, Any]:
         {
             "id": "ABLATION-NETWORK-FATAL",
             "shortDescription": {"text": "Same-origin fatal HTTP error observed during workflow."},
+        },
+        {
+            "id": "ABLATION-APP-REGRESSION",
+            "shortDescription": {"text": "Same-origin HTTP 5xx application regression detected during workflow."},
         },
     ]
 
@@ -212,6 +281,44 @@ def render_sarif_json(report: dict[str, Any]) -> dict[str, Any]:
                 "ruleId": "ABLATION-NETWORK-FATAL",
                 "level": "error",
                 "message": {"text": f"Same-origin network fatal: {nf.get('method')} {nf.get('url')} ({nf.get('status')})"},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": spec_uri}}}],
+            }
+        )
+
+    single_app_regs = [r for r in (report.get("single_action_results") or []) if _is_app_regression_entry(r)]
+    for reg in single_app_regs:
+        line_no = max(1, int(reg.get("line_number") or 1))
+        results.append(
+            {
+                "ruleId": "ABLATION-APP-REGRESSION",
+                "level": "error",
+                "message": {
+                    "text": (
+                        f"Application regression {reg.get('mutation_id', '')}: same-origin 5xx during/after "
+                        f"{reg.get('action_kind', 'action')} on {reg.get('target_property', 'page')}."
+                    ).strip()
+                },
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": spec_uri},
+                            "region": {"startLine": line_no},
+                        }
+                    }
+                ],
+            }
+        )
+    if not single_app_regs and (
+        int(report.get("app_regression_count") or 0) > 0
+        or str(report.get("verdict") or "").upper() == "APP_REGRESSION"
+        or triage.get("category") == "app_regression"
+    ):
+        detail = triage.get("evidence_snippet") or report.get("failed_assertion_or_condition") or "Same-origin HTTP 5xx regression detected."
+        results.append(
+            {
+                "ruleId": "ABLATION-APP-REGRESSION",
+                "level": "error",
+                "message": {"text": f"Application regression detected: {detail}"},
                 "locations": [{"physicalLocation": {"artifactLocation": {"uri": spec_uri}}}],
             }
         )

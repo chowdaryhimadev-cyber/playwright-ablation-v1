@@ -25,6 +25,8 @@ INTERACTIVE_ROLES = frozenset({
     "searchbox",
     "spinbutton",
     "combobox",
+    "listbox",
+    "slider",
     "checkbox",
     "radio",
     "switch",
@@ -125,7 +127,7 @@ def diff_control_states(
         prev = before_map.get(_key(ctrl))
         if not prev:
             continue
-        for attr in ("checked", "disabled", "expanded", "selected"):
+        for attr in ("checked", "disabled", "expanded", "selected", "pressed"):
             if prev.get(attr) != ctrl.get(attr):
                 transitions.append({
                     "role": ctrl.get("role", ""),
@@ -434,6 +436,7 @@ class ObservedState:
     page_info: dict[str, int] = field(default_factory=dict)
     select_options: dict[str, Any] = field(default_factory=dict)
     control_states: list[dict[str, Any]] = field(default_factory=list)
+    portal_containers: list[dict[str, Any]] = field(default_factory=list)
 
 
 class LosslessPerception:
@@ -448,30 +451,42 @@ class LosslessPerception:
         self._last_page_info: dict[str, int] = {}
         self._last_select_options: dict[str, Any] = {}
         self._last_control_states: list[dict[str, Any]] = []
+        self._last_portal_containers: list[dict[str, Any]] = []
 
-    async def settle(self, max_settle_checks: int = 2) -> None:
-        """Bounded hydration settle that never deducts from max_actions."""
+    async def settle(self, max_settle_checks: int = 2, backoff_s: float = 0.25) -> int:
+        """Bounded hydration settle that never deducts from max_actions; returns elapsed ms."""
         if _is_mock_mcp(self.mcp):
-            return
+            return 0
         check_js = (
             "() => {"
             " const done = document.readyState === 'complete';"
-            " const busy = document.querySelector('[aria-busy=\"true\"], .spinner, .loading, [role=\"progressbar\"]');"
+            " const busy = Array.from(document.querySelectorAll("
+            "  '[aria-busy=\"true\"], [role=\"progressbar\"], #spinner, .spinner, .loading, [class*=\"spinner\"], [class*=\"loading\"]'"
+            " )).some((el) => {"
+            "  if (!el || !el.isConnected) return false;"
+            "  if (typeof el.checkVisibility === 'function') {"
+            "   try { if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false; } catch (_) {}"
+            "  }"
+            "  const r = el.getBoundingClientRect();"
+            "  return r.width > 0 && r.height > 0;"
+            " });"
             " const inflight = (window.__qaInflightMap instanceof Map) ? window.__qaInflightMap.size : 0;"
             " return done && !busy && inflight === 0;"
             "}"
         )
-        for _ in range(max_settle_checks):
+        t0 = asyncio.get_running_loop().time()
+        for _ in range(max(1, int(max_settle_checks))):
             try:
                 raw = await asyncio.wait_for(
                     self.mcp.call_tool("browser_evaluate", {"function": check_js}),
                     timeout=4.0,
                 )
                 if "true" in str(raw).lower():
-                    return
+                    return int((asyncio.get_running_loop().time() - t0) * 1000)
             except Exception:
-                return
-            await asyncio.sleep(0.25)
+                return int((asyncio.get_running_loop().time() - t0) * 1000)
+            await asyncio.sleep(backoff_s)
+        return int((asyncio.get_running_loop().time() - t0) * 1000)
 
     async def capture_rendered_state(self, fallback_url: str) -> str:
         """Capture bounded rendered page text JSON for downstream IR assertion grounding."""
@@ -704,6 +719,7 @@ class LosslessPerception:
                 "checked": getattr(node, "checked", None),
                 "selected": getattr(node, "selected", None),
                 "expanded": getattr(node, "expanded", None),
+                "pressed": getattr(node, "pressed", None),
             }
             if wrapper_meta is not None:
                 ctrl_entry["click_wrapper_ref"] = wrapper_meta[0]
@@ -751,8 +767,23 @@ class LosslessPerception:
         self._last_page_info = {}
         self._last_select_options = {}
         self._last_control_states = []
+        self._last_portal_containers = []
         if _is_mock_mcp(self.mcp):
             return {}, {}, False
+
+        def _opt_aria_str(val: Any) -> Optional[str]:
+            if val is None:
+                return None
+            if isinstance(val, bool):
+                return "true" if val else "false"
+            s = str(val).strip()
+            return s if s else None
+
+        def _opt_str(val: Any) -> Optional[str]:
+            if val is None:
+                return None
+            s = str(val).strip()
+            return s if s else None
 
         try:
             raw = await asyncio.wait_for(
@@ -786,13 +817,19 @@ class LosslessPerception:
 
             raw_cs = parsed.get("control_states")
             if isinstance(raw_cs, list):
-                for item in raw_cs[:120]:
+                for item in raw_cs[:200]:
                     if isinstance(item, dict) and item.get("key") and item.get("tag") and item.get("role"):
                         _chk = item.get("checked")
                         try:
                             _ridx = max(0, int(item.get("role_index", 0) or 0))
                         except (TypeError, ValueError):
                             _ridx = 0
+                        _ce_raw = item.get("contenteditable", False)
+                        _ce = (
+                            _ce_raw
+                            if isinstance(_ce_raw, bool)
+                            else str(_ce_raw).strip().lower() in ("true", "1", "yes")
+                        )
                         self._last_control_states.append({
                             "key": str(item.get("key")),
                             "tag": str(item.get("tag")),
@@ -807,6 +844,37 @@ class LosslessPerception:
                             "container_role": str(item.get("container_role") or ""),
                             "container_name": str(item.get("container_name") or ""),
                             "role_index": _ridx,
+                            "aria_checked": _opt_aria_str(item.get("aria_checked")),
+                            "aria_selected": _opt_aria_str(item.get("aria_selected")),
+                            "aria_expanded": _opt_aria_str(item.get("aria_expanded")),
+                            "aria_pressed": _opt_aria_str(item.get("aria_pressed")),
+                            "aria_invalid": _opt_aria_str(item.get("aria_invalid")),
+                            "aria_valuetext": _opt_str(item.get("aria_valuetext")),
+                            "contenteditable": bool(_ce),
+                            "portal_trigger_key": _opt_str(item.get("portal_trigger_key")),
+                            "portal_role": _opt_str(item.get("portal_role")),
+                        })
+
+            raw_portals = parsed.get("portal_containers")
+            if isinstance(raw_portals, list):
+                for p_item in raw_portals[:10]:
+                    if isinstance(p_item, dict):
+                        sample_raw = p_item.get("sample_items")
+                        samples = (
+                            [str(x)[:120] for x in sample_raw[:12] if x is not None and str(x).strip()]
+                            if isinstance(sample_raw, list)
+                            else []
+                        )
+                        try:
+                            item_cnt = max(0, int(p_item.get("item_count", len(samples)) or 0))
+                        except (TypeError, ValueError):
+                            item_cnt = len(samples)
+                        self._last_portal_containers.append({
+                            "role": str(p_item.get("role") or ""),
+                            "name": str(p_item.get("name") or ""),
+                            "trigger_name": str(p_item.get("trigger_name") or ""),
+                            "item_count": item_cnt,
+                            "sample_items": samples,
                         })
 
             raw_toasts = parsed.get("transient_events") or []
@@ -880,6 +948,7 @@ class LosslessPerception:
         page_info = dict(self._last_page_info) if include_rendered else {}
         select_options = dict(self._last_select_options) if include_rendered else {}
         control_states = list(self._last_control_states) if include_rendered else []
+        portal_containers = list(self._last_portal_containers) if include_rendered else []
 
         # Attach inline <select> option previews onto matching combobox controls
         if select_options and controls:
@@ -916,6 +985,7 @@ class LosslessPerception:
             page_info=page_info,
             select_options=select_options,
             control_states=control_states,
+            portal_containers=portal_containers,
         )
 
     async def generate_locator(self, target: dict[str, Any]) -> str:
@@ -1391,7 +1461,7 @@ class LosslessPerception:
 
         # Deterministic async settle: wait up to 18s when a spinner OR in-flight fetch/XHR is active
         if (
-            action in ("click", "type", "press_key")
+            action in ("click", "type", "press_key", "select", "handle_dialog")
             and (after_state.loading_active or after_state.network_busy)
             and not mock_mode
         ):
@@ -1512,6 +1582,31 @@ class LosslessPerception:
 
         await asyncio.sleep(0.25)
         after_state = await self.observe(current_url, include_rendered=True)
+        if (after_state.loading_active or after_state.network_busy) and not _is_mock_mcp(self.mcp):
+            wait_t0 = asyncio.get_running_loop().time()
+            waited_s = 0.0
+            while (after_state.loading_active or after_state.network_busy) and waited_s < 18.0:
+                try:
+                    await asyncio.wait_for(
+                        self.mcp.call_tool("browser_wait_for", {"time": 1.2}),
+                        timeout=4.0,
+                    )
+                except Exception:
+                    await asyncio.sleep(1.2)
+                waited_s += 1.2
+                _, _, still_loading = await self.capture_input_probe()
+                still_net = self._last_network_busy
+                if not still_loading and not still_net:
+                    after_state = await self.observe(current_url, include_rendered=True)
+                    break
+                after_state.loading_active = still_loading
+                after_state.network_busy = still_net
+            else:
+                after_state = await self.observe(current_url, include_rendered=True)
+            after_state.observed_wait_ms = max(
+                int(waited_s * 1000),
+                int((asyncio.get_running_loop().time() - wait_t0) * 1000),
+            )
         delta = diff_snapshots(before_state.snapshot, after_state.snapshot)
         non_empty = bool(
             after_state.url != before_state.url

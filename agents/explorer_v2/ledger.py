@@ -247,10 +247,14 @@ class MilestoneTracker:
                 if wants_check and not (before_val is False and after_val is True):
                     continue
                 return f"{d['role']} {d['name']!r} checked {before_val} -> {after_val}"
+            pressed_diffs = [d for d in diffs if d.get("attribute") == "pressed"]
+            if not checked_diffs and pressed_diffs:
+                pd = pressed_diffs[0]
+                return f"{pd['role']} {pd['name']!r} pressed {pd.get('before')} -> {pd.get('after')}"
             if (
                 not checked_diffs
                 and action == "click"
-                and tgt_role in ("button", "menuitem")
+                and tgt_role in ("button", "menuitem", "tab")
                 and fp_changed
                 and token_hit
             ):
@@ -293,7 +297,7 @@ class MilestoneTracker:
                 token_hit
                 or input_delta_hit
                 or tgt_role
-                in ("link", "tab", "button", "combobox", "checkbox", "radio", "switch", "generic", "label")
+                in ("link", "tab", "button", "combobox", "listbox", "option", "checkbox", "radio", "switch", "slider", "spinbutton", "generic", "label")
             ):
                 return f"filter/view transition via {target.get('name', action)!r} ({after_url})"
             return ""
@@ -344,9 +348,13 @@ class MilestoneTracker:
             return ""
 
         if m.kind == "navigate":
-            if action != "click":
+            if action != "click" and not (action == "select" and tgt_role in ("combobox", "listbox")):
                 return ""
-            if (url_changed or after_fp.ax_structure_hash != before_fp.ax_structure_hash) and (
+            aria_state_shifted = (
+                tgt_role in ("tab", "combobox", "listbox", "option")
+                and after_fp.control_states_hash != before_fp.control_states_hash
+            )
+            if (url_changed or after_fp.ax_structure_hash != before_fp.ax_structure_hash or aria_state_shifted) and (
                 token_hit or url_changed
             ):
                 return f"navigated to {after_url} via {target.get('name', '')!r}"
@@ -434,8 +442,13 @@ class MilestoneTracker:
         ):
             return f"transient confirmation toast observed: {toast_text[:100]!r}"
 
+        select_token_hit = bool(
+            action == "select"
+            and input_text
+            and any(t in input_text.strip().lower() for t in m.expected_tokens)
+        )
         if (fp_changed or input_delta_hit) and (
-            token_hit or len(m.expected_tokens) == 0 or url_changed or input_delta_hit
+            token_hit or select_token_hit or len(m.expected_tokens) == 0 or url_changed or input_delta_hit
         ):
             return f"{action} on {target.get('name', '')!r} changed page state"
         return ""

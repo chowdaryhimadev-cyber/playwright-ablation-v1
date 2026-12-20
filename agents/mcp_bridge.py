@@ -120,11 +120,22 @@ class PlaywrightMCPBridge:
         use_auth: bool = True,
         headless: bool = True,
         storage_state_path: Path | str | None = None,
+        extra_http_headers: dict[str, str] | None = None,
     ):
         self.use_auth = use_auth
         self.headless = headless
         self.base_url = base_url
         self.storage_state_path = Path(storage_state_path).resolve() if storage_state_path else None
+        self.extra_http_headers: dict[str, str] = {}
+        if extra_http_headers:
+            for k, v in extra_http_headers.items():
+                if not isinstance(k, str) or not isinstance(v, str):
+                    raise ValueError("extra_http_headers keys and values must be strings")
+                if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
+                    raise ValueError("CR/LF characters are not allowed in extra_http_headers")
+                if k.strip():
+                    self.extra_http_headers[k] = v
+        self._applied_extra_http_headers: dict[str, str] | None = None
         self._connected = False
         self._exit_stack = None
         self.session = None
@@ -196,18 +207,54 @@ class PlaywrightMCPBridge:
             self._connected = True
             tools = await asyncio.wait_for(self.session.list_tools(), timeout=FAST_MCP_TOOL_TIMEOUT_S)
             log.info("mcp_connected", tools=[t.name for t in tools.tools])
+            if self.extra_http_headers:
+                await self.apply_extra_http_headers(self.extra_http_headers)
         except Exception as e:
             await self._exit_stack.aclose()
             self._exit_stack = None
             raise RuntimeError(f"Failed to connect to @playwright/mcp: {e}")
 
+    async def apply_extra_http_headers(self, headers: dict[str, str] | None = None) -> bool:
+        """Apply extra HTTP headers onto the active Playwright browser context before navigation."""
+        hdrs = dict(headers if headers is not None else self.extra_http_headers)
+        if not hdrs or not self._connected:
+            return False
+        for k, v in hdrs.items():
+            if not isinstance(k, str) or not isinstance(v, str) or "\r" in k or "\n" in k or "\r" in v or "\n" in v:
+                raise ValueError("Invalid extra_http_headers entry")
+        headers_json = json.dumps(hdrs, ensure_ascii=False)
+        code = f"async (page) => {{ await page.context().setExtraHTTPHeaders({headers_json}); return true; }}"
+        try:
+            await self.call_tool("browser_run_code_unsafe", {"code": code})
+            self._applied_extra_http_headers = dict(hdrs)
+            log.info("extra_http_headers_applied", count=len(hdrs), keys=sorted(hdrs.keys()))
+            return True
+        except Exception as exc:
+            log.warning("extra_http_headers_apply_failed", error=str(exc))
+            return False
+
     async def save_storage_state(self, path: Path | str | None = None) -> bool:
-        """
-        No-op: The browser is now launched with a persistent user-data-dir,
-        which natively saves cookies, localStorage, and IndexedDB to disk continuously.
-        """
+        """Persist current Playwright context storageState (cookies + localStorage) to disk."""
         target_path = Path(path) if path else self.auth_path
         target_path.parent.mkdir(parents=True, exist_ok=True)
+        if self._connected and self.session is not None:
+            try:
+                raw = await self.call_tool(
+                    "browser_run_code_unsafe",
+                    {"code": "async (page) => JSON.stringify(await page.context().storageState())"},
+                )
+                txt = str(raw or "")
+                if "### Result" in txt:
+                    txt = txt.split("### Result", 1)[-1].split("### Ran", 1)[0].strip()
+                if txt.startswith('"') and txt.endswith('"'):
+                    txt = json.loads(txt)
+                parsed = json.loads(txt) if isinstance(txt, str) else txt
+                if isinstance(parsed, dict) and "cookies" in parsed and "origins" in parsed:
+                    target_path.write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+                    log.info("auth_profile_persisted", path=str(target_path), cookies=len(parsed["cookies"]))
+                    return True
+            except Exception:
+                pass
         if not target_path.exists():
             target_path.write_text('{"cookies": [], "origins": []}', encoding="utf-8")
         log.info("auth_profile_persisted")
@@ -219,12 +266,12 @@ class PlaywrightMCPBridge:
         Uses native prototype value setter so React controlled inputs fire onChange
         and enable the submit button.
         """
-        email = os.getenv("TEST_EMAIL")
+        email = os.getenv("TEST_EMAIL") or os.getenv("TEST_USERNAME")
         password = os.getenv("TEST_PASSWORD")
         if not email or not password:
             log.warning(
                 "auth_missing_env",
-                msg="TEST_EMAIL or TEST_PASSWORD not set, skipping dynamic auth",
+                msg="TEST_EMAIL/TEST_USERNAME or TEST_PASSWORD not set, skipping dynamic auth",
             )
             return
 
@@ -274,7 +321,7 @@ class PlaywrightMCPBridge:
                     el.dispatchEvent(new Event('input',  { bubbles: true, cancelable: true }));
                     el.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
                 }
-                const emailInput = document.querySelector('input[type="email"], input[name="email"], input[autocomplete="email"], input[autocomplete="username"]');
+                const emailInput = document.querySelector('input[type="email"], input[name="email"], input[name="username"], input[id="username"], input[id="email"], input[autocomplete="email"], input[autocomplete="username"]');
                 const passInput  = document.querySelector('input[type="password"], input[name="password"], input[autocomplete="current-password"]');
                 if (emailInput) setReactInputValue(emailInput, __EMAIL_JSON__);
                 if (passInput)  setReactInputValue(passInput,  __PASSWORD_JSON__);

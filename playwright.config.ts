@@ -19,9 +19,10 @@ const getDomainSlug = (urlStr: string): string => {
 };
 
 const useAuth = process.env.NO_AUTH !== '1' && process.env.USE_AUTH !== '0';
-const configuredBaseUrl = process.env.BASE_URL || 'http://localhost:3000';
-let candidateAuthFile = process.env.AUTH_STATE_PATH || resolve(`playwright/.auth/${getDomainSlug(configuredBaseUrl)}.json`);
-if (!fs.existsSync(candidateAuthFile)) {
+const configuredBaseUrl = process.env.PLAYWRIGHT_BASE_URL || process.env.BASE_URL || 'http://localhost:3000';
+const explicitAuthFile = process.env.PLAYWRIGHT_STORAGE_STATE || process.env.AUTH_STATE_PATH;
+let candidateAuthFile = explicitAuthFile || resolve(`playwright/.auth/${getDomainSlug(configuredBaseUrl)}.json`);
+if (!explicitAuthFile && !fs.existsSync(candidateAuthFile)) {
   const slug = getDomainSlug(configuredBaseUrl);
   const altSlug = slug.startsWith('www_') ? slug.slice(4) : `www_${slug}`;
   const altFile = resolve(`playwright/.auth/${altSlug}.json`);
@@ -30,6 +31,26 @@ if (!fs.existsSync(candidateAuthFile)) {
   }
 }
 const resolvedStorageState = (useAuth && fs.existsSync(candidateAuthFile)) ? candidateAuthFile : undefined;
+
+let parsedExtraHttpHeaders: Record<string, string> | undefined = undefined;
+if (process.env.EXTRA_HTTP_HEADERS) {
+  try {
+    const rawHeaders = JSON.parse(process.env.EXTRA_HTTP_HEADERS);
+    if (rawHeaders && typeof rawHeaders === 'object' && !Array.isArray(rawHeaders)) {
+      const normalized: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        if (typeof k === 'string' && typeof v === 'string') {
+          normalized[k] = v;
+        }
+      }
+      if (Object.keys(normalized).length > 0) {
+        parsedExtraHttpHeaders = normalized;
+      }
+    }
+  } catch {
+    // Ignore malformed EXTRA_HTTP_HEADERS JSON
+  }
+}
 
 const isHeaded = 
   process.env.HEADED === '1' || 
@@ -77,7 +98,9 @@ export default defineConfig({
 
 
   use: {
-    baseURL: process.env.BASE_URL || 'http://localhost:3000',
+    baseURL: configuredBaseUrl,
+    ...(resolvedStorageState ? { storageState: resolvedStorageState } : {}),
+    ...(parsedExtraHttpHeaders ? { extraHTTPHeaders: parsedExtraHttpHeaders } : {}),
     actionTimeout: 25000,
     navigationTimeout: 45000,
     trace: 'retain-on-failure',

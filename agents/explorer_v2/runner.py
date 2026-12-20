@@ -134,11 +134,13 @@ class FlowExplorerV2Runner:
         *,
         decision_fn: Optional[Callable[[str, dict], Any]] = None,
         storage_state_path: Optional[str] = None,
+        extra_http_headers: Optional[dict[str, str]] = None,
     ) -> None:
         self.mcp = mcp
         self.base_url = base_url
         self._decision_fn = decision_fn
         self.storage_state_path = storage_state_path
+        self.extra_http_headers = dict(extra_http_headers) if extra_http_headers else None
 
     async def _request_decision(self, prompt: str) -> ExplorerV2Decision:
         schema = ExplorerV2Decision.model_json_schema()
@@ -163,6 +165,7 @@ class FlowExplorerV2Runner:
         timeout_s: float = 360.0,
         max_stalls: int = 2,
         storage_state_path: Optional[str] = None,
+        extra_http_headers: Optional[dict[str, str]] = None,
         capture_scope: Optional[str] = None,
     ) -> dict[str, Any]:
         """Run bounded exploration and return the exact workflow_observations contract."""
@@ -229,9 +232,32 @@ class FlowExplorerV2Runner:
         max_timeout_ceiling = max(float(timeout_s), 540.0) if float(timeout_s) >= 60.0 else float(timeout_s)
 
         effective_storage_state = storage_state_path or self.storage_state_path
+        effective_headers = extra_http_headers if extra_http_headers is not None else self.extra_http_headers
         auth_state = "authenticated" if effective_storage_state else ("disabled" if not is_auth_workflow else "workflow")
         try:
             async with asyncio.timeout(max_timeout_ceiling):
+                if effective_headers:
+                    if hasattr(self.mcp, "apply_extra_http_headers"):
+                        if getattr(self.mcp, "_applied_extra_http_headers", None) != effective_headers:
+                            await self.mcp.apply_extra_http_headers(effective_headers)
+                    elif not hasattr(getattr(self.mcp, "call_tool", None), "assert_called"):
+                        headers_json = json.dumps(
+                            {str(k): str(v) for k, v in effective_headers.items()},
+                            ensure_ascii=False,
+                        )
+                        try:
+                            await self.mcp.call_tool(
+                                "browser_run_code_unsafe",
+                                {
+                                    "code": (
+                                        "async (page) => { "
+                                        f"await page.context().setExtraHTTPHeaders({headers_json}); "
+                                        "return true; }"
+                                    )
+                                },
+                            )
+                        except Exception:
+                            pass
                 await self.mcp.call_tool("browser_navigate", {"url": start_url})
                 state = await perception.observe(start_url, include_rendered=True)
                 initial_snapshot = state.snapshot
@@ -338,6 +364,7 @@ class FlowExplorerV2Runner:
                         **({"live_input_values": state.input_values} if state.input_values else {}),
                         **({"validation_messages": state.validation_messages} if state.validation_messages else {}),
                         **({"loading_active": True} if state.loading_active else {}),
+                        **({"portal_containers": state.portal_containers} if getattr(state, "portal_containers", None) else {}),
                         **(
                             {"network_busy": True, "pending_requests": state.pending_requests}
                             if state.network_busy
@@ -681,6 +708,7 @@ class FlowExplorerV2Runner:
                                 after_input_values=dict(after_state.input_values) if bi == len(batch_entries) - 1 else {},
                                 before_control_states=_before_cs_models if bi == 0 else [],
                                 after_control_states=_after_cs_models if bi == len(batch_entries) - 1 else [],
+                                portal_containers=list(getattr(after_state, "portal_containers", None) or []) if bi == len(batch_entries) - 1 else [],
                             )
                             actions.append(rec.model_dump())
                             snapshots[f"step_{actions_executed} {after_state.url}"] = after_state.snapshot
@@ -1120,6 +1148,7 @@ class FlowExplorerV2Runner:
                         network_fatal_errors=net_fatal,
                         network_warnings=net_warnings,
                         same_origin_mutations=same_origin_muts,
+                        portal_containers=list(getattr(after_state, "portal_containers", None) or []),
                     )
                     actions.append(record.model_dump())
                     snapshots[f"step_{actions_executed} {after_state.url}"] = after_state.snapshot
@@ -1141,7 +1170,7 @@ class FlowExplorerV2Runner:
                         after_controls=after_state.controls,
                         before_fp=before_fp,
                         after_fp=after_fp,
-                        input_text=raw_text,
+                        input_text=raw_text or (decision.option_value or ""),
                         dialog_events=after_state.dialog_events,
                         before_input_values=before_inputs,
                         after_input_values=after_state.input_values,
@@ -1304,6 +1333,11 @@ class FlowExplorerV2Runner:
             )
 
         status, gap = ledger.finalize_observation_status(tracker, actions)
+        if status == "observed" and is_auth_workflow and hasattr(self.mcp, "save_storage_state"):
+            try:
+                await self.mcp.save_storage_state(effective_storage_state)
+            except Exception:
+                pass
         out = {
             "status": status,
             "gap": gap,

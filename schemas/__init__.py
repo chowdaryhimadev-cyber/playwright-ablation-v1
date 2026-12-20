@@ -199,6 +199,24 @@ class ControlSnapshot(BaseModel):
 
     role_index: int = Field(default=0, ge=0)
 
+    aria_checked: Optional[str] = None
+
+    aria_selected: Optional[str] = None
+
+    aria_expanded: Optional[str] = None
+
+    aria_pressed: Optional[str] = None
+
+    aria_invalid: Optional[str] = None
+
+    aria_valuetext: Optional[str] = None
+
+    contenteditable: bool = False
+
+    portal_trigger_key: Optional[str] = None
+
+    portal_role: Optional[str] = None
+
 
 
 
@@ -246,6 +264,8 @@ class WorkflowActionObservation(BaseModel):
     network_warnings: List[Dict[str, Any]] = Field(default_factory=list)
 
     same_origin_mutations: List[Dict[str, Any]] = Field(default_factory=list)
+
+    portal_containers: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 
@@ -2225,7 +2245,25 @@ class AuthHandshakeResult(BaseModel):
 
 # Re-export TestPlanIR
 
-from schemas.test_plan_ir import TestPlanIR, LocatorChainIR, PomMethodIR, SpecCallIR, AssertionIR, MatchMode, FrameSelectorIR, ContainerScopeIR, ActionStepIR, ActionKind, AssertionKind, ProvenanceTag, IRCompilationError
+from schemas.test_plan_ir import (
+    TestPlanIR,
+    LocatorChainIR,
+    PomMethodIR,
+    SpecCallIR,
+    AssertionIR,
+    MatchMode,
+    FrameSelectorIR,
+    ContainerScopeIR,
+    ActionStepIR,
+    ActionKind,
+    AssertionKind,
+    ProvenanceTag,
+    IRCompilationError,
+    TraceStep,
+    TraceTarget,
+    CompactWorkflowTrace,
+    is_volatile_assertion_text,
+)
 
 
 

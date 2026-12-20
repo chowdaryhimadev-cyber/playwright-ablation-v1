@@ -23,6 +23,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -34,6 +35,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 _logger = logging.getLogger(__name__)
 
@@ -84,6 +86,23 @@ _HTTP_5XX_RE = re.compile(
     r"(?:\bHTTP(?:/[\d.]+)?\s+5\d{2}\b|\bstatus(?:\s+code)?\s*[:=]?\s*5\d{2}\b|\b50[0234]\b\s*(?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout))",
     re.I,
 )
+_RATE_LIMIT_OR_BOT_RE = re.compile(
+    r"(?:\b429\b[^\n]*(?:too many requests|rate\s*limit)|too many requests|rate\s*limit|captcha|verify you are human|cloudflare|bot detection|access denied)",
+    re.I,
+)
+_UNREACHABLE_HOST_RE = re.compile(
+    r"(?:ENOTFOUND|ECONNREFUSED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ETIMEDOUT|EAI_AGAIN|net::ERR_)",
+    re.I,
+)
+_AUTH_EXPIRY_OUTPUT_RE = re.compile(
+    r"(?:\b401\s+Unauthorized\b|\b403\s+Forbidden\b|AUTH_SESSION_EXPIRED|\bstatus(?:\s+code)?\s*[:=]?\s*40[13]\b)",
+    re.I,
+)
+_APP_REGRESSION_OUTPUT_RE = re.compile(
+    r"(?:\[QA_APP_REGRESSION_5XX\]|Backend HTTP 5xx regression detected|same_origin_mutation_[A-Z]+_5\d{2})",
+    re.I,
+)
+_MUTATION_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _DOWNSTREAM_LOCATOR_TIMEOUT_RE = re.compile(
     r"(?:locator\.(?:click|hover|fill|selectOption|check|uncheck|press|waitFor):.*(?:Timeout \d+ms exceeded|Test timeout of \d+ms exceeded)|"
     r"waiting for (?:locator|getBy\w+)|strict mode violation|Test timeout of \d+ms exceeded)",
@@ -98,6 +117,20 @@ def compute_ablation_worker_timeout_ms(baseline_step_ms: float | None = None) ->
     return min(8000, max(3000, round(3 * float(baseline_step_ms))))
 
 
+def compute_per_action_timeout_ms(baseline_step_ms: float | None = None) -> int:
+    """M2 per-action timeout bounded to [5000ms, 20000ms] (default 8000ms if unmeasured)."""
+    if baseline_step_ms is None or baseline_step_ms <= 0:
+        return 8000
+    return min(20000, max(5000, round(3 * float(baseline_step_ms))))
+
+
+def compute_whole_worker_subprocess_timeout_ms(baseline_total_ms: float | None = None) -> int:
+    """M2 whole-worker test timeout bounded to [15000ms, 60000ms] (default 30000ms if unmeasured)."""
+    if baseline_total_ms is None or baseline_total_ms <= 0:
+        return 30000
+    return min(60000, max(15000, int(2.5 * float(baseline_total_ms))))
+
+
 def compute_ablation_test_timeout_ms(spec_code: str) -> int:
     """Compute Playwright test timeout for ablation with headroom above any spec expect timeout."""
     max_expect_ms = max(
@@ -107,36 +140,117 @@ def compute_ablation_test_timeout_ms(spec_code: str) -> int:
     return max(45_000, max_expect_ms + 20_000)
 
 
+def _normalized_origin(url: str | None) -> str:
+    if not url:
+        return ""
+    try:
+        parsed = urlparse(str(url))
+        if not parsed.scheme or not parsed.hostname:
+            return ""
+        scheme = parsed.scheme.lower()
+        port = parsed.port or (443 if scheme == "https" else (80 if scheme == "http" else 0))
+        return f"{scheme}://{parsed.hostname.lower()}:{port}"
+    except Exception:
+        return ""
+
+
+def _event_origin_class(ev: dict[str, Any], base_origin: str | None) -> str:
+    oc = str(ev.get("origin_class") or "").strip()
+    if oc:
+        return oc
+    base_norm = _normalized_origin(base_origin)
+    req_norm = _normalized_origin(ev.get("url"))
+    if base_norm and req_norm:
+        return "same_origin" if base_norm == req_norm else "third_party"
+    return ""
+
+
+def _is_same_origin_5xx_event(ev: dict[str, Any], base_origin: str | None = None) -> bool:
+    try:
+        status = int(ev.get("status") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not (500 <= status <= 599):
+        return False
+    origin_cls = _event_origin_class(ev, base_origin)
+    reason = str(ev.get("reason") or "")
+    if origin_cls != "same_origin" and not (origin_cls == "" and reason.startswith("same_origin_")):
+        return False
+    method = str(ev.get("method") or "").upper()
+    after_step_k = bool(ev.get("after_step_k", False))
+    return after_step_k or method in _MUTATION_HTTP_METHODS or "same_origin_mutation" in reason
+
+
 def classify_single_action_outcome(
     returncode: int,
     combined_output: str,
     *,
     normal_passed: bool = True,
+    network_events: list[dict[str, Any]] | None = None,
+    base_origin: str | None = None,
 ) -> tuple[str, str]:
     """
     Return `(classification, detailed_verdict)` for a `single_action` mutant:
-      - `("killed", "KILLED_DIRECT")`  : direct expect() assertion failure
-      - `("killed", "KILLED_COUPLED")` : downstream locator/visibility timeout strictly AFTER STEP_K_MARKER on clean baseline
-      - `("survived", "SURVIVED")`     : test still passed green
-      - `("errored", "INFRA_ERROR")`   : pre-step-k timeout, page crash, HTTP 5xx, compile/runtime crash, or dirty baseline
+      - `("killed", "KILLED_DIRECT")`         : direct expect() assertion failure
+      - `("killed", "KILLED_COUPLED")`        : downstream locator/visibility timeout strictly AFTER STEP_K_MARKER on clean baseline
+      - `("survived", "SURVIVED")`            : test still passed green
+      - `("app_regression", "APP_REGRESSION")`: same-origin 5xx during/after user mutation (never masked as INFRA_ERROR)
+      - `("errored", "INFRA_ERROR")`          : 429/CAPTCHA/DNS/pre-step-k timeout or auth expiry, page crash, compile crash, or dirty baseline
     """
     if not normal_passed:
         return "errored", "INFRA_ERROR"
-    if returncode == 0:
-        return "survived", "SURVIVED"
     text = combined_output or ""
-    if (
-        _INFRA_ERROR_RE.search(text)
-        or _COMPILE_OR_RUNTIME_CRASH_RE.search(text)
-        or _HTTP_5XX_RE.search(text)
-        or "page crashed" in text.lower()
-    ):
-        return "errored", "INFRA_ERROR"
+    events = [ev for ev in (network_events or []) if isinstance(ev, dict)]
     has_assertion_fail = bool(_ASSERTION_FAIL_RE.search(text))
     has_locator_action_timeout = bool(_LOCATOR_ACTION_TIMEOUT_RE.search(text))
+    marker_reached = STEP_K_MARKER in text or any(bool(ev.get("after_step_k")) for ev in events)
+
+    has_rate_limit_event = any(int(ev.get("status") or 0) == 429 for ev in events if str(ev.get("status") or "").isdigit())
+    hard_infra = (
+        has_rate_limit_event
+        or bool(_RATE_LIMIT_OR_BOT_RE.search(text))
+        or bool(_UNREACHABLE_HOST_RE.search(text))
+        or bool(_COMPILE_OR_RUNTIME_CRASH_RE.search(text))
+        or "page crashed" in text.lower()
+        or any(
+            tok in text.lower()
+            for tok in (
+                "browsertype.launch",
+                "executable doesn't exist",
+                "host system is missing dependencies",
+                "no tests found",
+                "cannot find module",
+                "missing required external fixture env var:",
+                "please run the following command to download new browsers",
+                "target page, context or browser has been closed",
+                "browser closed",
+            )
+        )
+    )
+    if hard_infra:
+        return "errored", "INFRA_ERROR"
+
+    has_pre_step_k_auth_event = any(
+        _event_origin_class(ev, base_origin) == "same_origin"
+        and str(ev.get("status") or "").isdigit()
+        and int(ev.get("status") or 0) in (401, 403)
+        and not bool(ev.get("after_step_k", False))
+        for ev in events
+    )
+    if (has_pre_step_k_auth_event or (not marker_reached and _AUTH_EXPIRY_OUTPUT_RE.search(text))) and not has_assertion_fail:
+        return "errored", "INFRA_ERROR"
+
+    has_same_origin_5xx = any(_is_same_origin_5xx_event(ev, base_origin) for ev in events)
+    if has_same_origin_5xx or _APP_REGRESSION_OUTPUT_RE.search(text):
+        return "app_regression", "APP_REGRESSION"
+
+    if returncode == 0:
+        return "survived", "SURVIVED"
+
+    if _INFRA_ERROR_RE.search(text) or _HTTP_5XX_RE.search(text):
+        return "errored", "INFRA_ERROR"
     if has_assertion_fail and not has_locator_action_timeout:
         return "killed", "KILLED_DIRECT"
-    marker_reached = STEP_K_MARKER in text
     if marker_reached and (_DOWNSTREAM_LOCATOR_TIMEOUT_RE.search(text) or _COUPLED_ACTION_TIMEOUT_RE.search(text)):
         return "killed", "KILLED_COUPLED"
     if not marker_reached:
@@ -398,14 +512,85 @@ def extract_failed_assertion(output: str) -> str:
     return ""
 
 
-def _append_state_capture_hook(spec_code: str, out_file: Path) -> str:
-    """Append a lightweight afterEach hook that captures final state ONLY when the ablated spec passes."""
+def _append_state_capture_hook(
+    spec_code: str,
+    out_file: Path,
+    network_out_file: Path | None = None,
+) -> str:
+    """Append beforeEach/afterEach hooks capturing network/console telemetry unconditionally and final state on pass."""
     has_fs = bool(re.search(r"import\s+.*\bfs\b.*from\s+['\"](?:node:)?fs['\"]", spec_code))
     prefix = "" if has_fs else "import * as __ablationFs from 'node:fs';\n"
     fs_ident = "fs" if has_fs else "__ablationFs"
     out_literal = json.dumps(str(out_file.resolve()))
+    net_file = network_out_file or out_file.with_name("ablated_network_events.json")
+    net_literal = json.dumps(str(net_file.resolve()))
     hook = (
-        f"\n\ntest.afterEach(async ({{ page }}, testInfo) => {{\n"
+        f"\n\nlet __ablationAfterStepK = false;\n"
+        f"let __ablationBaseOrigin = '';\n"
+        f"const __ablationNetEvents: Array<{{ method: string; url: string; status: number; origin_class: string; after_step_k: boolean }}> = [];\n"
+        f"let __ablationOnResponse: ((res: any) => void) | null = null;\n"
+        f"let __ablationOnConsole: ((msg: any) => void) | null = null;\n"
+        f"let __ablationOrigLog: ((...args: any[]) => void) | null = null;\n\n"
+        f"test.beforeEach(async ({{ page }}) => {{\n"
+        f"  __ablationAfterStepK = false;\n"
+        f"  __ablationNetEvents.length = 0;\n"
+        f"  try {{\n"
+        f"    const envBase = process.env.PLAYWRIGHT_BASE_URL || process.env.BASE_URL || '';\n"
+        f"    __ablationBaseOrigin = envBase ? new URL(envBase).origin : '';\n"
+        f"  }} catch {{ __ablationBaseOrigin = ''; }}\n"
+        f"  __ablationOrigLog = console.log;\n"
+        f"  console.log = (...args: any[]) => {{\n"
+        f"    try {{\n"
+        f"      if (args.some((a) => String(a).includes({json.dumps(STEP_K_MARKER)}))) {{\n"
+        f"        __ablationAfterStepK = true;\n"
+        f"      }}\n"
+        f"    }} catch {{}}\n"
+        f"    if (__ablationOrigLog) __ablationOrigLog.apply(console, args);\n"
+        f"  }};\n"
+        f"  __ablationOnConsole = (msg: any) => {{\n"
+        f"    try {{\n"
+        f"      if (String(msg?.text?.() || '').includes({json.dumps(STEP_K_MARKER)})) {{\n"
+        f"        __ablationAfterStepK = true;\n"
+        f"      }}\n"
+        f"    }} catch {{}}\n"
+        f"  }};\n"
+        f"  __ablationOnResponse = (res: any) => {{\n"
+        f"    try {{\n"
+        f"      const status = Number(res.status());\n"
+        f"      if (status < 400) return;\n"
+        f"      const reqUrl = String(res.url() || '');\n"
+        f"      let reqOrigin = '';\n"
+        f"      try {{ reqOrigin = new URL(reqUrl).origin; }} catch {{}}\n"
+        f"      let pageOrigin = __ablationBaseOrigin;\n"
+        f"      try {{\n"
+        f"        const cur = page.url();\n"
+        f"        if (cur && cur.startsWith('http')) pageOrigin = new URL(cur).origin;\n"
+        f"      }} catch {{}}\n"
+        f"      if (!pageOrigin && reqOrigin) pageOrigin = reqOrigin;\n"
+        f"      const origin_class = (pageOrigin && reqOrigin === pageOrigin) ? 'same_origin' : 'third_party';\n"
+        f"      if (origin_class === 'same_origin' && __ablationNetEvents.length < 100) {{\n"
+        f"        __ablationNetEvents.push({{\n"
+        f"          method: String(res.request().method() || 'GET').toUpperCase(),\n"
+        f"          url: reqUrl.slice(0, 500),\n"
+        f"          status,\n"
+        f"          origin_class,\n"
+        f"          after_step_k: __ablationAfterStepK,\n"
+        f"        }});\n"
+        f"      }}\n"
+        f"    }} catch {{}}\n"
+        f"  }};\n"
+        f"  page.on('console', __ablationOnConsole);\n"
+        f"  page.on('response', __ablationOnResponse);\n"
+        f"}});\n\n"
+        f"test.afterEach(async ({{ page }}, testInfo) => {{\n"
+        f"  try {{\n"
+        f"    if (__ablationOnResponse) page.off('response', __ablationOnResponse);\n"
+        f"    if (__ablationOnConsole) page.off('console', __ablationOnConsole);\n"
+        f"    if (__ablationOrigLog) console.log = __ablationOrigLog;\n"
+        f"  }} catch {{}}\n"
+        f"  try {{\n"
+        f"    {fs_ident}.writeFileSync({net_literal}, JSON.stringify(__ablationNetEvents), 'utf8');\n"
+        f"  }} catch {{}}\n"
         f"  if (testInfo.status !== 'passed') return;\n"
         f"  try {{\n"
         f"    const aria_snapshot = await page.locator('body').ariaSnapshot().catch(() => '');\n"
@@ -437,6 +622,18 @@ def _read_ablated_observation(out_file: Path) -> dict[str, Any] | None:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def _read_ablated_network_events(net_file: Path) -> list[dict[str, Any]]:
+    if not net_file.exists():
+        return []
+    try:
+        data = json.loads(net_file.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [ev for ev in data if isinstance(ev, dict)]
+    except Exception:
+        pass
+    return []
 
 
 def run_lifecycle_hook(
@@ -484,6 +681,8 @@ def _execute_single_ablation(
     teardown_cmd: str | None = None,
     hook_lock: threading.Lock | None = None,
     baseline_step_ms: float | None = None,
+    baseline_total_ms: float | None = None,
+    extra_http_headers: dict[str, str] | None = None,
     normal_passed: bool = True,
 ) -> dict[str, Any]:
     repo_root = Path(__file__).resolve().parents[1]
@@ -499,8 +698,12 @@ def _execute_single_ablation(
     env["ABLATION_RUN_ID"] = resolved_run_id
     if storage_state_path:
         env["PLAYWRIGHT_STORAGE_STATE"] = str(Path(storage_state_path).resolve())
+    if extra_http_headers:
+        env["EXTRA_HTTP_HEADERS"] = json.dumps(extra_http_headers)
     env.setdefault("NODE_PATH", str(repo_root / "node_modules"))
+    net_events_file = stage_root / "ablated_network_events.json"
     exec_result: dict[str, Any] | None = None
+    effective_subproc_timeout = timeout_seconds
     try:
         if spec_path.parent.name == "tests":
             output_src = spec_path.parent.parent
@@ -511,33 +714,61 @@ def _execute_single_ablation(
                 ignore=shutil.ignore_patterns("test-results", "logs", "*.webm", "*.zip", "*.png"),
             )
             staged_spec = output_dst / "tests" / spec_path.name
-            staged_spec.write_text(_append_state_capture_hook(ablated_spec, stage_root / "ablated_final_state.json"), encoding="utf-8")
+            staged_spec.write_text(
+                _append_state_capture_hook(
+                    ablated_spec,
+                    stage_root / "ablated_final_state.json",
+                    network_out_file=net_events_file,
+                ),
+                encoding="utf-8",
+            )
             if pom_path and pom_path.parent.name == "pages":
                 staged_pom = output_dst / "pages" / pom_path.name
                 staged_pom.write_text(ablated_pom, encoding="utf-8")
         else:
             staged_spec = stage_root / spec_path.name
-            staged_spec.write_text(_append_state_capture_hook(ablated_spec, stage_root / "ablated_final_state.json"), encoding="utf-8")
+            staged_spec.write_text(
+                _append_state_capture_hook(
+                    ablated_spec,
+                    stage_root / "ablated_final_state.json",
+                    network_out_file=net_events_file,
+                ),
+                encoding="utf-8",
+            )
             if pom_path:
                 staged_pom = stage_root / pom_path.name
                 staged_pom.write_text(ablated_pom, encoding="utf-8")
 
         cfg_file = stage_root / "playwright.ablation.config.mjs"
         test_dir_rel = "output/tests" if spec_path.parent.name == "tests" else "."
-        worker_timeout_ms = compute_ablation_worker_timeout_ms(baseline_step_ms)
         spec_expect_ms = max(
             (int(m.group(1)) for m in _SPEC_EXPECT_TIMEOUT_RE.finditer(ablated_spec or "")),
             default=0,
         )
-        effective_expect_ms = max(worker_timeout_ms, spec_expect_ms)
-        abl_test_timeout_ms = max(worker_timeout_ms * 3, effective_expect_ms + 8_000)
-        use_opts = f"{{ headless: true, actionTimeout: {worker_timeout_ms} }}"
+        if baseline_total_ms is not None:
+            per_action_ms = compute_per_action_timeout_ms(baseline_step_ms)
+            whole_worker_ms = compute_whole_worker_subprocess_timeout_ms(baseline_total_ms)
+            worker_timeout_ms = per_action_ms
+            effective_expect_ms = max(per_action_ms, spec_expect_ms)
+            abl_test_timeout_ms = max(whole_worker_ms, effective_expect_ms + 8_000, per_action_ms * 3)
+            effective_subproc_timeout = max(15, math.ceil(abl_test_timeout_ms / 1000.0) + 10)
+        else:
+            worker_timeout_ms = compute_ablation_worker_timeout_ms(baseline_step_ms)
+            effective_expect_ms = max(worker_timeout_ms, spec_expect_ms)
+            abl_test_timeout_ms = max(worker_timeout_ms * 3, effective_expect_ms + 8_000)
+            effective_subproc_timeout = max(15, min(timeout_seconds, int(abl_test_timeout_ms / 1000) + 15))
+
+        use_parts = [
+            "headless: true",
+            f"actionTimeout: {worker_timeout_ms}",
+            "baseURL: process.env.PLAYWRIGHT_BASE_URL || process.env.BASE_URL || undefined",
+        ]
         if storage_state_path:
             ss_literal = json.dumps(str(Path(storage_state_path).resolve()))
-            use_opts = (
-                f"{{ headless: true, actionTimeout: {worker_timeout_ms}, "
-                f"storageState: process.env.PLAYWRIGHT_STORAGE_STATE || {ss_literal} }}"
-            )
+            use_parts.append(f"storageState: process.env.PLAYWRIGHT_STORAGE_STATE || {ss_literal}")
+        if extra_http_headers:
+            use_parts.append(f"extraHTTPHeaders: {json.dumps(extra_http_headers)}")
+        use_opts = "{ " + ", ".join(use_parts) + " }"
         cfg_file.write_text(
             f"import {{ defineConfig }} from '@playwright/test';\n"
             f"export default defineConfig({{\n"
@@ -581,7 +812,6 @@ def _execute_single_ablation(
                 "--reporter=line",
                 "--retries=0",
             ]
-            effective_subproc_timeout = max(15, min(timeout_seconds, int(abl_test_timeout_ms / 1000) + 15))
             proc = subprocess.run(
                 cmd,
                 cwd=str(repo_root),
@@ -594,25 +824,40 @@ def _execute_single_ablation(
             )
             combined_output = (proc.stdout + "\n" + proc.stderr).strip()
             ablated_passed = proc.returncode == 0
+            abl_network_events = _read_ablated_network_events(net_events_file)
+            base_origin = env.get("PLAYWRIGHT_BASE_URL") or env.get("BASE_URL") or None
             if mode == "single_action":
                 sa_cls, sa_detailed = classify_single_action_outcome(
                     proc.returncode,
                     combined_output,
                     normal_passed=normal_passed,
+                    network_events=abl_network_events or None,
+                    base_origin=base_origin,
                 )
                 failed_cond = "" if ablated_passed else extract_failed_assertion(combined_output)
                 is_killed = sa_cls == "killed"
+                is_app_reg = sa_cls == "app_regression"
                 is_err = sa_cls == "errored"
+                verdict_str = (
+                    "KILLED"
+                    if is_killed
+                    else ("APP_REGRESSION" if is_app_reg else ("SURVIVED" if sa_cls == "survived" else "ERROR"))
+                )
+                abl_run_str = (
+                    "FAIL (APP_REGRESSION)"
+                    if is_app_reg
+                    else ("PASS" if ablated_passed else ("FAIL" if is_killed else "ERROR (INFRA_ERROR)"))
+                )
                 exec_result = {
-                    "verdict": "KILLED" if is_killed else ("SURVIVED" if sa_cls == "survived" else "ERROR"),
+                    "verdict": verdict_str,
                     "detailed_verdict": sa_detailed,
                     "classification": sa_cls,
                     "ablation_mode": mode,
                     "normal_run": "PASS" if normal_passed else "FAIL",
-                    "ablated_run": "PASS" if ablated_passed else ("FAIL" if is_killed else "ERROR (INFRA_ERROR)"),
+                    "ablated_run": abl_run_str,
                     "ablated_lines": ablated_lines,
                     "expect_lines": expect_lines,
-                    "failed_assertion_or_condition": failed_cond or (combined_output[-240:] if is_err else ""),
+                    "failed_assertion_or_condition": failed_cond or (combined_output[-240:] if (is_err or is_app_reg) else ""),
                     "workflow_related_failure": is_killed,
                     "infra_error_excluded": is_err,
                     "coupled_action_timeout": sa_detailed == "KILLED_COUPLED",
@@ -622,46 +867,27 @@ def _execute_single_ablation(
                     "setup_ran": setup_ran,
                     "worker_timeout_ms": worker_timeout_ms,
                 }
+                if abl_network_events:
+                    exec_result["network_events"] = abl_network_events
+                if sa_cls == "survived":
+                    _ab_obs = _read_ablated_observation(stage_root / "ablated_final_state.json")
+                    if _ab_obs is not None:
+                        exec_result["ablated_observation"] = _ab_obs
             else:
-                infra_error = (not ablated_passed) and bool(_INFRA_ERROR_RE.search(combined_output))
-                crash_error = (not ablated_passed) and bool(_COMPILE_OR_RUNTIME_CRASH_RE.search(combined_output))
-                verdict, coupled_timeout = classify_ablation_outcome(proc.returncode, combined_output)
-                failed_cond = "" if ablated_passed else extract_failed_assertion(combined_output)
-                workflow_failure = verdict == "KILLED"
-
-                if infra_error or crash_error or coupled_timeout:
-                    err_label = (
-                        "ERROR (COUPLED_ACTION_TIMEOUT)"
-                        if coupled_timeout
-                        else ("ERROR (COMPILE_OR_RUNTIME_CRASH)" if crash_error else "ERROR (INFRA_FAILURE)")
-                    )
+                has_app_reg = any(_is_same_origin_5xx_event(ev, base_origin) for ev in abl_network_events) or bool(
+                    _APP_REGRESSION_OUTPUT_RE.search(combined_output)
+                )
+                if has_app_reg:
+                    failed_cond = extract_failed_assertion(combined_output) or "Same-origin HTTP 5xx regression detected"
                     exec_result = {
-                        "verdict": "ERROR",
+                        "verdict": "APP_REGRESSION",
                         "ablation_mode": mode,
                         "normal_run": "PASS",
-                        "ablated_run": err_label,
-                        "ablated_lines": ablated_lines,
-                        "expect_lines": expect_lines,
-                        "failed_assertion_or_condition": failed_cond or combined_output[-240:],
-                        "workflow_related_failure": False,
-                        "infra_error_excluded": True,
-                        "coupled_action_timeout": coupled_timeout,
-                        "returncode": proc.returncode,
-                        "output": f"{err_label} during ablated run: {combined_output[-1000:]}",
-                        "run_id": resolved_run_id,
-                        "setup_ran": setup_ran,
-                        "worker_timeout_ms": worker_timeout_ms,
-                    }
-                else:
-                    res_dict = {
-                        "verdict": verdict,
-                        "ablation_mode": mode,
-                        "normal_run": "PASS",
-                        "ablated_run": "PASS" if ablated_passed else "FAIL",
+                        "ablated_run": "FAIL (APP_REGRESSION)",
                         "ablated_lines": ablated_lines,
                         "expect_lines": expect_lines,
                         "failed_assertion_or_condition": failed_cond,
-                        "workflow_related_failure": workflow_failure,
+                        "workflow_related_failure": False,
                         "infra_error_excluded": False,
                         "coupled_action_timeout": False,
                         "returncode": proc.returncode,
@@ -670,11 +896,65 @@ def _execute_single_ablation(
                         "setup_ran": setup_ran,
                         "worker_timeout_ms": worker_timeout_ms,
                     }
-                    if ablated_passed:
-                        _ab_obs = _read_ablated_observation(stage_root / "ablated_final_state.json")
-                        if _ab_obs is not None:
-                            res_dict["ablated_observation"] = _ab_obs
-                    exec_result = res_dict
+                    if abl_network_events:
+                        exec_result["network_events"] = abl_network_events
+                else:
+                    infra_error = (not ablated_passed) and bool(
+                        _INFRA_ERROR_RE.search(combined_output)
+                        or _RATE_LIMIT_OR_BOT_RE.search(combined_output)
+                        or _UNREACHABLE_HOST_RE.search(combined_output)
+                    )
+                    crash_error = (not ablated_passed) and bool(_COMPILE_OR_RUNTIME_CRASH_RE.search(combined_output))
+                    verdict, coupled_timeout = classify_ablation_outcome(proc.returncode, combined_output)
+                    failed_cond = "" if ablated_passed else extract_failed_assertion(combined_output)
+                    workflow_failure = verdict == "KILLED"
+
+                    if infra_error or crash_error or coupled_timeout:
+                        err_label = (
+                            "ERROR (COUPLED_ACTION_TIMEOUT)"
+                            if coupled_timeout
+                            else ("ERROR (COMPILE_OR_RUNTIME_CRASH)" if crash_error else "ERROR (INFRA_FAILURE)")
+                        )
+                        exec_result = {
+                            "verdict": "ERROR",
+                            "ablation_mode": mode,
+                            "normal_run": "PASS",
+                            "ablated_run": err_label,
+                            "ablated_lines": ablated_lines,
+                            "expect_lines": expect_lines,
+                            "failed_assertion_or_condition": failed_cond or combined_output[-240:],
+                            "workflow_related_failure": False,
+                            "infra_error_excluded": True,
+                            "coupled_action_timeout": coupled_timeout,
+                            "returncode": proc.returncode,
+                            "output": f"{err_label} during ablated run: {combined_output[-1000:]}",
+                            "run_id": resolved_run_id,
+                            "setup_ran": setup_ran,
+                            "worker_timeout_ms": worker_timeout_ms,
+                        }
+                    else:
+                        res_dict = {
+                            "verdict": verdict,
+                            "ablation_mode": mode,
+                            "normal_run": "PASS",
+                            "ablated_run": "PASS" if ablated_passed else "FAIL",
+                            "ablated_lines": ablated_lines,
+                            "expect_lines": expect_lines,
+                            "failed_assertion_or_condition": failed_cond,
+                            "workflow_related_failure": workflow_failure,
+                            "infra_error_excluded": False,
+                            "coupled_action_timeout": False,
+                            "returncode": proc.returncode,
+                            "output": combined_output[-1000:],
+                            "run_id": resolved_run_id,
+                            "setup_ran": setup_ran,
+                            "worker_timeout_ms": worker_timeout_ms,
+                        }
+                        if ablated_passed:
+                            _ab_obs = _read_ablated_observation(stage_root / "ablated_final_state.json")
+                            if _ab_obs is not None:
+                                res_dict["ablated_observation"] = _ab_obs
+                        exec_result = res_dict
     except subprocess.TimeoutExpired:
         exec_result = {
             "verdict": "ERROR",
@@ -683,11 +963,11 @@ def _execute_single_ablation(
             "ablated_run": "ERROR (TIMEOUT)",
             "ablated_lines": ablated_lines,
             "expect_lines": expect_lines,
-            "failed_assertion_or_condition": f"Timeout after {timeout_seconds}s",
+            "failed_assertion_or_condition": f"Timeout after {effective_subproc_timeout}s",
             "workflow_related_failure": False,
             "infra_error_excluded": True,
             "returncode": 124,
-            "output": f"Ablated run timed out after {timeout_seconds}s.",
+            "output": f"Ablated run timed out after {effective_subproc_timeout}s.",
             "run_id": resolved_run_id,
             "setup_ran": setup_ran,
         }
@@ -1040,6 +1320,8 @@ def run_action_ablation(
     serialize_hooks: bool = False,
     budget_tracker: Any = None,
     baseline_step_ms: float | None = None,
+    baseline_total_ms: float | None = None,
+    extra_http_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     Run Playwright on ablated temporary copies of `spec_path` (and `pom_path`)
@@ -1195,6 +1477,13 @@ def run_action_ablation(
     single_action_results: list[dict[str, Any]] = []
     survived_mutations: list[dict[str, Any]] = []
     mutation_score: float | None = None
+    killed_direct_count = 0
+    killed_coupled_count = 0
+    survived_count = 0
+    infra_error_count = 0
+    app_regression_count = 0
+    cap_reached_flag = False
+    budget_exceeded_flag = False
 
     if ablation_mode in ("single_action", "all"):
         mutants = generate_single_action_mutants(
@@ -1230,14 +1519,30 @@ def run_action_ablation(
                 teardown_cmd=teardown_cmd,
                 hook_lock=hook_lock,
                 baseline_step_ms=baseline_step_ms,
+                baseline_total_ms=baseline_total_ms,
+                extra_http_headers=extra_http_headers,
                 normal_passed=normal_passed,
             )
             if budget_tracker is not None:
                 budget_tracker.record_mutation(1)
             raw_v = str(res.get("verdict") or "ERROR").upper()
-            cls = str(res.get("classification") or ("killed" if raw_v == "KILLED" else ("survived" if raw_v == "SURVIVED" else "errored")))
-            detailed = str(res.get("detailed_verdict") or ("KILLED_DIRECT" if cls == "killed" else ("SURVIVED" if cls == "survived" else "INFRA_ERROR")))
-            return {
+            cls = str(
+                res.get("classification")
+                or (
+                    "app_regression"
+                    if raw_v == "APP_REGRESSION"
+                    else ("killed" if raw_v == "KILLED" else ("survived" if raw_v == "SURVIVED" else "errored"))
+                )
+            )
+            detailed = str(
+                res.get("detailed_verdict")
+                or (
+                    "APP_REGRESSION"
+                    if cls == "app_regression"
+                    else ("KILLED_DIRECT" if cls == "killed" else ("SURVIVED" if cls == "survived" else "INFRA_ERROR"))
+                )
+            )
+            entry: dict[str, Any] = {
                 "mutation_id": m["mutation_id"],
                 "step_index": m["step_index"],
                 "action_kind": m["action_kind"],
@@ -1253,9 +1558,14 @@ def run_action_ablation(
                 "teardown_ran": bool(res.get("teardown_ran", False)),
                 "teardown_exit_code": res.get("teardown_exit_code"),
                 "returncode": res.get("returncode"),
-                "error": res.get("failed_assertion_or_condition") if cls == "errored" else "",
+                "error": res.get("failed_assertion_or_condition") if (cls == "errored" or cls == "app_regression") else "",
                 "output": res.get("output", ""),
             }
+            if res.get("network_events"):
+                entry["network_events"] = res["network_events"]
+            if res.get("ablated_observation") is not None:
+                entry["ablated_observation"] = res["ablated_observation"]
+            return entry
 
         def _should_stop() -> bool:
             if budget_tracker is None:
@@ -1291,7 +1601,16 @@ def run_action_ablation(
         killed_coupled_count = sum(1 for r in single_action_results if r.get("detailed_verdict") == "KILLED_COUPLED")
         killed_count = killed_direct_count + killed_coupled_count
         survived_count = len(survived_mutations)
-        infra_error_count = sum(1 for r in single_action_results if r["classification"] == "errored")
+        app_regression_count = sum(
+            1
+            for r in single_action_results
+            if r.get("classification") == "app_regression" or r.get("detailed_verdict") == "APP_REGRESSION"
+        )
+        infra_error_count = sum(
+            1
+            for r in single_action_results
+            if r.get("classification") == "errored" and r.get("detailed_verdict") != "APP_REGRESSION"
+        )
         denom = killed_count + survived_count
         mutation_score = (killed_count / denom) if denom > 0 else None
 
@@ -1305,13 +1624,25 @@ def run_action_ablation(
         )
 
         if ablation_mode == "single_action":
-            overall_v = "SURVIVED" if survived_count > 0 else ("KILLED" if killed_count > 0 else "ERROR")
+            if app_regression_count > 0:
+                overall_v = "APP_REGRESSION"
+            elif survived_count > 0:
+                overall_v = "SURVIVED"
+            elif killed_count > 0:
+                overall_v = "KILLED"
+            else:
+                overall_v = "ERROR"
+            abl_run_label = (
+                "FAIL (APP_REGRESSION)"
+                if overall_v == "APP_REGRESSION"
+                else ("PASS" if overall_v == "SURVIVED" else ("FAIL" if overall_v == "KILLED" else "ERROR"))
+            )
             sa_payload: dict[str, Any] = {
                 "verdict": overall_v,
                 "ablation_mode": "single_action",
                 "ablation_engine": ablation_engine,
                 "normal_run": "PASS",
-                "ablated_run": "PASS" if overall_v == "SURVIVED" else ("FAIL" if overall_v == "KILLED" else "ERROR"),
+                "ablated_run": abl_run_label,
                 "observed_actions": observed_actions,
                 "selected_for_ablation": [r["target_property"] for r in single_action_results],
                 "neutralized_actions": [r["target_property"] for r in single_action_results],
@@ -1324,10 +1655,13 @@ def run_action_ablation(
                 "single_action_results": single_action_results,
                 "survived_mutations": survived_mutations,
                 "mutation_score": mutation_score,
+                "pre_hardening_score": mutation_score,
+                "post_hardening_score": mutation_score,
                 "killed_direct_count": killed_direct_count,
                 "killed_coupled_count": killed_coupled_count,
                 "survived_count": survived_count,
                 "infra_error_count": infra_error_count,
+                "app_regression_count": app_regression_count,
                 "CAP_REACHED": cap_reached_flag,
                 "BUDGET_EXCEEDED": budget_exceeded_flag,
                 "returncode": 0 if overall_v == "KILLED" else 1,
@@ -1363,6 +1697,9 @@ def run_action_ablation(
         setup_cmd=setup_cmd,
         teardown_cmd=teardown_cmd,
         hook_lock=hook_lock,
+        baseline_step_ms=baseline_step_ms,
+        baseline_total_ms=baseline_total_ms,
+        extra_http_headers=extra_http_headers,
     )
     modes: dict[str, Any] = {"full_workflow": full_res}
     primary_res = full_res
@@ -1397,6 +1734,10 @@ def run_action_ablation(
                 run_id=biz_run_id,
                 setup_cmd=setup_cmd,
                 teardown_cmd=teardown_cmd,
+                hook_lock=hook_lock,
+                baseline_step_ms=baseline_step_ms,
+                baseline_total_ms=baseline_total_ms,
+                extra_http_headers=extra_http_headers,
             )
             if biz_res.get("coupled_action_timeout"):
                 dest_path = extract_destination_url_path(spec_code)
@@ -1422,11 +1763,16 @@ def run_action_ablation(
                             run_id=f"{biz_run_id}-routed",
                             setup_cmd=setup_cmd,
                             teardown_cmd=teardown_cmd,
+                            hook_lock=hook_lock,
+                            baseline_step_ms=baseline_step_ms,
+                            baseline_total_ms=baseline_total_ms,
+                            extra_http_headers=extra_http_headers,
                         )
             modes["business_action"] = biz_res
-            if biz_res["verdict"] in ("SURVIVED", "ERROR"):
+            if biz_res["verdict"] in ("SURVIVED", "ERROR", "APP_REGRESSION"):
                 primary_res = biz_res
 
+    coarse_app_reg = 1 if primary_res.get("verdict") == "APP_REGRESSION" else 0
     result_payload = {
         "verdict": primary_res["verdict"],
         "ablation_mode": primary_res["ablation_mode"],
@@ -1452,13 +1798,28 @@ def run_action_ablation(
         "teardown_exit_code": primary_res.get("teardown_exit_code"),
         "auth_boundary_mode": auth_boundary_mode,
         "spec_path": str(spec_path),
+        "app_regression_count": coarse_app_reg,
+        "CAP_REACHED": False,
+        "BUDGET_EXCEEDED": False,
     }
     if ablation_mode == "all":
         result_payload["single_action_results"] = single_action_results
         result_payload["survived_mutations"] = survived_mutations
         result_payload["mutation_score"] = mutation_score
+        result_payload["pre_hardening_score"] = mutation_score
+        result_payload["post_hardening_score"] = mutation_score
+        result_payload["killed_direct_count"] = killed_direct_count
+        result_payload["killed_coupled_count"] = killed_coupled_count
+        result_payload["survived_count"] = survived_count
+        result_payload["infra_error_count"] = infra_error_count
+        result_payload["app_regression_count"] = max(coarse_app_reg, app_regression_count)
+        result_payload["CAP_REACHED"] = cap_reached_flag
+        result_payload["BUDGET_EXCEEDED"] = budget_exceeded_flag
     if budget_tracker is not None:
-        result_payload["budget_status"] = budget_tracker.to_status()
+        b_status = budget_tracker.to_status()
+        result_payload["budget_status"] = b_status
+        result_payload["CAP_REACHED"] = bool(result_payload.get("CAP_REACHED") or b_status.get("CAP_REACHED"))
+        result_payload["BUDGET_EXCEEDED"] = bool(result_payload.get("BUDGET_EXCEEDED") or b_status.get("BUDGET_EXCEEDED"))
     if primary_res.get("verdict") == "SURVIVED" and primary_res.get("ablated_observation"):
         result_payload["ablated_observation"] = primary_res["ablated_observation"]
     return result_payload
