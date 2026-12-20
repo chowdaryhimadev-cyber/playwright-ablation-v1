@@ -422,9 +422,13 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                     relRoute = "/";
                 }
             }
-            specLines.push(`// Pre-run ephemeral clean-state reset (zero cross-run pollution)`);
-            specLines.push(`await page.addInitScript(() => { try { window.localStorage.clear(); window.sessionStorage.clear(); } catch (_) {} });`);
-            specLines.push(`await page.context().clearCookies();`);
+            if (!ir.storage_state_path) {
+                specLines.push(`// Pre-run ephemeral clean-state reset (zero cross-run pollution)`);
+                specLines.push(`if (!process.env.PLAYWRIGHT_STORAGE_STATE && !process.env.AUTH_STATE_PATH) {`);
+                specLines.push(`  await page.addInitScript(() => { try { window.localStorage.clear(); window.sessionStorage.clear(); } catch (_) {} });`);
+                specLines.push(`  await page.context().clearCookies();`);
+                specLines.push(`}`);
+            }
             specLines.push(`await page.goto(${JSON.stringify(relRoute)});`);
         }
         else if (call.step_type === "pom_call" && call.pom_method) {

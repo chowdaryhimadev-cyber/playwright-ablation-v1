@@ -693,6 +693,7 @@ class PipelineOrchestratorV5:
             generator.generate_ui_fallback_fixture()
     # ── Phase 3: Codegen / Surgeon & AST Gatekeeper ──────────────────────────
     def _generation_scenario(self, contract, module, requirements) -> dict:
+        eff_ss = self._effective_storage_state_path()
         return {
             "module": module,
             "locators": contract.stable_locators + contract.moderate_locators,
@@ -703,6 +704,7 @@ class PipelineOrchestratorV5:
             "dom_observation": contract.dom_observation,
             "requirements": requirements,
             "supplied_intent": getattr(self, "workflow", None) or "",
+            "storage_state_path": str(eff_ss) if eff_ss is not None else None,
             "test_plan": {
                 "instructions": "Generate EXACTLY one test block for each requirement listed below. DO NOT group them into a single test.",
                 "tests_to_generate": [f"Test for {record['req_id']}: {record['description']}" for record in requirements],

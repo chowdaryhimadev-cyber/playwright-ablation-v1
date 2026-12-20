@@ -2508,6 +2508,7 @@ Return ONLY valid JSON matching SurgeonOutput.
                             compact_trace=compact_trace,
                             workflow_outcomes=effective_outcomes,
                             base_url=target_url,
+                            storage_state_path=scenario.get("storage_state_path"),
                         )
                         emit_test_plan_to_files(plan, str(temp_pom), str(temp_spec))
                         ir_pom = temp_pom.read_text(encoding="utf-8")

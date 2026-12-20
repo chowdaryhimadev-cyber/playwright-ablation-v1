@@ -390,3 +390,138 @@ def test_extra_http_headers_propagation_across_explorer_mcp_and_runner(tmp_path:
                 extra_http_headers={"X-Bad": 123},  # type: ignore[dict-item]
             )
         )
+
+
+def test_storage_state_preserves_session_cookies_and_guards_clean_reset(tmp_path: Path):
+    """When storage_state_path is set, emitter omits clearCookies/storage wipe; when None, reset is env-guarded; both pass AST validation."""
+    import subprocess
+    from main_v5 import PipelineOrchestratorV5
+    from schemas.test_plan_ir import (
+        ActionKind,
+        ActionRole,
+        ActionStepIR,
+        AssertionIR,
+        AssertionKind,
+        LocatorChainIR,
+        MatchMode,
+        PomMethodIR,
+        ProvenanceTag,
+        SpecCallIR,
+        TestPlanIR,
+    )
+    from utils.ir_compiler import emit_test_plan_to_files
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    def _make_plan(storage_state_path: str | None) -> TestPlanIR:
+        return TestPlanIR(
+            module_name="dashboard",
+            pom_class_name="DashboardPage",
+            pom_instance_name="dashboardPage",
+            test_title="View dashboard",
+            base_url_fallback="/dashboard",
+            storage_state_path=storage_state_path,
+            locators=[
+                LocatorChainIR(property_name="refreshBtn", role="button", value="Refresh", match_mode=MatchMode.EXACT),
+                LocatorChainIR(property_name="readyText", match_mode=MatchMode.TEXT_EXACT, value="Dashboard Ready"),
+            ],
+            methods=[
+                PomMethodIR(
+                    method_name="executeWorkflow",
+                    steps=[
+                        ActionStepIR(
+                            kind=ActionKind.CLICK,
+                            target_property="refreshBtn",
+                            action_role=ActionRole.BUSINESS_MUTATION,
+                        )
+                    ],
+                )
+            ],
+            spec_flow=[
+                SpecCallIR(step_type="goto", url_path="/dashboard"),
+                SpecCallIR(step_type="pom_call", pom_method="executeWorkflow"),
+                SpecCallIR(
+                    step_type="assertion",
+                    assertion=AssertionIR(
+                        obligation_id="O1",
+                        provenance=ProvenanceTag.OBSERVED_OUTCOME,
+                        description="Verify dashboard ready",
+                        kind=AssertionKind.TO_BE_VISIBLE,
+                        target_property="readyText",
+                    ),
+                ),
+            ],
+        )
+
+    def _assert_ast_valid(pom_p: Path, spec_p: Path) -> None:
+        res = subprocess.run(
+            ["node", str(repo_root / "validators" / "ast_validator.js"), str(pom_p), str(spec_p)],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"ast_validator.js failed:\n{res.stdout}\n{res.stderr}"
+
+    # 1. storage_state_path="auth.json" -> emits test.use({ storageState: ... }), NO clearCookies / localStorage.clear
+    auth_dir = tmp_path / "with_auth"
+    auth_pom = auth_dir / "pages" / "DashboardPage.ts"
+    auth_spec = auth_dir / "tests" / "dashboard.spec.ts"
+    emit_test_plan_to_files(_make_plan("auth.json"), str(auth_pom), str(auth_spec))
+    auth_spec_txt = auth_spec.read_text(encoding="utf-8")
+    assert "test.use({ storageState:" in auth_spec_txt
+    assert "clearCookies(" not in auth_spec_txt
+    assert "localStorage.clear" not in auth_spec_txt
+    assert "sessionStorage.clear" not in auth_spec_txt
+    _assert_ast_valid(auth_pom, auth_spec)
+
+    # 2. storage_state_path=None -> guarded clearCookies & addInitScript
+    noauth_dir = tmp_path / "no_auth"
+    noauth_pom = noauth_dir / "pages" / "DashboardPage.ts"
+    noauth_spec = noauth_dir / "tests" / "dashboard.spec.ts"
+    emit_test_plan_to_files(_make_plan(None), str(noauth_pom), str(noauth_spec))
+    noauth_spec_txt = noauth_spec.read_text(encoding="utf-8")
+    assert "test.use({ storageState:" not in noauth_spec_txt
+    assert "if (!process.env.PLAYWRIGHT_STORAGE_STATE && !process.env.AUTH_STATE_PATH)" in noauth_spec_txt
+    assert "addInitScript" in noauth_spec_txt
+    assert "clearCookies" in noauth_spec_txt
+    _assert_ast_valid(noauth_pom, noauth_spec)
+
+    # 3. PipelineOrchestratorV5._generation_scenario wires storage_state_path only when use_auth=True
+    auth_json = tmp_path / "auth.json"
+    auth_json.write_text(json.dumps({"cookies": [{"name": "sid", "value": "abc"}], "origins": []}), encoding="utf-8")
+    dummy_contract = type(
+        "DummyContract",
+        (),
+        {
+            "stable_locators": [],
+            "moderate_locators": [],
+            "steps": [],
+            "full_ax_snapshot": "",
+            "multi_state_snapshots": {},
+            "dom_observation": {},
+            "api_fixtures": [],
+            "precondition_actions": [],
+            "prerequisite_actions": [],
+            "active_modal_detected": False,
+        },
+    )()
+
+    orch_auth = PipelineOrchestratorV5(
+        prd_path=None,
+        base_url="https://app.example.test",
+        workflow="View dashboard",
+        use_auth=True,
+        storage_state_path=auth_json,
+    )
+    scen_auth = orch_auth._generation_scenario(dummy_contract, "dashboard", [])
+    assert scen_auth["storage_state_path"] == str(auth_json.resolve())
+
+    orch_noauth = PipelineOrchestratorV5(
+        prd_path=None,
+        base_url="https://app.example.test",
+        workflow="View dashboard",
+        use_auth=False,
+    )
+    scen_noauth = orch_noauth._generation_scenario(dummy_contract, "dashboard", [])
+    assert scen_noauth["storage_state_path"] is None
