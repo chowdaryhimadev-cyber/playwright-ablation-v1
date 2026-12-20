@@ -32,6 +32,13 @@ from schemas.test_plan_ir import (
     is_volatile_assertion_text,
 )
 from utils.ablation_hardener import SnapshotDeltaOracle
+from utils.locator_resolver import (
+    classify_action_value_binding,
+    classify_assertion_region,
+    disambiguate_locator_with_visibility,
+    extract_step_region_metadata,
+    resolve_unnamed_control_locator,
+)
 from utils.pipeline_contracts import AblationHardeningContext
 
 
@@ -1562,12 +1569,19 @@ def compile_trace_to_test_plan_ir(
 
             # Avoid redundant duplicate fills on the same target with the same value
             if not (raw_action_steps and raw_action_steps[-1].kind in (ActionKind.FILL, ActionKind.PRESS_SEQUENTIALLY) and raw_action_steps[-1].target_property == prop_name and raw_action_steps[-1].default_test_value == test_val):
+                _step_reg = extract_step_region_metadata(act)
+                _inferred_role = ActionRole.LOGIN_SETUP if (act.get("credential_env") or (isinstance(test_val, str) and test_val.startswith("${ENV:"))) else ActionRole.BUSINESS_MUTATION
+                _val_src, _secret_env = classify_action_value_binding(act, _inferred_role)
                 raw_action_steps.append(
                     ActionStepIR(
                         kind=step_kind,
                         target_property=prop_name,
                         step_index=_cur_step_index,
                         default_test_value=test_val,
+                        action_role=_inferred_role,
+                        value_source=_val_src,
+                        secret_env_var=_secret_env,
+                        target_region=_step_reg.get("target_region"),
                     )
                 )
 
@@ -5234,20 +5248,45 @@ def compile_trace_to_test_plan_ir(
                 )
             _all_checkpoints.append(_a.checkpoint)
 
-    # Disambiguate any un-scoped role+name locator that has >1 match in final snapshot (satisfies AST Rule 12)
+    # Propagate Stage-1 region metadata onto ActionStepIRs and AssertionCheckpoints / AssertionIRs
+    _step_regions_by_idx: dict[int, dict[str, Any]] = {}
+    _merged_region_meta: dict[str, Any] = {}
+    for _r_i, _r_act in enumerate(actions):
+        if isinstance(_r_act, dict):
+            _rm = extract_step_region_metadata(_r_act)
+            if _rm:
+                _s_idx = _r_act.get("step_index") if isinstance(_r_act.get("step_index"), int) else _r_i
+                _step_regions_by_idx[_s_idx] = _rm
+                _merged_region_meta = _rm
+    for _m in methods:
+        for _st in _m.steps:
+            if _st.target_region is None and _st.step_index is not None and _st.step_index in _step_regions_by_idx:
+                _st.target_region = _step_regions_by_idx[_st.step_index].get("target_region")
+    for _sc in spec_flow:
+        if _sc.step_type == "assertion" and _sc.assertion is not None:
+            _a = _sc.assertion
+            _exp_txt = _a.expected_value or (loc_by_prop[_a.target_property].value if _a.target_property and _a.target_property in loc_by_prop else None)
+            _r_scope, _src_reg = classify_assertion_region(_exp_txt, _merged_region_meta)
+            if _r_scope and _a.region_scope is None:
+                _a.region_scope = _r_scope
+                _a.source_region = _src_reg
+            if _a.checkpoint is not None and _a.checkpoint.region_scope is None and _r_scope:
+                _a.checkpoint.region_scope = _r_scope
+                _a.checkpoint.source_region = _src_reg
+
+    # Disambiguate duplicate locators via landmark scoping + visible_only (never on negative-only assertions)
+    _neg_kinds = {AssertionKind.NOT_TO_BE_VISIBLE, AssertionKind.TO_BE_HIDDEN, AssertionKind.NOT_TO_CONTAIN_TEXT, AssertionKind.NOT_TO_HAVE_TEXT}
+    _prop_assert_kinds: dict[str, set[AssertionKind]] = {}
+    for _sc in spec_flow:
+        if _sc.step_type == "assertion" and _sc.assertion is not None and _sc.assertion.target_property:
+            _prop_assert_kinds.setdefault(_sc.assertion.target_property, set()).add(_sc.assertion.kind)
     _snaps_raw = compact_trace.get("snapshots") if isinstance(compact_trace, dict) else None
     _snaps_vals = list(_snaps_raw.values()) if isinstance(_snaps_raw, dict) else (_snaps_raw if isinstance(_snaps_raw, list) else [])
-    if _snaps_vals:
-        _final_snap_nodes = parse_snapshot_nodes(str(_snaps_vals[-1]))
-        _role_name_counts = Counter(
-            ((n.get("role") or "").strip().lower(), (n.get("name") or "").strip().lower())
-            for n in _final_snap_nodes
-            if n.get("role") and n.get("name")
-        )
-        for _loc in locators:
-            if _loc.nth_index is None and _loc.container is None and _loc.role and _loc.value:
-                if _role_name_counts.get((_loc.role.strip().lower(), _loc.value.strip().lower()), 0) > 1:
-                    _loc.nth_index = 0
+    _final_snap_nodes = parse_snapshot_nodes(str(_snaps_vals[-1])) if _snaps_vals else []
+    for _loc in locators:
+        _p_kinds = _prop_assert_kinds.get(_loc.property_name, set())
+        _is_neg_only = bool(_p_kinds) and _p_kinds.issubset(_neg_kinds)
+        disambiguate_locator_with_visibility(_loc, _final_snap_nodes, is_negative_assertion=_is_neg_only)
 
     # 2. Deduplicate Page Object locators on (role, normalized_name, container_scope, match_mode, nth_index, frames)
     def _locator_sig(l: LocatorChainIR):
@@ -6021,45 +6060,13 @@ def _build_locator_chain_ir_impl(
 
 
 
-    # If role is present but raw_name is empty, check placeholder or label
-
-    if not raw_name:
-
-        placeholder = (target.get("placeholder") or "").strip()
-
-        if placeholder:
-
-            return LocatorChainIR(
-
-                property_name=property_name,
-
-                frames=frames,
-
-                match_mode=MatchMode.PLACEHOLDER_EXACT,
-
-                value=placeholder,
-
-                nth_index=target.get("observed_index") if target.get("observed_count", 1) > 1 else None,
-
-            )
-
-        label = (target.get("label") or target.get("aria_label") or "").strip()
-
-        if label:
-
-            return LocatorChainIR(
-
-                property_name=property_name,
-
-                frames=frames,
-
-                match_mode=MatchMode.LABEL_EXACT,
-
-                value=label,
-
-                nth_index=target.get("observed_index") if target.get("observed_count", 1) > 1 else None,
-
-            )
+    # If role is present but raw_name is empty (or echoes the role name), use ranked Stage-2 resolver
+    if not raw_name or (role and raw_name.strip().lower() == role):
+        _resolved = resolve_unnamed_control_locator(
+            target, property_name, frames, snapshot_records, is_zero_box=is_zero_box
+        )
+        if _resolved is not None:
+            return _resolved
 
 
 

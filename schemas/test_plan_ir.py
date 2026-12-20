@@ -26,6 +26,7 @@ COLLECTION_CONTAINER_ROLES = frozenset({"list", "table", "grid", "tree"})
 VALID_LANDMARK_ROLES = frozenset({
     "navigation",
     "main",
+    "search",
     "region",
     "dialog",
     "alertdialog",
@@ -44,6 +45,15 @@ VALID_LANDMARK_ROLES = frozenset({
     "menubar",
 })
 
+SAFE_UNNAMED_LANDMARK_ROLES = frozenset({
+    "main",
+    "search",
+    "banner",
+    "menu",
+    "menubar",
+    "dialog",
+})
+
 
 class MatchMode(str, Enum):
     EXACT = "exact"                              # getByRole(role, { name: '...', exact: true })
@@ -53,8 +63,9 @@ class MatchMode(str, Enum):
     TEXT_SUBSTRING = "text_substring"            # getByText('...', { exact: false })
     PLACEHOLDER_EXACT = "placeholder_exact"      # getByPlaceholder('...', { exact: true })
     LABEL_EXACT = "label_exact"                  # getByLabel('...', { exact: true })
+    TITLE_EXACT = "title_exact"                  # getByTitle('...', { exact: true })
     TEST_ID = "test_id"                          # getByTestId('...')
-    NONE = "none"                                # getByRole(role) — ONLY valid inside a ContainerScopeIR
+    NONE = "none"                                # getByRole(role) — ONLY valid inside a ContainerScopeIR or frameLocator
 
 
 class FrameSelectorIR(BaseModel):
@@ -93,8 +104,14 @@ class ContainerScopeIR(BaseModel):
 
     @model_validator(mode="after")
     def validate_scope_predicate(self) -> ContainerScopeIR:
-        if self.match_mode == MatchMode.EXACT and not self.name and not self.has_text and self.role not in ("main", "menu", "menubar"):
-            raise ValueError(f"Container role {self.role!r} requires name or has_text unless role in ('main', 'menu', 'menubar')")
+        if self.match_mode == MatchMode.EXACT and not self.name and not self.has_text and self.role not in SAFE_UNNAMED_LANDMARK_ROLES:
+            raise ValueError(
+                f"Container role {self.role!r} requires name or has_text unless role in {sorted(SAFE_UNNAMED_LANDMARK_ROLES)}"
+            )
+        if self.match_mode == MatchMode.NONE and not self.name and not self.has_text and self.role == "form":
+            raise ValueError(
+                "Unnamed ContainerScopeIR for role 'form' is forbidden (Chromium HTML-AAM does not expose unnamed <form>)"
+            )
         if self.match_mode == MatchMode.REGEX and not self.regex_pattern:
             raise ValueError("ContainerScopeIR with match_mode='regex' requires regex_pattern")
         return self
@@ -112,6 +129,7 @@ class LocatorChainIR(BaseModel):
     exact: Optional[bool] = None
     regex_flags: str = "i"
     nth_index: Optional[int] = Field(default=None, ge=0)
+    visible_only: bool = False
     is_collection_container: bool = False
     is_zero_box_wrapper: bool = False
     collection_item_role: Optional[Literal["listitem", "row", "treeitem", "gridcell"]] = None
@@ -128,7 +146,7 @@ class LocatorChainIR(BaseModel):
         if self.match_mode == MatchMode.NONE:
             if not self.role:
                 raise ValueError("match_mode='none' requires an explicit ARIA role")
-            if self.container is None:
+            if self.container is None and not self.frames:
                 raise ValueError(
                     f"Naked getByRole({self.role!r}) forbidden without a ContainerScopeIR (AST Rule 13)"
                 )
@@ -140,6 +158,7 @@ class LocatorChainIR(BaseModel):
             MatchMode.TEXT_SUBSTRING,
             MatchMode.PLACEHOLDER_EXACT,
             MatchMode.LABEL_EXACT,
+            MatchMode.TITLE_EXACT,
             MatchMode.TEST_ID,
         ):
             if not self.value or not self.value.strip():
@@ -448,6 +467,8 @@ class ValueSourceKind(str, Enum):
     LITERAL = "literal"
     UNIQUE_VALUE = "unique_value"
     EXTERNAL_FIXTURE = "external_fixture"
+    SECRET_ENV = "secret_env"
+    SEARCH_QUERY = "search_query"
 
 
 class UniqueValueShape(str, Enum):
@@ -491,6 +512,8 @@ class ActionStepIR(BaseModel):
     requires_frame_hydration_guard: bool = False
     action_role: ActionRole = ActionRole.BUSINESS_MUTATION
     value_source: ValueSourceKind = ValueSourceKind.LITERAL
+    secret_env_var: Optional[str] = Field(default=None, pattern=r"^[A-Z][A-Z0-9_]*$")
+    target_region: Optional[str] = None
     ablated: bool = False
     route_url: Optional[str] = None
 
@@ -548,6 +571,8 @@ class AssertionCheckpoint(BaseModel):
     expected_value: Optional[str] = None
     category: CheckpointCategory
     evidence: str = ""
+    region_scope: Optional[Literal["same_region", "other_region", "modal", "page"]] = None
+    source_region: Optional[str] = None
 
 
 class ObservedNodeKind(str, Enum):
@@ -594,6 +619,8 @@ class AssertionIR(BaseModel):
     unobservable_reason: Optional[str] = None
     checkpoint: Optional[AssertionCheckpoint] = None
     timeout_ms: Optional[int] = None
+    region_scope: Optional[Literal["same_region", "other_region", "modal", "page"]] = None
+    source_region: Optional[str] = None
 
 
 class SpecCallIR(BaseModel):

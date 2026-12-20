@@ -170,6 +170,10 @@ export interface LocatorChainIR {
 
 
 
+    | "title_exact"
+
+
+
     | "test_id"
 
 
@@ -191,6 +195,10 @@ export interface LocatorChainIR {
 
 
   nth_index?: number | null;
+
+
+
+  visible_only?: boolean;
 
 
 
@@ -221,6 +229,9 @@ export interface ActionStepIR {
   dialog_prompt_text?: string | null;
   destination_property?: string | null;
   action_role?: "business_mutation" | "navigation" | "login_setup" | "scaffolding";
+  value_source?: "literal" | "unique_value" | "external_fixture" | "secret_env" | "search_query";
+  secret_env_var?: string | null;
+  target_region?: string | null;
   ablated?: boolean;
   route_url?: string | null;
 
@@ -810,6 +821,20 @@ function buildLocatorExpression(loc: LocatorChainIR): string {
 
 
 
+    case "title_exact":
+
+
+
+      expr += loc.exact === false
+        ? `.getByTitle(${JSON.stringify(loc.value!)})`
+        : `.getByTitle(${JSON.stringify(loc.value!)}, { exact: true })`;
+
+
+
+      break;
+
+
+
     case "test_id":
 
 
@@ -819,6 +844,18 @@ function buildLocatorExpression(loc: LocatorChainIR): string {
 
 
       break;
+
+
+
+  }
+
+
+
+  if (loc.visible_only) {
+
+
+
+    expr += `.filter({ visible: true })`;
 
 
 
@@ -1314,11 +1351,14 @@ export function emitFromTestPlanIR(
         case "fill": {
           const rawVal = step.default_test_value ?? "";
           const envMatch = typeof rawVal === "string" ? rawVal.match(/^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$/) : null;
-          const formattedLit = envMatch
-            ? `process.env.${envMatch[1]} || ""`
-            : (typeof rawVal === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawVal)
-              ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
-              : JSON.stringify(rawVal));
+          const secretEnv = step.value_source === "secret_env" && step.secret_env_var ? step.secret_env_var : null;
+          const formattedLit = secretEnv
+            ? `process.env.${secretEnv} || ""`
+            : envMatch
+              ? `process.env.${envMatch[1]} || ""`
+              : (typeof rawVal === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawVal)
+                ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
+                : JSON.stringify(rawVal));
           const argExpr = step.input_param_name ? step.input_param_name : formattedLit;
           bodyLines.push(`await ${targetExpr}.fill(${argExpr});`);
           break;
@@ -1326,11 +1366,14 @@ export function emitFromTestPlanIR(
         case "press_sequentially": {
           const rawVal = step.default_test_value ?? "";
           const envMatch = typeof rawVal === "string" ? rawVal.match(/^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$/) : null;
-          const formattedLit = envMatch
-            ? `process.env.${envMatch[1]} || ""`
-            : (typeof rawVal === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawVal)
-              ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
-              : JSON.stringify(rawVal));
+          const secretEnv = step.value_source === "secret_env" && step.secret_env_var ? step.secret_env_var : null;
+          const formattedLit = secretEnv
+            ? `process.env.${secretEnv} || ""`
+            : envMatch
+              ? `process.env.${envMatch[1]} || ""`
+              : (typeof rawVal === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawVal)
+                ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
+                : JSON.stringify(rawVal));
           const argExpr = step.input_param_name ? step.input_param_name : formattedLit;
           bodyLines.push(`await ${targetExpr}.pressSequentially(${argExpr});`);
           break;

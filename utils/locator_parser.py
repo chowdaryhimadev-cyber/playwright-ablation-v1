@@ -48,12 +48,13 @@ class ParsedContainer:
 class ParsedLocator:
     frames: tuple[FrameSelectorIR, ...] = field(default_factory=tuple)
     container: Optional[ParsedContainer] = None
-    method: Literal["getByRole", "getByLabel", "getByPlaceholder", "getByText", "getByTestId"] = "getByRole"
+    method: Literal["getByRole", "getByLabel", "getByPlaceholder", "getByTitle", "getByText", "getByTestId"] = "getByRole"
     role: Optional[str] = None
     value: Optional[str] = None
     is_regex: bool = False
     regex_flags: str = "i"
     exact: bool = False
+    visible_only: bool = False
     trailing_index: Optional[int] = None
 
     @property
@@ -530,7 +531,7 @@ def parse_raw_locator_expr(raw: str) -> Optional[ParsedLocator]:
         if parsed_t is None:
             return None
         role_val, val_str, is_regex, regex_flags, exact = parsed_t
-    elif t_name in ("getByLabel", "getByPlaceholder", "getByText"):
+    elif t_name in ("getByLabel", "getByPlaceholder", "getByTitle", "getByText"):
         t_args = _split_top_level_args(t_args_raw)
         if not t_args or len(t_args) > 2:
             return None
@@ -565,19 +566,33 @@ def parse_raw_locator_expr(raw: str) -> Optional[ParsedLocator]:
     else:
         return None
 
-    # 4. Optional trailing .first() or .nth(k) ONLY (no further chaining allowed)
+    # 4. Optional .filter({ visible: true }) and/or trailing .first() / .nth(k)
+    visible_only = False
     trailing_index: Optional[int] = None
-    if idx < n:
-        if idx != n - 1:
-            return None
+    while idx < n:
         tail_name, tail_args = calls[idx]
-        if tail_name == "first" and tail_args == "":
+        if tail_name == "filter" and not visible_only and trailing_index is None:
+            f_args = _split_top_level_args(tail_args)
+            if not f_args or len(f_args) != 1:
+                return None
+            f_opts = _parse_js_object(f_args[0])
+            if not f_opts or set(f_opts.keys()) != {"visible"} or f_opts["visible"] != "true":
+                return None
+            visible_only = True
+            idx += 1
+        elif tail_name == "first" and tail_args == "" and trailing_index is None:
             trailing_index = 0
-        elif tail_name == "nth":
+            idx += 1
+            if idx != n:
+                return None
+        elif tail_name == "nth" and trailing_index is None:
             n_args = _split_top_level_args(tail_args)
             if not n_args or len(n_args) != 1 or not re.fullmatch(r"\d+", n_args[0]):
                 return None
             trailing_index = int(n_args[0])
+            idx += 1
+            if idx != n:
+                return None
         else:
             return None
 
@@ -590,6 +605,7 @@ def parse_raw_locator_expr(raw: str) -> Optional[ParsedLocator]:
         is_regex=is_regex,
         regex_flags=regex_flags,
         exact=exact,
+        visible_only=visible_only,
         trailing_index=trailing_index,
     )
 
@@ -658,6 +674,11 @@ def serialize_parsed_locator(parsed: ParsedLocator, *, include_index: bool = Fal
             t_expr = f"getByPlaceholder({json.dumps(parsed.value or '')}, {{ exact: true }})"
         else:
             t_expr = f"getByPlaceholder({json.dumps(parsed.value or '')})"
+    elif parsed.method == "getByTitle":
+        if parsed.exact:
+            t_expr = f"getByTitle({json.dumps(parsed.value or '')}, {{ exact: true }})"
+        else:
+            t_expr = f"getByTitle({json.dumps(parsed.value or '')})"
     elif parsed.method == "getByText":
         if parsed.is_regex:
             t_expr = f"getByText({_format_regex_literal(parsed.value or '', parsed.regex_flags)})"
@@ -670,6 +691,8 @@ def serialize_parsed_locator(parsed: ParsedLocator, *, include_index: bool = Fal
     else:
         raise ValueError(f"Unsupported locator method: {parsed.method!r}")
 
+    if parsed.visible_only:
+        t_expr += ".filter({ visible: true })"
     if include_index and parsed.trailing_index is not None:
         t_expr += f".nth({parsed.trailing_index})"
     parts.append(t_expr)
@@ -713,6 +736,9 @@ def parsed_to_locator_chain_ir(
     elif parsed.method == "getByPlaceholder":
         match_mode = MatchMode.PLACEHOLDER_EXACT
         exact_flag = parsed.exact
+    elif parsed.method == "getByTitle":
+        match_mode = MatchMode.TITLE_EXACT
+        exact_flag = parsed.exact
     elif parsed.method == "getByText":
         if parsed.is_regex:
             match_mode = MatchMode.REGEX
@@ -743,6 +769,7 @@ def parsed_to_locator_chain_ir(
         exact=exact_flag,
         regex_flags=parsed.regex_flags,
         nth_index=parsed.trailing_index,
+        visible_only=parsed.visible_only,
         locator_source=locator_source,
     )
 
