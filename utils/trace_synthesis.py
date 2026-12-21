@@ -6,7 +6,107 @@ from collections import Counter
 from agents.explorer_v2.stage1_hygiene import compact_ax_lines, strip_pua_icons
 from schemas import WorkflowActionObservation
 from schemas.test_plan_ir import TraceStep
-from utils.locator_resolver import extract_sibling_combobox_options
+from utils.locator_resolver import (
+    extract_sibling_combobox_options,
+    strip_occluded_background_navigation_scope,
+)
+
+
+def compact_control_states_delta(
+    before_cs: list[dict] | None,
+    after_cs: list[dict] | None,
+    *,
+    target: dict | None = None,
+    action_kind: str = "",
+) -> tuple[list[dict], list[dict]]:
+    """Prune unchanged non-target control snapshots so dense storefronts stay under budget while preserving all real deltas."""
+    b_list = [c for c in (before_cs or []) if isinstance(c, dict)]
+    a_list = [c for c in (after_cs or []) if isinstance(c, dict)]
+    if len(b_list) + len(a_list) <= 20:
+        return b_list, a_list
+
+    _state_keys = (
+        "checked",
+        "selected",
+        "disabled",
+        "expanded",
+        "dom_value",
+        "aria_checked",
+        "aria_selected",
+        "aria_expanded",
+        "aria_pressed",
+        "aria_invalid",
+        "aria_valuetext",
+    )
+    tgt = target or {}
+    tgt_name = str(tgt.get("name") or "").strip().lower()
+    tgt_role = str(tgt.get("role") or "").strip().lower()
+    act_low = (action_kind or "").strip().lower()
+
+    def _is_relevant_target(c: dict) -> bool:
+        c_role = str(c.get("role") or "").strip().lower()
+        c_name = str(c.get("accessible_name") or c.get("name") or "").strip().lower()
+        if c.get("portal_role") in ("dialog", "alertdialog") or c.get("container_role") in ("dialog", "alertdialog"):
+            return True
+        if tgt_name and c_name == tgt_name and (not tgt_role or c_role == tgt_role):
+            return True
+        if act_low == "select" and c_role in ("combobox", "listbox"):
+            return True
+        return False
+
+    def _has_active_non_default_state(c: dict) -> bool:
+        c_role = str(c.get("role") or "").strip().lower()
+        c_type = str(c.get("input_type") or "").strip().lower()
+        if c.get("checked") is True or c.get("selected") is True or c.get("expanded") is True:
+            return True
+        if c.get("aria_invalid") or c.get("portal_role") in ("dialog", "alertdialog"):
+            return True
+        # HTML checkboxes/radios default to dom_value="on" even when unchecked — do not treat as active!
+        if c_role not in ("checkbox", "radio", "switch") and c_type not in ("checkbox", "radio"):
+            dv = str(c.get("dom_value") or "").strip()
+            if dv:
+                return True
+        return False
+
+    b_by_key = {str(c.get("key") or f"__b{i}"): c for i, c in enumerate(b_list)}
+    a_by_key = {str(c.get("key") or f"__a{i}"): c for i, c in enumerate(a_list)}
+    kept_before: list[dict] = []
+    kept_after: list[dict] = []
+
+    if b_list and a_list:
+        newly_mounted = 0
+        for k, ac in a_by_key.items():
+            bc = b_by_key.get(k)
+            is_tgt = _is_relevant_target(ac)
+            if bc is not None:
+                changed = any(bc.get(sk) != ac.get(sk) for sk in _state_keys)
+                if changed or is_tgt:
+                    kept_before.append(bc)
+                    kept_after.append(ac)
+            else:
+                if is_tgt:
+                    kept_after.append(ac)
+                elif _has_active_non_default_state(ac) and newly_mounted < 10:
+                    newly_mounted += 1
+                    kept_after.append(ac)
+    elif b_list:
+        active_cnt = 0
+        for bc in b_list:
+            if _is_relevant_target(bc):
+                kept_before.append(bc)
+            elif _has_active_non_default_state(bc) and active_cnt < 10:
+                active_cnt += 1
+                kept_before.append(bc)
+    elif a_list:
+        active_cnt = 0
+        for ac in a_list:
+            if _is_relevant_target(ac):
+                kept_after.append(ac)
+            elif _has_active_non_default_state(ac) and active_cnt < 10:
+                active_cnt += 1
+                kept_after.append(ac)
+
+    return kept_before, kept_after
 
 
 def _normalize_trace_step(step: dict) -> dict:
@@ -324,7 +424,16 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 if target.get("hittable_nth_index") is not None:
                     target["observed_index"] = int(target["hittable_nth_index"])
                 else:
-                    target["observed_index"] = peers.index(matched[0])
+                    rec_obs_idx = record.target.get("observed_index")
+                    rec_idx_int: int | None = None
+                    if isinstance(rec_obs_idx, int) and not isinstance(rec_obs_idx, bool):
+                        rec_idx_int = rec_obs_idx
+                    elif isinstance(rec_obs_idx, str) and rec_obs_idx.strip().isdigit():
+                        rec_idx_int = int(rec_obs_idx.strip())
+                    if rec_idx_int is not None and 0 <= rec_idx_int < len(peers):
+                        target["observed_index"] = rec_idx_int
+                    else:
+                        target["observed_index"] = peers.index(matched[0])
             if matched[0].parent and matched[0].parent.name:
                 target["parent"] = {"role": matched[0].parent.role, "name": matched[0].parent.name}
             parent_container = find_parent_role(matched[0])
@@ -332,11 +441,13 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 anchor = get_unique_anchor_in_container(parent_container, matched[0].effective_name)
                 if anchor:
                     target["container"] = {"role": parent_container.role, "anchor": anchor}
-            landmark_node = find_parent_role(matched[0], target_roles=('navigation', 'region', 'dialog', 'main'))
+            landmark_node = find_parent_role(matched[0], target_roles=('dialog', 'alertdialog', 'navigation', 'region', 'main'))
             if landmark_node:
                 lm_name = (getattr(landmark_node, "effective_name", None) or getattr(landmark_node, "name", None) or "").strip()
-                if lm_name or landmark_node.role == "main":
+                if lm_name or landmark_node.role in ("main", "dialog", "alertdialog"):
                     target["landmark"] = {"role": landmark_node.role, "name": lm_name}
+            if getattr(record, "portal_containers", None):
+                strip_occluded_background_navigation_scope(target, active_overlay=True)
         # Capture compact (role, name, landmark_role, landmark_name) for this target's role/substring matches
         action_role_records = []
         t_role = target.get("role")
@@ -710,67 +821,32 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                             if isinstance(dv, list):
                                 d_val[dk] = _prune_non_invariant_list(dv, 5)
 
+    # Stage 5 (always-on for dense control snapshots): delta-only control-state compaction
+    act_list_all = result.get("actions")
+    if isinstance(act_list_all, list):
+        for act_item in act_list_all:
+            if not isinstance(act_item, dict):
+                continue
+            b_cs = act_item.get("before_control_states")
+            a_cs = act_item.get("after_control_states")
+            if isinstance(b_cs, list) or isinstance(a_cs, list):
+                kb, ka = compact_control_states_delta(
+                    b_cs if isinstance(b_cs, list) else None,
+                    a_cs if isinstance(a_cs, list) else None,
+                    target=act_item.get("target") if isinstance(act_item.get("target"), dict) else None,
+                    action_kind=str(act_item.get("action") or ""),
+                )
+                if isinstance(b_cs, list):
+                    act_item["before_control_states"] = kb
+                if isinstance(a_cs, list):
+                    act_item["after_control_states"] = ka
+
     if _serialized_len(result) > max_characters:
-        # Stage 5: Adaptive per-step delta compaction — collapse unchanged non-target control entries
-        # while keeping every changed control (checked, selected, disabled, expanded, dom_value) and target intact.
-        _state_keys = (
-            "checked",
-            "selected",
-            "disabled",
-            "expanded",
-            "dom_value",
-            "aria_checked",
-            "aria_selected",
-            "aria_expanded",
-            "aria_pressed",
-            "aria_invalid",
-            "aria_valuetext",
-        )
         act_list = result.get("actions")
         if isinstance(act_list, list):
             for act_item in act_list:
                 if not isinstance(act_item, dict):
                     continue
-                b_cs = act_item.get("before_control_states")
-                a_cs = act_item.get("after_control_states")
-                if not (isinstance(b_cs, list) and isinstance(a_cs, list)):
-                    continue
-                tgt = act_item.get("target") or {}
-                tgt_name = str(tgt.get("name") or "").strip()
-                tgt_role = str(tgt.get("role") or "").strip()
-                b_by_key = {str(c.get("key") or ""): c for c in b_cs if isinstance(c, dict) and c.get("key")}
-                a_by_key = {str(c.get("key") or ""): c for c in a_cs if isinstance(c, dict) and c.get("key")}
-                kept_before: list[dict] = []
-                kept_after: list[dict] = []
-                newly_mounted_default = 0
-                for k, ac in a_by_key.items():
-                    bc = b_by_key.get(k)
-                    is_tgt = bool(
-                        (tgt_name and str(ac.get("accessible_name") or ac.get("name") or "").strip() == tgt_name)
-                        and (not tgt_role or str(ac.get("role") or "").strip() == tgt_role)
-                    )
-                    if bc is not None:
-                        changed = any(bc.get(sk) != ac.get(sk) for sk in _state_keys)
-                        if changed or is_tgt:
-                            kept_before.append(bc)
-                            kept_after.append(ac)
-                    else:
-                        has_active_state = bool(
-                            is_tgt
-                            or ac.get("checked") is True
-                            or ac.get("selected") is True
-                            or ac.get("expanded") is True
-                            or ac.get("aria_invalid")
-                            or ac.get("dom_value")
-                            or ac.get("portal_role")
-                        )
-                        if has_active_state:
-                            kept_after.append(ac)
-                        elif newly_mounted_default < 12:
-                            newly_mounted_default += 1
-                            kept_after.append(ac)
-                act_item["before_control_states"] = kept_before
-                act_item["after_control_states"] = kept_after
                 # Deduplicate and bound repetitive live-region transient_mutations per step
                 t_muts = act_item.get("transient_mutations")
                 if isinstance(t_muts, list) and len(t_muts) > 20:

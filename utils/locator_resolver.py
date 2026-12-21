@@ -148,6 +148,23 @@ def extract_unique_combobox_option_anchor(
     return None
 
 
+def strip_occluded_background_navigation_scope(
+    target: dict[str, Any],
+    *,
+    active_overlay: bool = False,
+) -> None:
+    """When an overlay/dialog/modal/popup is active, never let a clicked target inherit a background `navigation` landmark."""
+    if not active_overlay or not isinstance(target, dict):
+        return
+    lm = target.get("landmark")
+    if isinstance(lm, Mapping) and str(lm.get("role") or "").strip().lower() == "navigation":
+        target.pop("landmark", None)
+    cap = str(target.get("captured_locator") or "")
+    if re.search(r"getByRole\(\s*['\"]navigation['\"]", cap):
+        target.pop("captured_locator", None)
+        target["captured_locator_verified"] = False
+
+
 def choose_preferred_duplicate_index(
     candidates: Sequence[Mapping[str, Any]],
     fallback_index: int = 0,

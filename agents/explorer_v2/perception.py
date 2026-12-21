@@ -1135,24 +1135,44 @@ class LosslessPerception:
             pass
         return None
 
-    async def select_hittable_duplicate_index(self, canonical_expr: str, count: int) -> Optional[int]:
-        """Among duplicate `(role, name)` matches, prefer the visible, pointer-hittable non-obscured index via elementFromPoint."""
-        if not canonical_expr or count <= 1 or _is_mock_mcp(self.mcp):
+    async def select_hittable_duplicate_index(
+        self,
+        canonical_expr: str,
+        count: int,
+        *,
+        role: str = "",
+        name: str = "",
+    ) -> Optional[int]:
+        """Among duplicate controls (including non-ARIA `generic` text controls), scroll off-screen candidates into view
+        and prefer the first visible, pointer-hittable non-obscured index via `elementFromPoint`."""
+        if _is_mock_mcp(self.mcp):
             return None
         from utils.locator_resolver import choose_preferred_duplicate_index
 
-        max_probe = min(int(count), 8)
+        probe_expr = canonical_expr
+        if (not probe_expr or str(role).strip().lower() in ("generic", "text", "label", "")) and name:
+            probe_expr = f"getByText({json.dumps(name.strip())}, {{ exact: true }})"
+        if not probe_expr:
+            return None
+
+        max_probe = min(max(int(count or 0), 8), 12)
         code = (
             f"async (page) => {{ "
-            f"const loc = page.{canonical_expr}; "
+            f"const loc = page.{probe_expr}; "
             f"const out = await loc.evaluateAll((els) => els.slice(0, {max_probe}).map((el, i) => {{ "
             f"  const cs = window.getComputedStyle(el); "
-            f"  const r = el.getBoundingClientRect(); "
-            f"  const vis = Boolean(cs && cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.01 && r && r.width > 1 && r.height > 1); "
-            f"  if (!vis) return {{ index: i, visible: false, pointer_hittable: false, occluded: true }}; "
+            f"  if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none' || parseFloat(cs.opacity || '1') <= 0.01) "
+            f"    return {{ index: i, visible: false, pointer_hittable: false, occluded: true }}; "
+            f"  let r = el.getBoundingClientRect(); "
+            f"  if (!r || r.width < 2 || r.height < 2) return {{ index: i, visible: false, pointer_hittable: false, occluded: true }}; "
+            f"  const vw = window.innerWidth || 1280, vh = window.innerHeight || 720; "
+            f"  if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) {{ "
+            f"    try {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); }} catch (_) {{}} "
+            f"    r = el.getBoundingClientRect(); "
+            f"  }} "
             f"  const cx = r.left + r.width / 2, cy = r.top + r.height / 2; "
             f"  const hit = document.elementFromPoint(cx, cy); "
-            f"  const hittable = Boolean(hit && (hit === el || el.contains(hit) || hit.contains(el))); "
+            f"  const hittable = Boolean(hit && (hit === el || el.contains(hit))); "
             f"  return {{ index: i, visible: true, pointer_hittable: hittable, occluded: !hittable }}; "
             f"}})); "
             f"return JSON.stringify(out); }}"
@@ -1172,6 +1192,36 @@ class LosslessPerception:
                 hittable = [c for c in candidates if isinstance(c, dict) and c.get("visible") and c.get("pointer_hittable")]
                 if hittable:
                     return choose_preferred_duplicate_index(candidates, fallback_index=0)
+        except Exception:
+            pass
+        return None
+
+    async def _is_locator_pointer_hittable(self, canonical_expr: str) -> Optional[bool]:
+        """Check via elementFromPoint whether a single-match locator is unobstructed (not covered by an open overlay)."""
+        if not canonical_expr or _is_mock_mcp(self.mcp):
+            return None
+        code = (
+            f"async (page) => {{ "
+            f"const loc = page.{canonical_expr}; "
+            f"const out = await loc.evaluateAll((els) => {{ "
+            f"  const el = els[0]; if (!el) return false; "
+            f"  const r = el.getBoundingClientRect(); if (!r || r.width < 2 || r.height < 2) return false; "
+            f"  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); "
+            f"  return Boolean(hit && (hit === el || el.contains(hit))); "
+            f"}}); return Boolean(out); }}"
+        )
+        try:
+            raw = await asyncio.wait_for(
+                self.mcp.call_tool("browser_run_code_unsafe", {"code": code}),
+                timeout=4.0,
+            )
+            txt = str(raw or "").lower()
+            if "### result" in txt:
+                txt = txt.split("### result", 1)[-1].split("### ran", 1)[0].strip()
+            if "false" in txt:
+                return False
+            if "true" in txt:
+                return True
         except Exception:
             pass
         return None
@@ -1243,6 +1293,16 @@ class LosslessPerception:
                         target["captured_locator_count"] = 1
                         target["captured_locator_verified"] = True
                         return True
+                    if cnt is not None and cnt > 1 and cand_method == "getByText":
+                        h_idx = await self.select_hittable_duplicate_index(
+                            canonical,
+                            cnt,
+                            role=tgt_role,
+                            name=real_name,
+                        )
+                        if h_idx is not None:
+                            target["hittable_nth_index"] = h_idx
+                            target["observed_index"] = h_idx
             target["captured_locator_verified"] = False
             target["captured_locator_count"] = None
             return False
@@ -1268,6 +1328,14 @@ class LosslessPerception:
         canonical = serialize_parsed_locator(base, include_index=False)
         cnt = await self.verify_locator_uniqueness(canonical)
         if cnt == 1:
+            # If browser_generate_locator scoped to a background `navigation` landmark while an overlay/modal is open,
+            # verify pointer hittability so we never bind to an occluded background nav link.
+            if re.search(r"getByRole\(\s*['\"]navigation['\"]", canonical) and getattr(self, "_last_portal_containers", None):
+                hittable_ok = await self._is_locator_pointer_hittable(canonical)
+                if hittable_ok is False:
+                    target["captured_locator_verified"] = False
+                    target["captured_locator_count"] = None
+                    return False
             target["captured_locator"] = canonical
             target["captured_locator_count"] = 1
             target["captured_locator_verified"] = True
@@ -1284,7 +1352,12 @@ class LosslessPerception:
                         target["captured_locator_count"] = 1
                         target["captured_locator_verified"] = True
                         return True
-            h_idx = await self.select_hittable_duplicate_index(canonical, cnt)
+            h_idx = await self.select_hittable_duplicate_index(
+                canonical,
+                cnt,
+                role=str(target.get("role") or ""),
+                name=str(target.get("name") or ""),
+            )
             if h_idx is not None:
                 target["hittable_nth_index"] = h_idx
                 target["observed_index"] = h_idx

@@ -60,6 +60,82 @@ def did_url_pathname_change(before_url: Optional[str], after_url: Optional[str])
     return p_before != p_after
 
 
+_INPUT_AX_LINE_RE = re.compile(r"^\s*-\s*(?:textbox|searchbox|spinbutton|combobox|listbox|slider)\b", re.I)
+
+
+def is_payload_rendered_outside_inputs(
+    payload: Optional[str],
+    final_rendered_text: str = "",
+    final_snapshot: str = "",
+) -> bool:
+    """Return True if `payload` appears in visible rendered text OUTSIDE `<input>`/`<textarea>`/`<select>` values."""
+    val = str(payload or "").strip()
+    if not val:
+        return False
+    val_low = val.lower()
+    if final_rendered_text:
+        if val_low in str(final_rendered_text).lower():
+            return True
+    if final_snapshot:
+        for ln in str(final_snapshot).splitlines():
+            if _INPUT_AX_LINE_RE.match(ln):
+                continue
+            if val_low in ln.lower():
+                return True
+    return False
+
+
+def supersede_batch_state_checkpoints(
+    spec_flow: list[SpecCallIR],
+    loc_by_prop: Mapping[str, LocatorChainIR],
+) -> list[SpecCallIR]:
+    """Within each contiguous assertion batch (between `pom_call`/`goto`), retain only the latest state checkpoint
+    (`toHaveValue`, `toBeChecked`, `not.toBeChecked`) per normalized `(role, name)` control."""
+    state_kinds = {
+        AssertionKind.TO_HAVE_VALUE,
+        AssertionKind.TO_BE_CHECKED,
+    }
+
+    def _control_identity(a: AssertionIR) -> Optional[tuple[str, str]]:
+        if not a.target_property or a.target_property not in loc_by_prop:
+            return None
+        loc = loc_by_prop[a.target_property]
+        role = str(loc.role or loc.observed_role or "").strip().lower()
+        name = str(loc.value or "").strip().lower()
+        if not role and not name:
+            return None
+        return (role, name)
+
+    out: list[SpecCallIR] = []
+    batch: list[SpecCallIR] = []
+
+    def _flush_batch() -> None:
+        if not batch:
+            return
+        last_idx_by_ctrl: dict[tuple[str, str], int] = {}
+        for idx, sc in enumerate(batch):
+            if sc.step_type == "assertion" and sc.assertion is not None and sc.assertion.kind in state_kinds:
+                cid = _control_identity(sc.assertion)
+                if cid is not None:
+                    last_idx_by_ctrl[cid] = idx
+        for idx, sc in enumerate(batch):
+            if sc.step_type == "assertion" and sc.assertion is not None and sc.assertion.kind in state_kinds:
+                cid = _control_identity(sc.assertion)
+                if cid is not None and last_idx_by_ctrl.get(cid) != idx:
+                    continue
+            out.append(sc)
+        batch.clear()
+
+    for sc in spec_flow:
+        if sc.step_type == "assertion":
+            batch.append(sc)
+        else:
+            _flush_batch()
+            out.append(sc)
+    _flush_batch()
+    return out
+
+
 def is_noisy_counter_or_badge_token(text: Optional[str]) -> bool:
     """Return True if text is a bare/parenthesized/bracketed numeric counter or 1-char glyph."""
     if not text or not isinstance(text, str):
@@ -232,9 +308,14 @@ def filter_noisy_other_region_assertions(
         if (
             a.kind in (AssertionKind.TO_BE_VISIBLE, AssertionKind.TO_CONTAIN_TEXT, AssertionKind.TO_HAVE_TEXT)
             and exp_txt
-            and is_volatile_or_noisy_assertion_text(exp_txt)
         ):
-            continue
+            _clean_exp = exp_txt.strip()
+            if (
+                len(_clean_exp) > 80
+                or _STRAY_LEADING_PUNCT_RE.match(_clean_exp)
+                or _RELATIVE_TIMESTAMP_RE.search(_clean_exp)
+            ):
+                continue
         if a.region_scope == "other_region" and not is_outcome and a.kind != AssertionKind.TO_HAVE_URL:
             a_words = {w.lower() for w in _WORD_RE.findall(exp_txt)}
             if not (goal_words and (a_words & goal_words)):

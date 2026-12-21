@@ -37,9 +37,11 @@ from utils.assertion_noise_filter import (
     did_url_pathname_change,
     filter_noisy_other_region_assertions,
     is_noisy_counter_or_badge_token,
+    is_payload_rendered_outside_inputs,
     is_volatile_or_noisy_assertion_text,
     merge_step_region_metadata,
     resolve_assertion_region,
+    supersede_batch_state_checkpoints,
 )
 from utils.locator_resolver import (
     classify_action_value_binding,
@@ -2895,6 +2897,20 @@ def compile_trace_to_test_plan_ir(
                                 )
                             )
                         else:
+                            _end_url = (actions[-1].get("after_url") if actions and isinstance(actions[-1], dict) else None)
+                            _start_url = (actions[0].get("before_url") if actions and isinstance(actions[0], dict) else None)
+                            _final_rend_txt = ""
+                            if actions and isinstance(actions[-1], dict):
+                                _fr = actions[-1].get("after_rendered")
+                                _final_rend_txt = _fr.get("text", "") if isinstance(_fr, dict) else str(_fr or "")
+                            if not _final_rend_txt and isinstance(compact_trace, dict):
+                                _fol = compact_trace.get("final_observed_text_lines")
+                                if isinstance(_fol, list):
+                                    _final_rend_txt = "\n".join(str(x) for x in _fol)
+                            _is_deleted_rb = bool(not in_final and was_created_earlier and not did_url_pathname_change(_start_url, _end_url))
+                            _has_final_obs = bool(_final_rend_txt.strip() or final_snap_lower.strip())
+                            if not _is_deleted_rb and _has_final_obs and not is_payload_rendered_outside_inputs(val, _final_rend_txt, final_snap_lower):
+                                continue
                             cap = act_step.target_property[0].upper() + act_step.target_property[1:]
                             readback_prop = f"readback{cap}"
                             dup_c = 2
@@ -2910,9 +2926,7 @@ def compile_trace_to_test_plan_ir(
                                     nth_index=0,
                                 )
                             )
-                            _end_url = (actions[-1].get("after_url") if actions and isinstance(actions[-1], dict) else None)
-                            _start_url = (actions[0].get("before_url") if actions and isinstance(actions[0], dict) else None)
-                            if not in_final and was_created_earlier and not did_url_pathname_change(_start_url, _end_url):
+                            if _is_deleted_rb:
                                 rb_kind = AssertionKind.NOT_TO_BE_VISIBLE
                                 rb_desc = f"Verify deleted payload {val!r} is no longer visible"
                             else:
@@ -3932,6 +3946,10 @@ def compile_trace_to_test_plan_ir(
                     old_s = str(before_c.get("dom_value") or "").strip()
                     new_lbl = str(after_c.get("selected_label") or "").strip()
                     old_lbl = str(before_c.get("selected_label") or "").strip()
+                    _act_kind_cs = str(act.get("action") or "").strip().lower()
+                    # Do NOT treat a newly mounted default <select> (old_s == "") on a non-select action as a select transition
+                    if not old_s and _act_kind_cs != "select":
+                        continue
                     is_native_val = bool(new_s and new_s != old_s and (c_tag in ("select", "input", "textarea", "") or "select" in c_inp_t))
                     is_aria_lbl = bool(not is_native_val and new_lbl and new_lbl != old_lbl and c_tag not in ("select", "input", "textarea"))
                     if is_native_val or is_aria_lbl:
@@ -5274,7 +5292,7 @@ def compile_trace_to_test_plan_ir(
         for _st in _m.steps:
             if _st.target_region is None and _st.step_index is not None and _st.step_index in _step_regions_by_idx:
                 _st.target_region = _step_regions_by_idx[_st.step_index].get("target_region")
-    for _sc in spec_flow:
+    for _sc in filtered_spec_flow:
         if _sc.step_type == "assertion" and _sc.assertion is not None:
             _a = _sc.assertion
             _r_scope, _src_reg = resolve_assertion_region(_a, loc_by_prop, _step_regions_by_idx, _unioned_region_meta)
@@ -5284,12 +5302,13 @@ def compile_trace_to_test_plan_ir(
             if _a.checkpoint is not None and _a.checkpoint.region_scope is None and _r_scope:
                 _a.checkpoint.region_scope = _r_scope
                 _a.checkpoint.source_region = _src_reg
-    spec_flow = filter_noisy_other_region_assertions(spec_flow, loc_by_prop, workflow_goal=test_title)
+    filtered_spec_flow = filter_noisy_other_region_assertions(filtered_spec_flow, loc_by_prop, workflow_goal=test_title)
+    filtered_spec_flow = supersede_batch_state_checkpoints(filtered_spec_flow, loc_by_prop)
 
     # Disambiguate duplicate locators via landmark scoping + visible_only (never on negative-only assertions)
     _neg_kinds = {AssertionKind.NOT_TO_BE_VISIBLE, AssertionKind.TO_BE_HIDDEN, AssertionKind.NOT_TO_CONTAIN_TEXT, AssertionKind.NOT_TO_HAVE_TEXT}
     _prop_assert_kinds: dict[str, set[AssertionKind]] = {}
-    for _sc in spec_flow:
+    for _sc in filtered_spec_flow:
         if _sc.step_type == "assertion" and _sc.assertion is not None and _sc.assertion.target_property:
             _prop_assert_kinds.setdefault(_sc.assertion.target_property, set()).add(_sc.assertion.kind)
     _snaps_raw = compact_trace.get("snapshots") if isinstance(compact_trace, dict) else None
