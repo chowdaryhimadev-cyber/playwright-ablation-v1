@@ -688,7 +688,14 @@ def call_llm(prompt: str, prefer_groq: bool = False, override_model: str = None,
         chain.append(("Anthropic", lambda p: _call_anthropic(p, response_schema=response_schema)))
         
     if override_model and os.getenv("OPENROUTER_API_KEY"):
-        chain.append((f"OpenRouter ({override_model})", lambda p: _call_openrouter(p, model=override_model, response_schema=response_schema)))
+        chain.append((f"OpenRouter ({override_model})", lambda p, _m=override_model: _call_openrouter(p, model=_m, response_schema=response_schema)))
+        for fallback_name, fallback_id in (
+            ("OpenRouter (GPT-4o-mini)", "openai/gpt-4o-mini"),
+            ("OpenRouter (DeepSeek V3.2)", "deepseek/deepseek-v3.2"),
+            ("OpenRouter (Qwen3 Coder)", "qwen/qwen3-coder"),
+        ):
+            if fallback_id != override_model:
+                chain.append((fallback_name, lambda p, _m=fallback_id: _call_openrouter(p, model=_m, response_schema=response_schema)))
     elif os.getenv("OPENROUTER_API_KEY"):
         # 1. Primary: DeepSeek V3.2 ($0.28 / 1M input, $0.028 cached)
         chain.append(("OpenRouter (DeepSeek V3.2)", lambda p: _call_openrouter(p, model="deepseek/deepseek-v3.2", response_schema=response_schema)))

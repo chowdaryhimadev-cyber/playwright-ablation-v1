@@ -11,14 +11,32 @@ from engine.run_workspace import RunWorkspace, subprocess_environment, workspace
 from utils.llm_errors import StructuredOutputError
 
 
+DEFAULT_FAST_EXPLORE_MODEL = "deepseek/deepseek-chat-v3-0324"
+
+
+def resolve_workflow_decision_model() -> str | None:
+    """Resolve low-latency default model for single-step workflow/Explore decisions."""
+    explicit = (
+        os.getenv("QA_WORKFLOW_MODEL")
+        or os.getenv("QA_EXPLORE_MODEL")
+        or os.getenv("QA_LLM_MODEL")
+        or ""
+    ).strip()
+    if explicit:
+        return explicit
+    if os.getenv("OPENROUTER_API_KEY"):
+        return DEFAULT_FAST_EXPLORE_MODEL
+    return None
+
+
 async def request_decision(prompt: str, response_schema: dict, timeout: float = 120.0) -> str:
     """Invoke LLM decision in-process on a worker thread with a hard wall-clock timeout."""
     from utils.llm_client import call_llm
     from utils.llm_errors import DecisionTransportTimeout
 
-    override_model = os.getenv("QA_WORKFLOW_MODEL") or None
+    override_model = resolve_workflow_decision_model()
     prev_http_timeout = os.environ.get("QA_LLM_HTTP_TIMEOUT")
-    os.environ["QA_LLM_HTTP_TIMEOUT"] = str(min(45.0, timeout / 2.5))
+    os.environ["QA_LLM_HTTP_TIMEOUT"] = str(min(30.0, timeout / 2.5))
     try:
         response = await asyncio.wait_for(
             asyncio.to_thread(

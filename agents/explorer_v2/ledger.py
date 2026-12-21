@@ -24,6 +24,109 @@ _MILESTONE_ACTION_VERB_RE = re.compile(
     re.I,
 )
 _MILESTONE_PURE_VERIFY_RE = re.compile(r"^\s*(?:and\s+)?(?:verify|confirm|ensure|assert)\b", re.I)
+_FILTER_SEARCH_TARGET_RE = re.compile(r"\b(?:filter|search|find|query|lookup)\b", re.I)
+_MUTATING_GOAL_CLAUSE_RE = re.compile(
+    r"\b(?:create|add\s+(?:a\s+|an\s+|new\s+|to\s+cart)|submit|checkout|place\s+order|"
+    r"finish\s+order|complete\s+(?:the\s+)?(?:order|checkout|purchase|wizard|form|onboarding)|"
+    r"update|edit|delete|remove|save|confirm|register|sign\s*up)\b",
+    re.I,
+)
+_CREATE_ONLY_CLAUSE_RE = re.compile(r"\bcreate\b", re.I)
+_TYPE_FILTER_CLAUSE_RE = re.compile(r"\b(?:type|enter|fill|search|filter)\b", re.I)
+
+
+def verify_finish_evidence(
+    workflow: str,
+    actions: list[dict[str, Any]],
+    milestones: list[MilestoneState] | None = None,
+) -> list[str]:
+    """Deterministically verify that recorded actions + state deltas support finishing the workflow.
+
+    Returns a list of unmet evidence reasons (empty list means evidence is sufficient).
+    Prevents hallucinated `goal_achieved=True` when the trace only contains read-only or filter-only actions
+    for a workflow that explicitly requests creation, submission, checkout, update, or deletion.
+    """
+    reasons: list[str] = []
+    wf = (workflow or "").strip()
+    if not wf:
+        return reasons
+
+    # 1. Check whether the workflow explicitly requires state-mutating actions (create/submit/update/delete/checkout)
+    requires_create = bool(re.search(r"\bcreate\s+(?:a\s+|an\s+|new\s+)?\w+", wf, re.I))
+    requires_checkout_or_submit = bool(
+        re.search(
+            r"\b(?:submit|proceed\s+to\s+checkout|place\s+order|finish\s+order|confirm\s+submission|"
+            r"complete\s+(?:the\s+)?(?:checkout|order|purchase|wizard|form|onboarding)|register|sign\s*up)\b",
+            wf,
+            re.I,
+        )
+    )
+    requires_update_or_delete = bool(re.search(r"\b(?:update|edit|delete|remove)\b", wf, re.I))
+    requires_mutation = requires_create or requires_checkout_or_submit or requires_update_or_delete
+
+    if not requires_mutation:
+        return reasons
+
+    if not actions:
+        reasons.append("zero browser actions were executed for a state-mutating workflow goal")
+        return reasons
+
+    non_filter_mutating_actions = 0
+    submit_or_button_clicks = 0
+    url_or_dialog_transitions = 0
+    select_or_toggle_actions = 0
+
+    for step in actions:
+        act_obj = step.get("action") if isinstance(step.get("action"), dict) else {}
+        act_kind = str(act_obj.get("action") or step.get("action") or "").strip().lower()
+        tgt = step.get("target") if isinstance(step.get("target"), dict) else {}
+        tgt_role = str(tgt.get("role") or "").strip().lower()
+        tgt_name = str(tgt.get("name") or "").strip()
+        is_filter_target = bool(
+            tgt_role in ("textbox", "searchbox", "spinbutton")
+            and _FILTER_SEARCH_TARGET_RE.search(tgt_name)
+        )
+        before_url = str(step.get("before_url") or "")
+        after_url = str(step.get("after_url") or "")
+        if before_url and after_url and before_url != after_url:
+            url_or_dialog_transitions += 1
+        if step.get("dialog_events"):
+            url_or_dialog_transitions += 1
+        if act_kind in ("select", "handle_dialog"):
+            select_or_toggle_actions += 1
+            non_filter_mutating_actions += 1
+        elif act_kind == "fill_form":
+            if not is_filter_target:
+                non_filter_mutating_actions += 1
+        elif act_kind == "type":
+            if not is_filter_target:
+                non_filter_mutating_actions += 1
+            if act_obj.get("submit"):
+                submit_or_button_clicks += 1
+        elif act_kind == "click":
+            if tgt_role in ("checkbox", "radio", "switch", "option", "menuitem", "menuitemcheckbox", "menuitemradio"):
+                select_or_toggle_actions += 1
+                non_filter_mutating_actions += 1
+            elif tgt_role in ("button", "link", "generic", "label") and not is_filter_target:
+                submit_or_button_clicks += 1
+                non_filter_mutating_actions += 1
+
+    if requires_create and submit_or_button_clicks == 0 and url_or_dialog_transitions == 0:
+        reasons.append(
+            "workflow requires creating a record, but zero non-filter button/submit/navigation actions were executed"
+        )
+    if requires_checkout_or_submit and submit_or_button_clicks == 0 and url_or_dialog_transitions == 0:
+        reasons.append(
+            "workflow requires submission/checkout/confirmation, but zero submit/confirm/navigation actions were executed"
+        )
+    if requires_update_or_delete and non_filter_mutating_actions == 0:
+        reasons.append(
+            "workflow requires updating/deleting state, but zero non-filter mutating actions were executed"
+        )
+
+    return reasons
+
+
 _MILESTONE_STOPWORDS = frozenset({
     "the", "and", "for", "with", "that", "this", "from", "into", "then", "open",
     "page", "verify", "check", "click", "button", "link", "named", "called",
@@ -215,6 +318,13 @@ class MilestoneTracker:
 
         if m.kind == "input":
             if action not in ("type", "fill_form"):
+                return ""
+            # A "create ..." milestone cannot be satisfied merely by typing into a filter/search box
+            if (
+                _CREATE_ONLY_CLAUSE_RE.search(m.clause)
+                and not _TYPE_FILTER_CLAUSE_RE.search(m.clause)
+                and _FILTER_SEARCH_TARGET_RE.search(tgt_name)
+            ):
                 return ""
             in_low = (input_text or "").strip().lower()
             if in_low and (
@@ -447,6 +557,14 @@ class MilestoneTracker:
             and input_text
             and any(t in input_text.strip().lower() for t in m.expected_tokens)
         )
+        # Typing into a search/filter box cannot satisfy a mutating generic milestone (e.g. update/edit/save)
+        if (
+            action == "type"
+            and _FILTER_SEARCH_TARGET_RE.search(tgt_name)
+            and _MUTATING_GOAL_CLAUSE_RE.search(m.clause)
+            and not _FILTER_SEARCH_TARGET_RE.search(m.clause)
+        ):
+            return ""
         if (fp_changed or input_delta_hit) and (
             token_hit or select_token_hit or len(m.expected_tokens) == 0 or url_changed or input_delta_hit
         ):
@@ -519,7 +637,7 @@ class MilestoneTracker:
 
 @dataclass(frozen=True)
 class StateFingerprint:
-    """State-aware page fingerprint distinguishing genuine DOM/modal/control/input transitions from stalls."""
+    """State-aware page fingerprint distinguishing genuine DOM/modal/control/input/portal transitions from stalls."""
 
     url: str
     ax_structure_hash: str
@@ -528,6 +646,7 @@ class StateFingerprint:
     container_state_hash: str
     digest: str
     input_values_hash: str = ""
+    portal_state_hash: str = ""
 
 
 def _short_sha256(payload: str) -> str:
@@ -540,8 +659,10 @@ def compute_state_fingerprint(
     controls: Optional[list[dict[str, Any]]] = None,
     *,
     input_values: Optional[dict[str, str]] = None,
+    control_states: Optional[list[dict[str, Any]]] = None,
+    portal_containers: Optional[list[dict[str, Any]]] = None,
 ) -> StateFingerprint:
-    """Compute a deterministic state-aware fingerprint from URL, AX structure, control states, modals, containers, and live inputs."""
+    """Compute a deterministic state-aware fingerprint from URL, AX structure, control states, modals, containers, live inputs, and open overlays/portals."""
     from agents.flow_explorer import AXTreeParser
 
     norm_url = ToolGuards.normalize_url(url)
@@ -615,11 +736,50 @@ def compute_state_fingerprint(
     if input_values:
         input_values_hash = _short_sha256(json.dumps(input_values, sort_keys=True, default=str))
 
+    # 6. Open overlay/portal + ARIA selection state hash (captures custom popover/listbox/menu interactions)
+    portal_state_hash = ""
+    portal_payload: dict[str, Any] = {}
+    if portal_containers:
+        portal_payload["portals"] = sorted(
+            (
+                str(p.get("role") or ""),
+                str(p.get("name") or ""),
+                int(p.get("item_count") or 0),
+                tuple(str(x) for x in (p.get("sample_items") or [])[:8]),
+            )
+            for p in portal_containers
+            if isinstance(p, dict)
+        )
+    if control_states:
+        aria_states = sorted(
+            (
+                str(cs.get("role") or ""),
+                str(cs.get("accessible_name") or cs.get("key") or ""),
+                str(cs.get("aria_checked") or ""),
+                str(cs.get("aria_selected") or ""),
+                str(cs.get("aria_expanded") or ""),
+                str(cs.get("aria_pressed") or ""),
+                str(cs.get("portal_role") or ""),
+            )
+            for cs in control_states
+            if isinstance(cs, dict)
+            and any(
+                cs.get(k)
+                for k in ("aria_checked", "aria_selected", "aria_expanded", "aria_pressed", "portal_role")
+            )
+        )
+        if aria_states:
+            portal_payload["aria_states"] = aria_states
+    if portal_payload:
+        portal_state_hash = _short_sha256(json.dumps(portal_payload, sort_keys=True, default=str))
+
     digest_payload = (
         f"{norm_url}|{ax_structure_hash}|{control_states_hash}|{modal_state_hash}|{container_state_hash}"
     )
     if input_values_hash:
         digest_payload = f"{digest_payload}|{input_values_hash}"
+    if portal_state_hash:
+        digest_payload = f"{digest_payload}|{portal_state_hash}"
     digest = _short_sha256(digest_payload)
 
     return StateFingerprint(
@@ -630,6 +790,7 @@ def compute_state_fingerprint(
         container_state_hash=container_state_hash,
         digest=digest,
         input_values_hash=input_values_hash,
+        portal_state_hash=portal_state_hash,
     )
 
 
@@ -693,7 +854,7 @@ class ProgressLedger:
         self,
         *,
         max_consecutive_waits: int = 2,
-        max_stalls: int = 2,
+        max_stalls: int = 3,
         reset_stalls_on_progress: bool = False,
         max_wait_seconds_unchanged: float = 20.0,
     ) -> None:

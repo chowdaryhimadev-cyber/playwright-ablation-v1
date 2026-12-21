@@ -13,6 +13,8 @@ import math
 import os
 import re
 import shutil
+import signal
+import subprocess
 import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -40,10 +42,15 @@ def _env_timeout_seconds(env_name: str, default: float) -> float:
 
 
 FAST_MCP_TOOL_TIMEOUT_S = _env_timeout_seconds("QA_MCP_FAST_TIMEOUT_S", 15.0)
-SLOW_MCP_TOOL_TIMEOUT_S = _env_timeout_seconds("QA_MCP_SLOW_TIMEOUT_S", 30.0)
+SLOW_MCP_TOOL_TIMEOUT_S = _env_timeout_seconds("QA_MCP_SLOW_TIMEOUT_S", 25.0)
+NAVIGATE_MCP_TOOL_TIMEOUT_S = min(
+    SLOW_MCP_TOOL_TIMEOUT_S,
+    _env_timeout_seconds("QA_MCP_NAVIGATE_TIMEOUT_S", 25.0),
+)
+TEARDOWN_GRACE_TIMEOUT_S = _env_timeout_seconds("QA_MCP_TEARDOWN_TIMEOUT_S", 5.0)
 SCREENSHOT_MCP_TOOL_TIMEOUT_S = max(
     60.0,
-    _env_timeout_seconds("QA_MCP_SCREENSHOT_TIMEOUT_S", SLOW_MCP_TOOL_TIMEOUT_S),
+    _env_timeout_seconds("QA_MCP_SCREENSHOT_TIMEOUT_S", 60.0),
 )
 SLOW_MCP_TOOLS = frozenset({
     "browser_navigate",
@@ -52,6 +59,45 @@ SLOW_MCP_TOOLS = frozenset({
     "browser_run_code_unsafe",
     "browser_fill_form",
 })
+
+
+def force_kill_process_tree(pid: int | None) -> bool:
+    """Force-terminate a subprocess and its entire child tree without hanging."""
+    if not pid or pid <= 0:
+        return False
+    try:
+        if sys.platform == "win32":
+            res = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+            return res.returncode == 0
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            return True
+        except Exception:
+            os.kill(pid, signal.SIGKILL)
+            return True
+    except Exception:
+        return False
+
+
+def _extract_stdio_child_pid(cm: Any) -> int | None:
+    """Best-effort extraction of the spawned MCP subprocess PID from stdio_client's async generator."""
+    try:
+        gen = getattr(cm, "gen", None)
+        frame = getattr(gen, "ag_frame", None)
+        if frame is not None:
+            proc = frame.f_locals.get("process")
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                return pid
+    except Exception:
+        pass
+    return None
 
 
 def resolve_tool_timeout(tool_name: str, args: dict[str, Any] | None = None) -> float:
@@ -121,10 +167,17 @@ class PlaywrightMCPBridge:
         headless: bool = True,
         storage_state_path: Path | str | None = None,
         extra_http_headers: dict[str, str] | None = None,
+        ignore_https_errors: bool | None = None,
     ):
         self.use_auth = use_auth
         self.headless = headless
         self.base_url = base_url
+        if ignore_https_errors is None:
+            self.ignore_https_errors = os.environ.get("QA_IGNORE_HTTPS_ERRORS", "0").strip().lower() in (
+                "1", "true", "yes", "on"
+            )
+        else:
+            self.ignore_https_errors = bool(ignore_https_errors)
         self.storage_state_path = Path(storage_state_path).resolve() if storage_state_path else None
         self.extra_http_headers: dict[str, str] = {}
         if extra_http_headers:
@@ -138,6 +191,7 @@ class PlaywrightMCPBridge:
         self._applied_extra_http_headers: dict[str, str] | None = None
         self._connected = False
         self._exit_stack = None
+        self._server_pid: int | None = None
         self.session = None
         # Resolve domain-isolated auth storage state path
         if auth_path:
@@ -163,6 +217,8 @@ class PlaywrightMCPBridge:
         args.extend(["--viewport-size", "1280x720"])
         if self.headless:
             args.append("--headless")
+        if self.ignore_https_errors:
+            args.append("--ignore-https-errors")
         if self.storage_state_path is not None:
             args.append("--isolated")
             args.extend(["--storage-state", str(self.storage_state_path)])
@@ -196,9 +252,9 @@ class PlaywrightMCPBridge:
         )
         self._exit_stack = AsyncExitStack()
         try:
-            self.stdio_transport = await self._exit_stack.enter_async_context(
-                stdio_client(self.server_params)
-            )
+            stdio_cm = stdio_client(self.server_params)
+            self.stdio_transport = await self._exit_stack.enter_async_context(stdio_cm)
+            self._server_pid = _extract_stdio_child_pid(stdio_cm)
             self.read, self.write = self.stdio_transport
             self.session = await self._exit_stack.enter_async_context(
                 ClientSession(self.read, self.write)
@@ -206,12 +262,11 @@ class PlaywrightMCPBridge:
             await asyncio.wait_for(self.session.initialize(), timeout=SLOW_MCP_TOOL_TIMEOUT_S)
             self._connected = True
             tools = await asyncio.wait_for(self.session.list_tools(), timeout=FAST_MCP_TOOL_TIMEOUT_S)
-            log.info("mcp_connected", tools=[t.name for t in tools.tools])
+            log.info("mcp_connected", tools=[t.name for t in tools.tools], server_pid=self._server_pid)
             if self.extra_http_headers:
                 await self.apply_extra_http_headers(self.extra_http_headers)
         except Exception as e:
-            await self._exit_stack.aclose()
-            self._exit_stack = None
+            await self.disconnect()
             raise RuntimeError(f"Failed to connect to @playwright/mcp: {e}")
 
     async def apply_extra_http_headers(self, headers: dict[str, str] | None = None) -> bool:
@@ -374,14 +429,25 @@ class PlaywrightMCPBridge:
             log.warning("mcp_force_login", step="auth_state_save_failed")
 
     async def disconnect(self) -> None:
-        if not self._connected:
+        if not self._connected and self._exit_stack is None and self._server_pid is None:
             return
-        if self._exit_stack:
-            await self._exit_stack.aclose()
+        pid = self._server_pid
+        timed_out = False
+        if self._exit_stack is not None:
+            try:
+                await asyncio.wait_for(self._exit_stack.aclose(), timeout=TEARDOWN_GRACE_TIMEOUT_S)
+            except (TimeoutError, asyncio.TimeoutError):
+                timed_out = True
+                log.warning("mcp_disconnect_timeout_force_kill", pid=pid, timeout_s=TEARDOWN_GRACE_TIMEOUT_S)
+            except Exception as exc:
+                log.warning("mcp_disconnect_error", pid=pid, error=str(exc))
+        if pid is not None and (timed_out or sys.platform == "win32"):
+            force_kill_process_tree(pid)
         self.session = None
         self._exit_stack = None
+        self._server_pid = None
         self._connected = False
-        log.info("mcp_disconnected")
+        log.info("mcp_disconnected", force_killed=timed_out)
 
     async def _capture_live_frame_best_effort(self) -> None:
         """Optionally update live_frame.png when QA_LIVE_FRAME=1, bounded by a 3s cap."""
@@ -522,12 +588,44 @@ class PlaywrightMCPBridge:
 
         # 3. Method-tiered IPC timeout guard (never hang indefinitely on a wedged server)
         call_timeout = resolve_tool_timeout(tool_name, args)
+        if tool_name == "browser_navigate":
+            call_timeout = min(call_timeout, NAVIGATE_MCP_TOOL_TIMEOUT_S)
         try:
             result = await asyncio.wait_for(
                 self.session.call_tool(tool_name, arguments=args),
                 timeout=call_timeout,
             )
         except TimeoutError as exc:
+            if tool_name == "browser_navigate":
+                # Interactive readiness fallback: if third-party ad/analytics scripts stall window.load,
+                # stop subresource loading and accept the page if DOM is already interactive/complete.
+                try:
+                    probe_res = await asyncio.wait_for(
+                        self.session.call_tool(
+                            "browser_evaluate",
+                            arguments={
+                                "function": (
+                                    "() => { try { window.stop(); } catch (_) {} "
+                                    "const rs = document.readyState || ''; "
+                                    "const txt = ((document.body && document.body.innerText) || '').trim(); "
+                                    "return JSON.stringify({ readyState: rs, url: location.href, hasContent: txt.length > 0 }); }"
+                                )
+                            },
+                        ),
+                        timeout=4.0,
+                    )
+                    probe_text = probe_res.content[0].text if getattr(probe_res, "content", None) else ""
+                    if '"readyState":"interactive"' in probe_text or '"readyState":"complete"' in probe_text or (
+                        '"interactive"' in probe_text or '"complete"' in probe_text
+                    ):
+                        log.warning(
+                            "mcp_navigate_interactive_fallback",
+                            url=args.get("url", ""),
+                            timeout_s=call_timeout,
+                        )
+                        return f"Navigated with domcontentloaded/interactive fallback after {call_timeout:g}s"
+                except Exception:
+                    pass
             raise TimeoutError(
                 f"Tool {tool_name} timed out after {call_timeout:g}s waiting for @playwright/mcp"
             ) from exc

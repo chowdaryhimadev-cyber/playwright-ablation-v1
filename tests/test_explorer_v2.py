@@ -109,7 +109,7 @@ def test_ledger_type_select_no_false_stall_and_fail_closed_gap_status():
     assert ledger.record_step_outcome(type_dec, "type", state_delta_non_empty=False) is None
     assert ledger.n_stalls == 0
 
-    # Empty delta on click increments n_stalls: 1 -> steering, 2 -> TERMINATE_GAP
+    # Empty delta on click increments n_stalls: 1 -> steering, 2 -> steering, 3 -> TERMINATE_GAP
     click_dec = ExplorerV2Decision(
         evaluation_previous_goal="failed",
         memory="Clicked dead button",
@@ -120,13 +120,17 @@ def test_ledger_type_select_no_false_stall_and_fail_closed_gap_status():
         target_id=1,
         reason="Click button",
     )
-    steer = ledger.record_step_outcome(click_dec, "click", state_delta_non_empty=False)
-    assert steer is not None and steer != "TERMINATE_GAP"
+    steer1 = ledger.record_step_outcome(click_dec, "click", state_delta_non_empty=False)
+    assert steer1 is not None and steer1 != "TERMINATE_GAP"
     assert ledger.n_stalls == 1
+
+    steer2 = ledger.record_step_outcome(click_dec, "click", state_delta_non_empty=False)
+    assert steer2 is not None and steer2 != "TERMINATE_GAP"
+    assert ledger.n_stalls == 2
 
     term = ledger.record_step_outcome(click_dec, "click", state_delta_non_empty=False)
     assert term == "TERMINATE_GAP"
-    assert ledger.n_stalls == 2
+    assert ledger.n_stalls == 3
 
     tracker = OutcomeTracker(["Click button and verify result."])
     status, gap = ledger.finalize_observation_status(tracker, [{"sequence": 0}])
@@ -341,11 +345,12 @@ def test_recoverable_mcp_tool_error_steers_press_key_escape_and_consecutive_erro
     assert any("TOOL_ERROR:" in p for p in prompts)
     assert any(c[0] == "browser_press_key" and c[1].get("key") == "Escape" for c in mcp_ok.calls)
 
-    # Case B: 2 consecutive MCP errors -> fail closed to gap
-    mcp_fail = _InterceptingMCP([snap0, snap0, snap0], fail_clicks=2)
+    # Case B: 3 consecutive MCP errors (default max_stalls=3) -> fail closed to gap
+    mcp_fail = _InterceptingMCP([snap0, snap0, snap0, snap0], fail_clicks=3)
     decs_fail = iter([
         {"action": "click", "target_id": 0, "reason": "Click Open"},
         {"action": "click", "target_id": 0, "reason": "Retry Open"},
+        {"action": "click", "target_id": 0, "reason": "Retry Open 3"},
     ])
 
     async def _dec_fail(_prompt: str, _schema: dict) -> dict:
@@ -811,8 +816,12 @@ def test_progress_fingerprint_unchanged_page_stalls_to_gap():
     assert ledger.n_stalls == 1
 
     msg2 = ledger.record_step_outcome(dec2, "click", True, before_fp=fp1, after_fp=fp2)
-    assert msg2 == "TERMINATE_GAP"
+    assert msg2 is not None and msg2 != "TERMINATE_GAP"
     assert ledger.n_stalls == 2
+
+    msg3 = ledger.record_step_outcome(dec2, "click", True, before_fp=fp1, after_fp=fp2)
+    assert msg3 == "TERMINATE_GAP"
+    assert ledger.n_stalls == 3
     assert "unchanged page state fingerprint" in ledger.gap_reason.lower()
 
 

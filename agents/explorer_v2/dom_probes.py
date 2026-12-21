@@ -3,8 +3,36 @@ from __future__ import annotations
 
 import json
 
+QUERY_ALL_DEEP_JS = r"""
+  const queryAllDeep = (root, selector, maxDepth = 12) => {
+    const out = [];
+    const seen = new Set();
+    const visit = (node, depth) => {
+      if (!node || depth > maxDepth || seen.has(node)) return;
+      seen.add(node);
+      if (typeof node.querySelectorAll === 'function') {
+        try {
+          for (const match of node.querySelectorAll(selector)) {
+            out.push(match);
+          }
+        } catch (_) {}
+        try {
+          for (const el of node.querySelectorAll('*')) {
+            if (el && el.shadowRoot) {
+              visit(el.shadowRoot, depth + 1);
+            }
+          }
+        } catch (_) {}
+      }
+    };
+    visit(root || document, 0);
+    return out;
+  };
+"""
+
 DOM_PROBE_JS = r"""
 () => {
+""" + QUERY_ALL_DEEP_JS + r"""
   const vals = {};
   const invalid = {};
   const selectOptions = {};
@@ -216,7 +244,7 @@ DOM_PROBE_JS = r"""
   const portalContainers = [];
   const seenPortalEls = new Set();
 
-  for (const trig of document.querySelectorAll('[aria-controls], [aria-owns]')) {
+  for (const trig of queryAllDeep(document, '[aria-controls], [aria-owns]')) {
     const rawIds = ((trig.getAttribute('aria-controls') || '') + ' ' + (trig.getAttribute('aria-owns') || '')).trim();
     if (!rawIds) continue;
     const trigRole = (trig.getAttribute('role') || '').trim().toLowerCase();
@@ -249,7 +277,7 @@ DOM_PROBE_JS = r"""
       const hdr = pEl.querySelector('h1, h2, h3, [role="heading"]');
       if (hdr) pName = (hdr.innerText || hdr.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     }
-    const itemEls = Array.from(pEl.querySelectorAll('[role="option"], [role="menuitem"], li, button, a')).filter((ch) => isVis(ch));
+    const itemEls = queryAllDeep(pEl, '[role="option"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], li, button, a').filter((ch) => isVis(ch));
     const sampleItems = [];
     const seenSample = new Set();
     for (const ch of itemEls) {
@@ -275,7 +303,7 @@ DOM_PROBE_JS = r"""
     }
   }
 
-  for (const pEl of document.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"], dialog[open]')) {
+  for (const pEl of queryAllDeep(document, '[role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"], dialog[open]')) {
     if (portalContainers.length >= 10) break;
     if (!isVis(pEl) || seenPortalEls.has(pEl)) continue;
     const pTag = (pEl.tagName || '').toLowerCase();
@@ -320,7 +348,7 @@ DOM_PROBE_JS = r"""
   };
 
   const seenControls = new Set();
-  const CUSTOM_ARIA_SELECTOR = '[role="combobox"], [role="listbox"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="slider"], [role="spinbutton"], [contenteditable="true"], [contenteditable=""]';
+  const CUSTOM_ARIA_SELECTOR = '[role="combobox"], [role="listbox"], [role="option"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="switch"], [role="checkbox"], [role="radio"], [role="tab"], [role="slider"], [role="spinbutton"], [contenteditable="true"], [contenteditable=""]';
 
   const recordControl = (el, isNative) => {
     if (!el || seenControls.has(el)) return;
@@ -454,29 +482,22 @@ DOM_PROBE_JS = r"""
     }
   };
 
-  const walk = (root) => {
-    if (!root || !root.querySelectorAll) return;
-    for (const el of root.querySelectorAll('input, textarea, select')) {
-      recordControl(el, true);
+  for (const el of queryAllDeep(document, 'input, textarea, select')) {
+    recordControl(el, true);
+  }
+  for (const el of queryAllDeep(document, CUSTOM_ARIA_SELECTOR)) {
+    recordControl(el, false);
+  }
+  for (const errEl of queryAllDeep(document, '.error, [role="alert"], [aria-invalid="true"]')) {
+    if (!isVis(errEl)) continue;
+    const et = (errEl.innerText || errEl.textContent || '').trim();
+    if (et && et.length <= 160) invalid[`inline_${Object.keys(invalid).length}`] = et;
+  }
+  if (!loading) {
+    for (const sp of queryAllDeep(document, '[aria-busy="true"], [role="progressbar"], #spinner, .spinner, .loading, [class*="spinner"], [class*="loading"]')) {
+      if (isVis(sp)) { loading = true; break; }
     }
-    for (const el of root.querySelectorAll(CUSTOM_ARIA_SELECTOR)) {
-      recordControl(el, false);
-    }
-    for (const errEl of root.querySelectorAll('.error, [role="alert"], [aria-invalid="true"]')) {
-      if (!isVis(errEl)) continue;
-      const et = (errEl.innerText || errEl.textContent || '').trim();
-      if (et && et.length <= 160) invalid[`inline_${Object.keys(invalid).length}`] = et;
-    }
-    if (!loading) {
-      for (const sp of root.querySelectorAll('[aria-busy="true"], [role="progressbar"], #spinner, .spinner, .loading, [class*="spinner"], [class*="loading"]')) {
-        if (isVis(sp)) { loading = true; break; }
-      }
-    }
-    for (const host of root.querySelectorAll('*')) {
-      if (host.shadowRoot) walk(host.shadowRoot);
-    }
-  };
-  walk(document);
+  }
 
   // Pending network requests (in-flight fetch/XHR + incomplete PerformanceResourceTiming)
   const now = performance.now();
@@ -593,9 +614,10 @@ DOM_PROBE_JS = r"""
 
 
 def build_occluded_click_fallback_js(role: str, name: str, container_anchor: str = "") -> str:
-    """Return JS that locates a clipped/occluded control and clicks its visible label/wrapper or element."""
+    """Return JS that locates a clipped/occluded control (piercing open shadow roots) and clicks its visible label/wrapper or element."""
     template = r"""
 () => {
+""" + QUERY_ALL_DEEP_JS + r"""
   const targetRole = __ROLE__;
   const targetName = __NAME__;
   const containerAnchor = __ANCHOR__;
@@ -664,7 +686,7 @@ def build_occluded_click_fallback_js(role: str, name: str, container_anchor: str
   };
 
   const sel = selectorByRole[targetRole] || 'button, a, input, label, [role], [tabindex]';
-  const all = Array.from(document.querySelectorAll(sel));
+  const all = queryAllDeep(document, sel);
 
   const matches = all.filter((el) => {
     const l = labelFor(el);
@@ -684,7 +706,7 @@ def build_occluded_click_fallback_js(role: str, name: str, container_anchor: str
   const target = matches[0] || null;
   if (!target) {
     // Secondary fallback: visible clickable label/div matching exact text
-    const textEls = Array.from(document.querySelectorAll('label, span, div, button, a')).filter((el) => {
+    const textEls = queryAllDeep(document, 'label, span, div, button, a').filter((el) => {
       if (!isVis(el)) return false;
       const txt = norm(el.innerText || el.textContent);
       if (txt !== tName) return false;
@@ -751,6 +773,7 @@ def build_clear_and_set_input_js(target_name: str, value: str, *, clear_only: bo
     """Return JS to clear or set a React/Vue/Angular controlled input using prototype-safe native setters."""
     template = r"""
 () => {
+""" + QUERY_ALL_DEEP_JS + r"""
   const targetName = __TARGET_NAME__;
   const newValue = __VALUE__;
   const clearOnly = __CLEAR_ONLY__;
@@ -785,7 +808,7 @@ def build_clear_and_set_input_js(target_name: str, value: str, *, clear_only: bo
     }
   }
   if (!el) {
-    const candidates = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"], [contenteditable=""]'));
+    const candidates = queryAllDeep(document, 'input, textarea, [contenteditable="true"], [contenteditable=""]');
     el = candidates.find((c) => {
       const type = (c.type || '').toLowerCase();
       if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'checkbox' || type === 'radio') return false;
@@ -831,9 +854,10 @@ def build_clear_and_set_input_js(target_name: str, value: str, *, clear_only: bo
 
 
 def build_aria_select_js(target_name: str, option_value: str) -> str:
-    """Return JS to select an option in native <select>, ARIA combobox, or custom listbox dropdowns."""
+    """Return JS to select an option in native <select>, ARIA combobox, or custom listbox dropdowns (piercing open shadow roots)."""
     template = r"""
 () => {
+""" + QUERY_ALL_DEEP_JS + r"""
   const targetName = __TARGET_NAME__;
   const optionVal = __OPTION_VALUE__;
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -853,7 +877,7 @@ def build_aria_select_js(target_name: str, option_value: str) -> str:
   };
 
   // 1. Try native <select>
-  const selects = Array.from(document.querySelectorAll('select'));
+  const selects = queryAllDeep(document, 'select');
   const sel = selects.find((s) => !tName || labelFor(s) === tName || labelFor(s).includes(tName)) || (selects.length === 1 ? selects[0] : null);
   if (sel) {
     const opts = Array.from(sel.options || []);
@@ -877,7 +901,7 @@ def build_aria_select_js(target_name: str, option_value: str) -> str:
   }
 
   // 2. Try ARIA combobox / open listbox options
-  const comboboxes = Array.from(document.querySelectorAll('[role="combobox"], [aria-haspopup="listbox"]'));
+  const comboboxes = queryAllDeep(document, '[role="combobox"], [aria-haspopup="listbox"]');
   const combo = comboboxes.find((c) => !tName || labelFor(c) === tName || labelFor(c).includes(tName)) || comboboxes[0];
   if (combo) {
     const ariaControls = combo.getAttribute('aria-controls');
@@ -889,7 +913,7 @@ def build_aria_select_js(target_name: str, option_value: str) -> str:
         || document.querySelector('[role="listbox"]');
     }
     const scope = listbox || document;
-    const items = Array.from(scope.querySelectorAll('[role="option"], [role="menuitem"]'));
+    const items = queryAllDeep(scope, '[role="option"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]');
     const hit = items.find((i) => norm(i.innerText || i.textContent) === tOpt || norm(i.getAttribute('data-value')) === tOpt)
       || items.find((i) => norm(i.innerText || i.textContent).includes(tOpt));
     if (hit) {
@@ -961,3 +985,78 @@ def build_scroll_js(direction: str = "down", amount: int = 600) -> str:
 }
 """
     return template.replace("__DY__", str(dy))
+
+
+def build_occlusion_and_overlay_diagnostic_js(role: str = "", name: str = "") -> str:
+    """Return JS that detects active overlays/popovers and elementFromPoint occlusion on a stalled target."""
+    template = r"""
+() => {
+""" + QUERY_ALL_DEEP_JS + r"""
+  const targetRole = __ROLE__;
+  const targetName = __NAME__;
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const tName = norm(targetName);
+
+  const isVis = (el) => {
+    if (!el || !el.isConnected) return false;
+    const cs = window.getComputedStyle(el);
+    if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.01) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 1 && r.height > 1;
+  };
+
+  const openOverlays = [];
+  for (const ov of queryAllDeep(document, '[role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"], dialog[open]')) {
+    if (!isVis(ov)) continue;
+    const tag = (ov.tagName || '').toLowerCase();
+    const r = (ov.getAttribute('role') || (tag === 'dialog' ? 'dialog' : '')).trim().toLowerCase();
+    const lbl = (ov.getAttribute('aria-label') || ov.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    openOverlays.push({ role: r || tag, label: lbl });
+    if (openOverlays.length >= 5) break;
+  }
+
+  let occluded = false;
+  let coveredBy = '';
+  if (tName) {
+    const selMap = {
+      button: 'button, [role="button"], input[type="submit"], input[type="button"]',
+      link: 'a, [role="link"]',
+      checkbox: 'input[type="checkbox"], [role="checkbox"]',
+      radio: 'input[type="radio"], [role="radio"]',
+      option: '[role="option"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]',
+      combobox: 'select, [role="combobox"]',
+      textbox: 'input, textarea, [role="textbox"]',
+    };
+    const sel = selMap[targetRole] || 'button, a, input, select, [role]';
+    const match = queryAllDeep(document, sel).find((el) => {
+      if (!isVis(el)) return false;
+      const lbl = norm(el.getAttribute('aria-label') || el.innerText || el.textContent || el.placeholder || el.name || '');
+      return lbl === tName || lbl.includes(tName);
+    });
+    if (match) {
+      const r = match.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (cx >= 0 && cy >= 0 && cx <= (window.innerWidth || 1280) && cy <= (window.innerHeight || 720)) {
+        const hit = document.elementFromPoint(cx, cy);
+        if (hit && hit !== match && !match.contains(hit) && !hit.contains(match)) {
+          occluded = true;
+          const hRole = (hit.getAttribute && hit.getAttribute('role')) || (hit.tagName || '').toLowerCase();
+          const hTxt = (hit.getAttribute && hit.getAttribute('aria-label')) || (hit.innerText || hit.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+          coveredBy = hTxt ? `${hRole} (${hTxt})` : hRole;
+        }
+      }
+    }
+  }
+
+  return {
+    open_overlays: openOverlays,
+    occluded,
+    covered_by: coveredBy,
+  };
+}
+"""
+    return (
+        template.replace("__ROLE__", json.dumps((role or "").strip().lower()))
+        .replace("__NAME__", json.dumps((name or "").strip()))
+    )

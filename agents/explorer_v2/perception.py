@@ -14,6 +14,7 @@ from agents.explorer_v2.dom_probes import (
     build_aria_select_js,
     build_clear_and_set_input_js,
     build_occluded_click_fallback_js,
+    build_occlusion_and_overlay_diagnostic_js,
     build_scroll_js,
 )
 from agents.explorer_v2.stage1_hygiene import (
@@ -25,6 +26,77 @@ from agents.explorer_v2.stage1_hygiene import (
     strip_pua_icons,
 )
 from utils.ax_snapshot_engine import diff_snapshots
+
+_ENV_PLACEHOLDER_RE = re.compile(r"\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+class MissingSecretEnvError(RuntimeError):
+    """Fail-closed error raised when an action payload references an unset ${ENV:VAR}."""
+
+
+def resolve_action_secrets(
+    payload: Any,
+    *,
+    env: Optional[dict[str, str]] = None,
+) -> tuple[Any, dict[str, str]]:
+    """Single pre-dispatch choke point resolving ${ENV:VAR} placeholders across str/list/dict payloads.
+
+    Returns (resolved_payload, reverse_scrub_map) where reverse_scrub_map maps each resolved secret
+    string back to its `${ENV:VAR}` token for log/prompt/trace scrubbing.
+    Raises MissingSecretEnvError (`INFRA_ERROR: MISSING_ENV_VAR: ...`) if any referenced env var is unset/empty.
+    """
+    source_env = env if env is not None else os.environ
+    scrub_map: dict[str, str] = {}
+
+    def _walk(obj: Any) -> Any:
+        if isinstance(obj, str):
+            def _sub(match: re.Match[str]) -> str:
+                var_name = match.group(1)
+                val = source_env.get(var_name)
+                if val is None or val == "":
+                    raise MissingSecretEnvError(
+                        f"INFRA_ERROR: MISSING_ENV_VAR: Required environment variable '{var_name}' is not set."
+                    )
+                scrub_map[val] = f"${{ENV:{var_name}}}"
+                return val
+
+            return _ENV_PLACEHOLDER_RE.sub(_sub, obj)
+        if isinstance(obj, list):
+            return [_walk(x) for x in obj]
+        if isinstance(obj, dict):
+            return {k: _walk(v) for k, v in obj.items()}
+        return obj
+
+    return _walk(payload), scrub_map
+
+
+def scrub_secret_values(value: Any, secret_map: Optional[dict[str, str]] = None) -> Any:
+    """Replace resolved secret values with their `${ENV:VAR}` placeholders across strings, lists, and dicts."""
+    if not secret_map:
+        return value
+    ordered = sorted(
+        ((k, v) for k, v in secret_map.items() if k),
+        key=lambda kv: len(kv[0]),
+        reverse=True,
+    )
+    if not ordered:
+        return value
+
+    def _walk(obj: Any) -> Any:
+        if isinstance(obj, str):
+            out = obj
+            for secret_val, token in ordered:
+                if secret_val in out:
+                    out = out.replace(secret_val, token)
+            return out
+        if isinstance(obj, list):
+            return [_walk(x) for x in obj]
+        if isinstance(obj, dict):
+            return {k: _walk(v) for k, v in obj.items()}
+        return obj
+
+    return _walk(value)
+
 
 INTERACTIVE_ROLES = frozenset({
     "button",
@@ -1199,6 +1271,41 @@ class LosslessPerception:
             target["captured_locator_count"] = wrapper_target.get("captured_locator_count", 1)
             target["captured_locator_verified"] = True
 
+    async def diagnose_stall(self, target: Optional[dict[str, Any]] = None) -> str:
+        """Inspect live DOM for open overlays/popovers or elementFromPoint occlusion after a stall."""
+        if _is_mock_mcp(self.mcp):
+            return ""
+        tgt = target or {}
+        try:
+            raw = await asyncio.wait_for(
+                self.mcp.call_tool(
+                    "browser_evaluate",
+                    {
+                        "function": build_occlusion_and_overlay_diagnostic_js(
+                            str(tgt.get("role") or ""),
+                            str(tgt.get("name") or ""),
+                        )
+                    },
+                ),
+                timeout=4.0,
+            )
+            parsed = _extract_json_from_mcp_result(raw) or {}
+        except Exception:
+            return ""
+        hints: list[str] = []
+        overlays = parsed.get("open_overlays") or []
+        if overlays:
+            ov0 = overlays[0] if isinstance(overlays[0], dict) else {}
+            ov_desc = f"{ov0.get('role', 'overlay')}: {ov0.get('label', '')!r}"
+            hints.append(
+                f"Active overlay/popover detected ({ov_desc}); select an option inside it, click Apply/Confirm, or press Escape to dismiss it."
+            )
+        if parsed.get("occluded") and parsed.get("covered_by"):
+            hints.append(
+                f"Target click point is covered by {parsed['covered_by']} (elementFromPoint); scroll into view or dismiss the covering element."
+            )
+        return " ".join(hints)
+
     @staticmethod
     def _find_matching_input_value(input_values: dict[str, str], target_name: str) -> Optional[str]:
         """Lookup a field's current live value in input_values by case-insensitive label match."""
@@ -1349,11 +1456,19 @@ class LosslessPerception:
                 {"target": target["ref"], "element": target.get("name", "")},
             )
         elif action == "type":
-            actual_text = text
-            if actual_text == "${ENV:TEST_USERNAME}":
-                actual_text = os.environ.get("TEST_USERNAME") or literal_text or actual_text
-            elif actual_text == "${ENV:TEST_PASSWORD}":
-                actual_text = os.environ.get("TEST_PASSWORD") or literal_text or actual_text
+            raw_input = text
+            if literal_text and not _ENV_PLACEHOLDER_RE.search(literal_text) and _ENV_PLACEHOLDER_RE.search(raw_input or ""):
+                # Prefer explicit env var when set; fall back to literal_text only if env var is unset AND literal_text was explicitly supplied
+                m_env = _ENV_PLACEHOLDER_RE.fullmatch((raw_input or "").strip())
+                if m_env and os.environ.get(m_env.group(1)):
+                    actual_text, _secret_map = resolve_action_secrets(raw_input)
+                elif m_env:
+                    actual_text = literal_text
+                    _secret_map = {}
+                else:
+                    actual_text, _secret_map = resolve_action_secrets(raw_input)
+            else:
+                actual_text, _secret_map = resolve_action_secrets(raw_input)
 
             t_name = str(target.get("name") or "")
             # Clear pre-existing non-empty value via React/Vue-safe native setter before typing
@@ -1381,6 +1496,7 @@ class LosslessPerception:
                 },
             )
         elif action == "select":
+            option_value, _sel_secret_map = resolve_action_secrets(option_value)
             t_name_sel = str(target.get("name") or "")
             t_role_sel = str(target.get("role") or "").strip().lower()
             sel_opts_map = getattr(before_state, "select_options", None) or {}
@@ -1616,11 +1732,12 @@ class LosslessPerception:
             if not tgt.get("captured_locator_verified"):
                 await self.capture_and_verify_locator(tgt)
             ftype = _ROLE_TO_FIELD_TYPE.get(str(tgt.get("role") or "textbox").lower(), "textbox")
+            resolved_val, _ = resolve_action_secrets(str(item["literal_value"]))
             mcp_fields.append({
                 "target": str(tgt["ref"]),
                 "name": str(tgt.get("name") or ftype),
                 "type": ftype,
-                "value": str(item["literal_value"]),
+                "value": str(resolved_val),
             })
 
         try:

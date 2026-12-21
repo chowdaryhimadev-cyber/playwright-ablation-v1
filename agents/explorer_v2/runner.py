@@ -16,17 +16,21 @@ from agents.explorer_v2.ledger import (
     MilestoneTracker,
     ProgressLedger,
     compute_state_fingerprint,
+    verify_finish_evidence,
 )
 from agents.explorer_v2.perception import (
     LosslessPerception,
+    MissingSecretEnvError,
+    _ENV_PLACEHOLDER_RE,
     build_focused_snapshot_excerpt,
     compact_delta_summary,
     extract_added_snapshot_lines,
     extract_input_values,
     is_same_origin,
+    scrub_secret_values,
     search_snapshot_raw,
 )
-from agents.explorer_v2.stage1_hygiene import is_fatal_landing_error
+from agents.explorer_v2.stage1_hygiene import compact_ax_lines, is_fatal_landing_error
 from agents.explorer_v2.tool_guards import ToolGuards
 from schemas import ControlSnapshot, DialogState, WorkflowActionObservation, WorkflowActionPlan
 from utils.outcome_tracker import OutcomeTracker
@@ -164,7 +168,7 @@ class FlowExplorerV2Runner:
         *,
         max_actions: int = 30,
         timeout_s: float = 360.0,
-        max_stalls: int = 2,
+        max_stalls: int = 3,
         storage_state_path: Optional[str] = None,
         extra_http_headers: Optional[dict[str, str]] = None,
         capture_scope: Optional[str] = None,
@@ -316,6 +320,8 @@ class FlowExplorerV2Runner:
                         state.snapshot,
                         state.controls,
                         input_values=state.input_values,
+                        control_states=getattr(state, "control_states", None),
+                        portal_containers=getattr(state, "portal_containers", None),
                     )
                     if promoted_controls_fp and promoted_controls_fp != cur_fp.digest:
                         promoted_controls_fp = ""
@@ -380,7 +386,12 @@ class FlowExplorerV2Runner:
                             for c in state.controls[:180]
                         ],
                         "snapshot_excerpt": build_focused_snapshot_excerpt(
-                            state.snapshot,
+                            compact_ax_lines(
+                                state.snapshot,
+                                keep_text=True,
+                                max_siblings_per_container=8,
+                                max_chars=12000,
+                            ),
                             intent,
                             max_chars=4500,
                             delta_lines=last_added_lines,
@@ -448,6 +459,9 @@ class FlowExplorerV2Runner:
                             unmet_reasons.append("goal_achieved is false")
                         for pm in pending:
                             unmet_reasons.append(f"{pm.id}: {pm.clause}")
+                        evidence_gaps = verify_finish_evidence(intent, actions, milestone_tracker.milestones)
+                        for eg in evidence_gaps:
+                            unmet_reasons.append(f"UNVERIFIED_FINISH_EVIDENCE: {eg}")
 
                         if unmet_reasons and not delivery_only and premature_finish_rejections < 3:
                             premature_finish_rejections += 1
@@ -460,7 +474,7 @@ class FlowExplorerV2Runner:
                             )
                             continue
 
-                        achieved = bool((decision.goal_achieved or post_dialog_verified) and not pending)
+                        achieved = bool((decision.goal_achieved or post_dialog_verified) and not pending and not evidence_gaps)
                         ledger.mark_terminal(
                             "completed",
                             goal_achieved=achieved,
@@ -617,12 +631,12 @@ class FlowExplorerV2Runner:
                                 if re.search(r"\bpass(?:word|code)?\b", f_name, re.I):
                                     f_cred = "TEST_PASSWORD"
                                     f_plan_val = "${ENV:TEST_PASSWORD}"
-                                    if raw_val and not os.environ.get("TEST_PASSWORD"):
+                                    if raw_val and not _ENV_PLACEHOLDER_RE.search(raw_val) and not os.environ.get("TEST_PASSWORD"):
                                         os.environ["TEST_PASSWORD"] = raw_val
                                 elif re.search(r"\buser(?:name)?\b|\bemail\b|\blogin\b", f_name, re.I):
                                     f_cred = "TEST_USERNAME"
                                     f_plan_val = "${ENV:TEST_USERNAME}"
-                                    if raw_val and not os.environ.get("TEST_USERNAME"):
+                                    if raw_val and not _ENV_PLACEHOLDER_RE.search(raw_val) and not os.environ.get("TEST_USERNAME"):
                                         os.environ["TEST_USERNAME"] = raw_val
                             batch_entries.append({
                                 "target_id": fe.target_id,
@@ -641,6 +655,8 @@ class FlowExplorerV2Runner:
                             state.snapshot,
                             state.controls,
                             input_values=state.input_values,
+                            control_states=getattr(state, "control_states", None),
+                            portal_containers=getattr(state, "portal_containers", None),
                         )
                         before_snapshot = state.snapshot
                         before_rendered = state.rendered_text
@@ -655,6 +671,15 @@ class FlowExplorerV2Runner:
                             )
                         except asyncio.CancelledError:
                             raise
+                        except MissingSecretEnvError as sec_exc:
+                            landing_failure_class = "INFRA_ERROR"
+                            ledger.mark_terminal(
+                                "error",
+                                goal_achieved=False,
+                                reason=str(sec_exc),
+                                is_request_satisfied=False,
+                            )
+                            break
                         except Exception as tool_exc:
                             clean_err = _extract_actionable_tool_error(tool_exc)
                             failed_actions_history.append(f"FAILED fill_form ({len(batch_entries)} fields): {clean_err[:240]}")
@@ -677,6 +702,8 @@ class FlowExplorerV2Runner:
                             after_state.snapshot,
                             after_state.controls,
                             input_values=after_state.input_values,
+                            control_states=getattr(after_state, "control_states", None),
+                            portal_containers=getattr(after_state, "portal_containers", None),
                         )
                         last_added_lines = extract_added_snapshot_lines(before_snapshot, after_state.snapshot)
                         last_action_delta = compact_delta_summary(
@@ -932,12 +959,12 @@ class FlowExplorerV2Runner:
                         if re.search(r"\bpass(?:word|code)?\b", t_name, re.I):
                             cred_env = "TEST_PASSWORD"
                             plan_text = "${ENV:TEST_PASSWORD}"
-                            if raw_text and not os.environ.get("TEST_PASSWORD"):
+                            if raw_text and not _ENV_PLACEHOLDER_RE.search(raw_text) and not os.environ.get("TEST_PASSWORD"):
                                 os.environ["TEST_PASSWORD"] = raw_text
                         elif re.search(r"\buser(?:name)?\b|\bemail\b|\blogin\b", t_name, re.I):
                             cred_env = "TEST_USERNAME"
                             plan_text = "${ENV:TEST_USERNAME}"
-                            if raw_text and not os.environ.get("TEST_USERNAME"):
+                            if raw_text and not _ENV_PLACEHOLDER_RE.search(raw_text) and not os.environ.get("TEST_USERNAME"):
                                 os.environ["TEST_USERNAME"] = raw_text
 
                     before_snapshot = state.snapshot
@@ -969,6 +996,15 @@ class FlowExplorerV2Runner:
                         )
                     except asyncio.CancelledError:
                         raise
+                    except MissingSecretEnvError as sec_exc:
+                        landing_failure_class = "INFRA_ERROR"
+                        ledger.mark_terminal(
+                            "error",
+                            goal_achieved=False,
+                            reason=str(sec_exc),
+                            is_request_satisfied=False,
+                        )
+                        break
                     except Exception as tool_exc:
                         guards.rollback_attempt(
                             decision.action,
@@ -1003,6 +1039,8 @@ class FlowExplorerV2Runner:
                         after_state.snapshot,
                         after_state.controls,
                         input_values=after_state.input_values,
+                        control_states=getattr(after_state, "control_states", None),
+                        portal_containers=getattr(after_state, "portal_containers", None),
                     )
                     last_added_lines = extract_added_snapshot_lines(before_snapshot, after_state.snapshot)
                     last_action_delta = compact_delta_summary(
@@ -1334,7 +1372,8 @@ class FlowExplorerV2Runner:
                                 "Do NOT click it again on this page state—choose another control or call action='search_snapshot'."
                             )
                     if step_msg:
-                        feedback = step_msg
+                        stall_hint = await perception.diagnose_stall(target)
+                        feedback = f"{step_msg} {stall_hint}".strip() if stall_hint else step_msg
         except TimeoutError:
             ledger.mark_terminal(
                 "timeout",
