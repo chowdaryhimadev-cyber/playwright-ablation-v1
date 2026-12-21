@@ -32,9 +32,15 @@ from schemas.test_plan_ir import (
     is_volatile_assertion_text,
 )
 from utils.ablation_hardener import SnapshotDeltaOracle
+from utils.assertion_noise_filter import (
+    deduplicate_intermediate_checkpoints,
+    filter_noisy_other_region_assertions,
+    is_noisy_counter_or_badge_token,
+    merge_step_region_metadata,
+    resolve_assertion_region,
+)
 from utils.locator_resolver import (
     classify_action_value_binding,
-    classify_assertion_region,
     disambiguate_locator_with_visibility,
     extract_step_region_metadata,
     resolve_unnamed_control_locator,
@@ -1469,7 +1475,10 @@ def compile_trace_to_test_plan_ir(
                 locator_by_target_key[prop_key] = prop_name
 
                 records = tgt.get("snapshot_role_records") or []
-                loc_ir = build_locator_chain_ir(prop_name, tgt, records)
+                _tgt_for_loc = dict(tgt)
+                if act.get("before_snapshot") and "_before_snapshot" not in _tgt_for_loc:
+                    _tgt_for_loc["_before_snapshot"] = act.get("before_snapshot")
+                loc_ir = build_locator_chain_ir(prop_name, _tgt_for_loc, records)
                 locators.append(loc_ir)
                 idx += 1
 
@@ -3348,6 +3357,7 @@ def compile_trace_to_test_plan_ir(
                     _bname.lower() not in _a_items_text_low
                     and _is_valid_text_assertion_candidate(_bname)
                     and not _is_bare_numeric_text(_bname)
+                    and not is_noisy_counter_or_badge_token(_bname)
                     and not is_volatile_assertion_text(_bname)
                     and _bname.lower() not in _GENERIC_CHROME_OUTCOME_LABELS
                     and _bname.lower() not in action_labels
@@ -3356,7 +3366,7 @@ def compile_trace_to_test_plan_ir(
                     if not (_lead_tok and len(_lead_tok) >= 4 and _lead_tok in _a_items_text_low):
                         _ident = _bname
                         _use_row_regex = (len(_bname.split()) > 1) or (_bname.lower() in _a_sn_low)
-            if not _ident:
+            if not _ident or is_noisy_counter_or_badge_token(_ident):
                 continue
             _ident_low = _ident.lower()
             if _ident_low in _emitted_neg_idents:
@@ -4926,7 +4936,12 @@ def compile_trace_to_test_plan_ir(
                             ):
                                 _new_tok = _aw_clean
                                 break
-                    if _new_tok and (_ent_tok.lower() not in final_snap_lower or _new_tok.lower() not in final_snap_lower):
+                    if (
+                        _new_tok
+                        and not is_noisy_counter_or_badge_token(_ent_tok)
+                        and not is_noisy_counter_or_badge_token(_new_tok)
+                        and (_ent_tok.lower() not in final_snap_lower or _new_tok.lower() not in final_snap_lower)
+                    ):
                         _rm_prop = _alloc_unique_prop_name("text", f"{_ent_tok} {_new_tok}", idx)
                         _rm_loc = LocatorChainIR(
                             property_name=_rm_prop,
@@ -5151,6 +5166,7 @@ def compile_trace_to_test_plan_ir(
                     ))
                     continue
 
+        _interleaved_points = deduplicate_intermediate_checkpoints(_interleaved_points)
         _has_interleaved_nav = any(_cp.kind == AssertionKind.TO_HAVE_URL for _, _cp in _interleaved_points)
         if len(_interleaved_points) >= 2 or _has_interleaved_nav or _has_overwritten_intermediate:
             # Sort interleaved points monotonically by step boundary while preserving insertion order for ties
@@ -5249,15 +5265,7 @@ def compile_trace_to_test_plan_ir(
             _all_checkpoints.append(_a.checkpoint)
 
     # Propagate Stage-1 region metadata onto ActionStepIRs and AssertionCheckpoints / AssertionIRs
-    _step_regions_by_idx: dict[int, dict[str, Any]] = {}
-    _merged_region_meta: dict[str, Any] = {}
-    for _r_i, _r_act in enumerate(actions):
-        if isinstance(_r_act, dict):
-            _rm = extract_step_region_metadata(_r_act)
-            if _rm:
-                _s_idx = _r_act.get("step_index") if isinstance(_r_act.get("step_index"), int) else _r_i
-                _step_regions_by_idx[_s_idx] = _rm
-                _merged_region_meta = _rm
+    _step_regions_by_idx, _unioned_region_meta = merge_step_region_metadata(actions)
     for _m in methods:
         for _st in _m.steps:
             if _st.target_region is None and _st.step_index is not None and _st.step_index in _step_regions_by_idx:
@@ -5265,14 +5273,14 @@ def compile_trace_to_test_plan_ir(
     for _sc in spec_flow:
         if _sc.step_type == "assertion" and _sc.assertion is not None:
             _a = _sc.assertion
-            _exp_txt = _a.expected_value or (loc_by_prop[_a.target_property].value if _a.target_property and _a.target_property in loc_by_prop else None)
-            _r_scope, _src_reg = classify_assertion_region(_exp_txt, _merged_region_meta)
+            _r_scope, _src_reg = resolve_assertion_region(_a, loc_by_prop, _step_regions_by_idx, _unioned_region_meta)
             if _r_scope and _a.region_scope is None:
                 _a.region_scope = _r_scope
                 _a.source_region = _src_reg
             if _a.checkpoint is not None and _a.checkpoint.region_scope is None and _r_scope:
                 _a.checkpoint.region_scope = _r_scope
                 _a.checkpoint.source_region = _src_reg
+    spec_flow = filter_noisy_other_region_assertions(spec_flow, loc_by_prop, workflow_goal=test_title)
 
     # Disambiguate duplicate locators via landmark scoping + visible_only (never on negative-only assertions)
     _neg_kinds = {AssertionKind.NOT_TO_BE_VISIBLE, AssertionKind.TO_BE_HIDDEN, AssertionKind.NOT_TO_CONTAIN_TEXT, AssertionKind.NOT_TO_HAVE_TEXT}
@@ -5935,59 +5943,20 @@ def _build_locator_chain_ir_impl(
             nth_index=_obs_idx if (_obs_cnt > 1 or _ctx_cnt > 1) else None,
         )
 
-    # Unlabeled native form control -> emit bare getByRole(role) (never invent fake text)
-    if not raw_name and role in ("combobox", "textbox", "spinbutton", "slider", "searchbox"):
-        placeholder = (target.get("placeholder") or "").strip()
-        if placeholder:
-            return LocatorChainIR(
-                property_name=property_name,
-                frames=frames,
-                match_mode=MatchMode.PLACEHOLDER_EXACT,
-                value=placeholder,
-                nth_index=int(target.get("observed_index") or 0) if int(target.get("observed_count") or 1) > 1 else None,
-            )
-        label = (target.get("label") or target.get("aria_label") or "").strip()
-        if label:
-            return LocatorChainIR(
-                property_name=property_name,
-                frames=frames,
-                match_mode=MatchMode.LABEL_EXACT,
-                value=label,
-                nth_index=int(target.get("observed_index") or 0) if int(target.get("observed_count") or 1) > 1 else None,
-            )
-        # v1.1.3 Fix 3: Prefer nearest unique label-bearing container (e.g., table row with adjacent label cell)
-        container = target.get("container") or {}
-        scope = None
-        if isinstance(container, dict) and container.get("role") and container.get("anchor"):
-            c_role = str(container["role"]).strip().lower()
-            c_anchor = str(container["anchor"]).strip()
-            if c_role in ("row", "listitem", "region", "group", "article", "dialog") and c_anchor:
-                scope = ContainerScopeIR(
-                    role=c_role,
-                    match_mode=MatchMode.NONE,
-                    has_text=c_anchor,
-                )
-        if scope is None:
-            landmark = target.get("landmark") or {}
-            if isinstance(landmark, dict) and landmark.get("role"):
-                scope = ContainerScopeIR(
-                    role=landmark["role"],
-                    match_mode=MatchMode.EXACT,
-                    name=landmark.get("name") or None,
-                )
+    # Unlabeled native form control -> delegate to unified Stage-2/3 resolver (zero duplicate logic)
+    if (not raw_name or (role and raw_name.strip().lower() == role)) and role in ("combobox", "textbox", "spinbutton", "slider", "searchbox"):
+        _resolved = resolve_unnamed_control_locator(
+            target,
+            property_name,
+            frames,
+            snapshot_records,
+            is_zero_box=is_zero_box,
+            before_snapshot=target.get("_before_snapshot"),
+        )
+        if _resolved is not None:
+            return _resolved
         obs_idx_val = int(target.get("observed_index") or 0)
         obs_cnt_val = int(target.get("observed_count") or 1)
-        if scope is not None:
-            return LocatorChainIR(
-                property_name=property_name,
-                frames=frames,
-                container=scope,
-                role=role,
-                match_mode=MatchMode.NONE,
-                value=None,
-                nth_index=obs_idx_val if obs_cnt_val > 1 else None,
-            )
-        # v1.1.4 Fix 1: Fail closed under AST Rule 13 when an unnamed control lacks a genuine narrow container.
         return LocatorChainIR(
             property_name=property_name,
             frames=frames,

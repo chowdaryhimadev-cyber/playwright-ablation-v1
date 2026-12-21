@@ -118,6 +118,9 @@ function buildLocatorExpression(loc) {
             expr += `.getByTestId(${JSON.stringify(loc.value)})`;
             break;
     }
+    if (loc.has_text && loc.has_text.trim()) {
+        expr += `.filter({ hasText: ${JSON.stringify(loc.has_text.trim())} })`;
+    }
     if (loc.visible_only) {
         expr += `.filter({ visible: true })`;
     }
@@ -292,7 +295,10 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                                 ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
                                 : JSON.stringify(rawVal));
                     const argExpr = step.input_param_name ? step.input_param_name : formattedLit;
-                    bodyLines.push(`await ${targetExpr}.fill(${argExpr});`);
+                    const searchTag = step.value_source === "search_query" && !step.secret_env_var && step.action_role !== "login_setup"
+                        ? "/* [VALUE_SOURCE: search_query] */ "
+                        : "";
+                    bodyLines.push(`${searchTag}await ${targetExpr}.fill(${argExpr});`);
                     break;
                 }
                 case "press_sequentially": {
@@ -307,7 +313,10 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                                 ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
                                 : JSON.stringify(rawVal));
                     const argExpr = step.input_param_name ? step.input_param_name : formattedLit;
-                    bodyLines.push(`await ${targetExpr}.pressSequentially(${argExpr});`);
+                    const searchTag = step.value_source === "search_query" && !step.secret_env_var && step.action_role !== "login_setup"
+                        ? "/* [VALUE_SOURCE: search_query] */ "
+                        : "";
+                    bodyLines.push(`${searchTag}await ${targetExpr}.pressSequentially(${argExpr});`);
                     break;
                 }
                 case "press":

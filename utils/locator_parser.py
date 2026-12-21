@@ -54,6 +54,7 @@ class ParsedLocator:
     is_regex: bool = False
     regex_flags: str = "i"
     exact: bool = False
+    has_text: Optional[str] = None
     visible_only: bool = False
     trailing_index: Optional[int] = None
 
@@ -64,6 +65,7 @@ class ParsedLocator:
             and (self.role or "").lower() in INTERACTIVE_ROLES_REQUIRING_NAME
             and not self.value
             and self.container is None
+            and not (self.has_text and self.has_text.strip())
         )
 
 
@@ -566,20 +568,30 @@ def parse_raw_locator_expr(raw: str) -> Optional[ParsedLocator]:
     else:
         return None
 
-    # 4. Optional .filter({ visible: true }) and/or trailing .first() / .nth(k)
+    # 4. Optional .filter({ hasText: ... }), .filter({ visible: true }), and/or trailing .first() / .nth(k)
+    has_text: Optional[str] = None
     visible_only = False
     trailing_index: Optional[int] = None
     while idx < n:
         tail_name, tail_args = calls[idx]
-        if tail_name == "filter" and not visible_only and trailing_index is None:
+        if tail_name == "filter" and trailing_index is None:
             f_args = _split_top_level_args(tail_args)
             if not f_args or len(f_args) != 1:
                 return None
             f_opts = _parse_js_object(f_args[0])
-            if not f_opts or set(f_opts.keys()) != {"visible"} or f_opts["visible"] != "true":
+            if not f_opts:
                 return None
-            visible_only = True
-            idx += 1
+            if set(f_opts.keys()) == {"visible"} and f_opts["visible"] == "true" and not visible_only:
+                visible_only = True
+                idx += 1
+            elif set(f_opts.keys()) == {"hasText"} and has_text is None:
+                ht_val = _parse_js_string(f_opts["hasText"])
+                if not ht_val:
+                    return None
+                has_text = ht_val
+                idx += 1
+            else:
+                return None
         elif tail_name == "first" and tail_args == "" and trailing_index is None:
             trailing_index = 0
             idx += 1
@@ -605,6 +617,7 @@ def parse_raw_locator_expr(raw: str) -> Optional[ParsedLocator]:
         is_regex=is_regex,
         regex_flags=regex_flags,
         exact=exact,
+        has_text=has_text,
         visible_only=visible_only,
         trailing_index=trailing_index,
     )
@@ -691,6 +704,8 @@ def serialize_parsed_locator(parsed: ParsedLocator, *, include_index: bool = Fal
     else:
         raise ValueError(f"Unsupported locator method: {parsed.method!r}")
 
+    if parsed.has_text:
+        t_expr += f".filter({{ hasText: {json.dumps(parsed.has_text)} }})"
     if parsed.visible_only:
         t_expr += ".filter({ visible: true })"
     if include_index and parsed.trailing_index is not None:
@@ -768,6 +783,7 @@ def parsed_to_locator_chain_ir(
         value=parsed.value,
         exact=exact_flag,
         regex_flags=parsed.regex_flags,
+        has_text=parsed.has_text,
         nth_index=parsed.trailing_index,
         visible_only=parsed.visible_only,
         locator_source=locator_source,

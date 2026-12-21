@@ -91,9 +91,36 @@ function isExemptLocatorQuery(node) {
   return false;
 }
 
+const AUTH_TARGET_KEYWORD_RE = /(?:password|passwd|pwd|username|user|email|login|signin|auth|secret|token)/i;
+const SEARCH_QUERY_ANNOTATION = '[VALUE_SOURCE: search_query]';
+
+function hasSearchQueryAnnotation(callNode) {
+  const sf = callNode.getSourceFile();
+  const fullText = sf.getFullText();
+  let cur = callNode;
+  while (cur) {
+    const leading = fullText.slice(cur.getPos(), cur.getStart());
+    if (leading.includes(SEARCH_QUERY_ANNOTATION)) return true;
+    const rawText = cur.getText();
+    if (rawText.includes(SEARCH_QUERY_ANNOTATION)) return true;
+    if (cur.isKind(SyntaxKind.ExpressionStatement) || cur.isKind(SyntaxKind.Statement)) {
+      const lineNum = cur.getStartLineNumber();
+      if (lineNum > 1) {
+        const lines = fullText.split(/\r?\n/);
+        const prevLine = lines[lineNum - 2] || '';
+        if (prevLine.includes(SEARCH_QUERY_ANNOTATION)) return true;
+      }
+      break;
+    }
+    cur = cur.getParent();
+  }
+  return false;
+}
+
 /**
  * Determines if a node is in a sensitive credential context:
  * - Passed to input/fill methods: fill(), type(), pressSequentially(), selectOption()
+ *   (unless explicitly annotated as a non-auth `[VALUE_SOURCE: search_query]` on a non-auth locator)
  * - Assigned to a variable or property with sensitive naming: password, pwd, secret, credential, token, auth
  */
 function isSensitiveCredentialContext(node) {
@@ -103,12 +130,23 @@ function isSensitiveCredentialContext(node) {
     if (curr.isKind(SyntaxKind.CallExpression)) {
       const expr = curr.getExpression();
       let callName = '';
+      let targetExprText = '';
       if (expr.isKind(SyntaxKind.PropertyAccessExpression)) {
         callName = expr.getName();
+        targetExprText = expr.getExpression().getText();
       } else if (expr.isKind(SyntaxKind.Identifier)) {
         callName = expr.getText();
       }
       if (['fill', 'type', 'pressSequentially', 'selectOption'].includes(callName)) {
+        const enclosingMethod = curr.getFirstAncestorByKind(SyntaxKind.MethodDeclaration);
+        const methodName = enclosingMethod ? enclosingMethod.getName() : '';
+        if (
+          hasSearchQueryAnnotation(curr) &&
+          !AUTH_TARGET_KEYWORD_RE.test(targetExprText) &&
+          !AUTH_TARGET_KEYWORD_RE.test(methodName)
+        ) {
+          return false;
+        }
         return true;
       }
     }
@@ -1073,7 +1111,7 @@ class AstValidator {
                        call.getFirstAncestorByKind(SyntaxKind.PropertyDeclaration) ||
                        call.getFirstAncestorByKind(SyntaxKind.ReturnStatement);
           const stmtText = stmt ? stmt.getText() : call.getText();
-          const hasContainerAnchor = /\.filter\(\s*\{\s*hasText:/.test(stmtText) ||
+          const hasContainerAnchor = /\.filter\(\s*\{\s*hasText:\s*(?:['"][^'"]+['"]|\/[^/]+\/)/.test(stmtText) ||
                                      (expr.isKind(SyntaxKind.PropertyAccessExpression) &&
                                       !['page', 'this.page', 'this.root', 'this'].includes(expr.getExpression().getText()));
           if (!hasContainerAnchor) {

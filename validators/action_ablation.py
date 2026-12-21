@@ -1628,6 +1628,8 @@ def run_action_ablation(
                 overall_v = "APP_REGRESSION"
             elif survived_count > 0:
                 overall_v = "SURVIVED"
+            elif infra_error_count > 0:
+                overall_v = "INFRA_ERROR"
             elif killed_count > 0:
                 overall_v = "KILLED"
             else:
@@ -1635,7 +1637,11 @@ def run_action_ablation(
             abl_run_label = (
                 "FAIL (APP_REGRESSION)"
                 if overall_v == "APP_REGRESSION"
-                else ("PASS" if overall_v == "SURVIVED" else ("FAIL" if overall_v == "KILLED" else "ERROR"))
+                else (
+                    "ERROR (INFRA_ERROR)"
+                    if overall_v == "INFRA_ERROR"
+                    else ("PASS" if overall_v == "SURVIVED" else ("FAIL" if overall_v == "KILLED" else "ERROR"))
+                )
             )
             sa_payload: dict[str, Any] = {
                 "verdict": overall_v,

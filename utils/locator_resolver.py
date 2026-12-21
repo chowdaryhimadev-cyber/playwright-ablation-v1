@@ -53,6 +53,83 @@ def _landmark_role_counts(snapshot_records: Sequence[Sequence[Any]] | None) -> C
     return counts
 
 
+def extract_unique_combobox_option_anchor(
+    before_snapshot: Optional[str],
+    target_ref: Optional[str] = None,
+    observed_index: int = 0,
+) -> Optional[str]:
+    """Return a distinctive child `<option>` text for an unnamed combobox via set-difference across sibling comboboxes.
+
+    Returns an option string ONLY if it appears in the target unnamed combobox and in ZERO competing
+    unnamed comboboxes in the snapshot. Returns None when no distinctive option exists (fail-closed).
+    """
+    if not before_snapshot or "combobox" not in before_snapshot:
+        return None
+    lines = before_snapshot.splitlines()
+    # Collect unnamed comboboxes: list of (ref, options_list)
+    combos: list[tuple[str, list[str]]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i]
+        m_cb = re.match(r'^(\s*)-\s*combobox\b(.*)$', ln)
+        if m_cb:
+            rest = m_cb.group(2)
+            # Only consider unnamed comboboxes (no quoted accessible name right after `combobox`)
+            if not re.match(r'^\s*"[^"]+"', rest):
+                cb_indent = len(m_cb.group(1))
+                m_ref = re.search(r"\[ref=([^\]]+)\]", rest)
+                cb_ref = m_ref.group(1).strip() if m_ref else ""
+                opts: list[str] = []
+                j = i + 1
+                while j < n:
+                    sub = lines[j]
+                    if not sub.strip():
+                        j += 1
+                        continue
+                    sub_indent = len(sub) - len(sub.lstrip(" "))
+                    if sub_indent <= cb_indent:
+                        break
+                    m_opt = re.match(r'^\s*-\s*option\s+"([^"]+)"', sub)
+                    if m_opt:
+                        opt_txt = m_opt.group(1).strip()
+                        if opt_txt and len(opt_txt) <= 40:
+                            opts.append(opt_txt)
+                    j += 1
+                combos.append((cb_ref, opts))
+                i = j
+                continue
+        i += 1
+
+    if not combos:
+        return None
+
+    target_idx: Optional[int] = None
+    if target_ref:
+        for idx_c, (c_ref, _) in enumerate(combos):
+            if c_ref == target_ref:
+                target_idx = idx_c
+                break
+    if target_idx is None and 0 <= observed_index < len(combos):
+        target_idx = observed_index
+    if target_idx is None:
+        return None
+
+    target_opts = combos[target_idx][1]
+    if not target_opts:
+        return None
+
+    sibling_opts: set[str] = set()
+    for idx_c, (_, opts) in enumerate(combos):
+        if idx_c != target_idx:
+            sibling_opts.update(o.lower() for o in opts)
+
+    for opt in target_opts:
+        if opt.lower() not in sibling_opts:
+            return opt
+    return None
+
+
 def resolve_unnamed_control_locator(
     target: Mapping[str, Any],
     property_name: str,
@@ -60,6 +137,7 @@ def resolve_unnamed_control_locator(
     snapshot_records: Sequence[Sequence[Any]] | None = None,
     *,
     is_zero_box: bool = False,
+    before_snapshot: Optional[str] = None,
 ) -> Optional[LocatorChainIR]:
     """Resolve an unnamed control via ranked direct identity before unique landmark scoping.
 
@@ -165,7 +243,24 @@ def resolve_unnamed_control_locator(
                     is_zero_box_wrapper=is_zero_box,
                 )
 
-    # 6. Frame-scoped unnamed role (valid when inside an explicit iframe frameLocator)
+    # 6. Distinctive child `<option>` text anchor for unnamed comboboxes (strict set-difference vs siblings)
+    if role == "combobox" and before_snapshot:
+        unique_opt = extract_unique_combobox_option_anchor(
+            before_snapshot,
+            target_ref=str(target.get("ref") or "").strip() or None,
+            observed_index=_safe_int(target.get("observed_index"), 0),
+        )
+        if unique_opt:
+            return LocatorChainIR(
+                property_name=property_name,
+                frames=frame_list,
+                role=role,
+                match_mode=MatchMode.NONE,
+                has_text=unique_opt,
+                is_zero_box_wrapper=is_zero_box,
+            )
+
+    # 7. Frame-scoped unnamed role (valid when inside an explicit iframe frameLocator)
     if frame_list:
         return LocatorChainIR(
             property_name=property_name,

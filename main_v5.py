@@ -1852,7 +1852,7 @@ class PipelineOrchestratorV5:
                 runtime_passed = bool(runtime and runtime.passed and runtime.fail_count == 0
                                       and runtime.test_count > 0 and runtime.assertions_executed > 0)
                 ablation_verdict = getattr(self, "_ablation_verdicts", {}).get(("core", module))
-                if getattr(self, "verify_ablation", False) and runtime_passed and ablation_verdict in ("SURVIVED", "ERROR", "APP_REGRESSION"):
+                if getattr(self, "verify_ablation", False) and runtime_passed and ablation_verdict in ("SURVIVED", "ERROR", "INFRA_ERROR", "APP_REGRESSION"):
                     return f"Final workflow action ablation failed closed: verdict={ablation_verdict}"
                 coverage = inspect_requirement_coverage(requirements, manifest)
                 outcome_coverage = inspect_outcome_assertion_coverage(

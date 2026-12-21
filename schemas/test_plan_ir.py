@@ -128,6 +128,7 @@ class LocatorChainIR(BaseModel):
     value: Optional[str] = None
     exact: Optional[bool] = None
     regex_flags: str = "i"
+    has_text: Optional[str] = None
     nth_index: Optional[int] = Field(default=None, ge=0)
     visible_only: bool = False
     is_collection_container: bool = False
@@ -146,7 +147,7 @@ class LocatorChainIR(BaseModel):
         if self.match_mode == MatchMode.NONE:
             if not self.role:
                 raise ValueError("match_mode='none' requires an explicit ARIA role")
-            if self.container is None and not self.frames:
+            if self.container is None and not self.frames and not (self.has_text and self.has_text.strip()):
                 raise ValueError(
                     f"Naked getByRole({self.role!r}) forbidden without a ContainerScopeIR (AST Rule 13)"
                 )
