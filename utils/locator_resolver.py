@@ -53,21 +53,15 @@ def _landmark_role_counts(snapshot_records: Sequence[Sequence[Any]] | None) -> C
     return counts
 
 
-def extract_unique_combobox_option_anchor(
-    before_snapshot: Optional[str],
-    target_ref: Optional[str] = None,
-    observed_index: int = 0,
-) -> Optional[str]:
-    """Return a distinctive child `<option>` text for an unnamed combobox via set-difference across sibling comboboxes.
+def extract_sibling_combobox_options(before_snapshot: Optional[str]) -> list[dict[str, Any]]:
+    """Extract compact unnamed combobox option metadata from an AX snapshot before stripping `before_snapshot`.
 
-    Returns an option string ONLY if it appears in the target unnamed combobox and in ZERO competing
-    unnamed comboboxes in the snapshot. Returns None when no distinctive option exists (fail-closed).
+    Returns list of `{"ref": cb_ref, "options": [...]}` in document order.
     """
     if not before_snapshot or "combobox" not in before_snapshot:
-        return None
+        return []
     lines = before_snapshot.splitlines()
-    # Collect unnamed comboboxes: list of (ref, options_list)
-    combos: list[tuple[str, list[str]]] = []
+    combos: list[dict[str, Any]] = []
     i = 0
     n = len(lines)
     while i < n:
@@ -96,13 +90,37 @@ def extract_unique_combobox_option_anchor(
                         if opt_txt and len(opt_txt) <= 40:
                             opts.append(opt_txt)
                     j += 1
-                combos.append((cb_ref, opts))
+                combos.append({"ref": cb_ref, "options": opts[:20]})
                 i = j
                 continue
         i += 1
+    return combos
 
-    if not combos:
+
+def extract_unique_combobox_option_anchor(
+    before_snapshot: Optional[str],
+    target_ref: Optional[str] = None,
+    observed_index: int = 0,
+    sibling_combobox_options: Sequence[Mapping[str, Any]] | None = None,
+) -> Optional[str]:
+    """Return a distinctive child `<option>` text for an unnamed combobox via set-difference across sibling comboboxes.
+
+    Works from either raw `before_snapshot` or compact `sibling_combobox_options` metadata preserved
+    by `trace_synthesis.py` after stripping `before_snapshot`.
+    Returns an option string ONLY if it appears in the target unnamed combobox and in ZERO competing
+    unnamed comboboxes. Returns None when no distinctive option exists (fail-closed).
+    """
+    raw_combos = (
+        extract_sibling_combobox_options(before_snapshot)
+        if before_snapshot
+        else [dict(c) for c in (sibling_combobox_options or ()) if isinstance(c, Mapping)]
+    )
+    if not raw_combos:
         return None
+    combos: list[tuple[str, list[str]]] = [
+        (str(c.get("ref") or "").strip(), [str(o).strip() for o in (c.get("options") or ()) if str(o).strip()])
+        for c in raw_combos
+    ]
 
     target_idx: Optional[int] = None
     if target_ref:
@@ -128,6 +146,25 @@ def extract_unique_combobox_option_anchor(
         if opt.lower() not in sibling_opts:
             return opt
     return None
+
+
+def choose_preferred_duplicate_index(
+    candidates: Sequence[Mapping[str, Any]],
+    fallback_index: int = 0,
+) -> int:
+    """Prefer the first visible, pointer-hittable, non-occluded candidate among duplicate `(role, name)` controls."""
+    if not candidates:
+        return max(0, int(fallback_index))
+    for c in candidates:
+        if bool(c.get("visible")) and bool(c.get("pointer_hittable")) and not bool(c.get("occluded")):
+            return max(0, int(c.get("index", 0)))
+    for c in candidates:
+        if bool(c.get("visible")) and not bool(c.get("occluded")):
+            return max(0, int(c.get("index", 0)))
+    for c in candidates:
+        if bool(c.get("visible")):
+            return max(0, int(c.get("index", 0)))
+    return max(0, int(fallback_index))
 
 
 def resolve_unnamed_control_locator(
@@ -210,6 +247,25 @@ def resolve_unnamed_control_locator(
     if not role:
         return None
 
+    # 5a. For duplicate unnamed comboboxes (obs_cnt > 1), prefer distinctive `<option>` text anchor over `.nth(k)`
+    sibling_opts = target.get("sibling_combobox_options") if isinstance(target.get("sibling_combobox_options"), Sequence) else None
+    if role == "combobox" and obs_cnt > 1 and (before_snapshot or sibling_opts):
+        unique_opt = extract_unique_combobox_option_anchor(
+            before_snapshot,
+            target_ref=str(target.get("ref") or "").strip() or None,
+            observed_index=_safe_int(target.get("observed_index"), 0),
+            sibling_combobox_options=sibling_opts,
+        )
+        if unique_opt:
+            return LocatorChainIR(
+                property_name=property_name,
+                frames=frame_list,
+                role=role,
+                match_mode=MatchMode.NONE,
+                has_text=unique_opt,
+                is_zero_box_wrapper=is_zero_box,
+            )
+
     # 5. Unique safe landmark container scope (never unnamed `form`, never non-unique `navigation`)
     lm = target.get("landmark") if isinstance(target.get("landmark"), Mapping) else None
     if lm:
@@ -244,11 +300,13 @@ def resolve_unnamed_control_locator(
                 )
 
     # 6. Distinctive child `<option>` text anchor for unnamed comboboxes (strict set-difference vs siblings)
-    if role == "combobox" and before_snapshot:
+    sibling_opts = target.get("sibling_combobox_options") if isinstance(target.get("sibling_combobox_options"), Sequence) else None
+    if role == "combobox" and (before_snapshot or sibling_opts):
         unique_opt = extract_unique_combobox_option_anchor(
             before_snapshot,
             target_ref=str(target.get("ref") or "").strip() or None,
             observed_index=_safe_int(target.get("observed_index"), 0),
+            sibling_combobox_options=sibling_opts,
         )
         if unique_opt:
             return LocatorChainIR(

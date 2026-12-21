@@ -1135,6 +1135,47 @@ class LosslessPerception:
             pass
         return None
 
+    async def select_hittable_duplicate_index(self, canonical_expr: str, count: int) -> Optional[int]:
+        """Among duplicate `(role, name)` matches, prefer the visible, pointer-hittable non-obscured index via elementFromPoint."""
+        if not canonical_expr or count <= 1 or _is_mock_mcp(self.mcp):
+            return None
+        from utils.locator_resolver import choose_preferred_duplicate_index
+
+        max_probe = min(int(count), 8)
+        code = (
+            f"async (page) => {{ "
+            f"const loc = page.{canonical_expr}; "
+            f"const out = await loc.evaluateAll((els) => els.slice(0, {max_probe}).map((el, i) => {{ "
+            f"  const cs = window.getComputedStyle(el); "
+            f"  const r = el.getBoundingClientRect(); "
+            f"  const vis = Boolean(cs && cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity || '1') > 0.01 && r && r.width > 1 && r.height > 1); "
+            f"  if (!vis) return {{ index: i, visible: false, pointer_hittable: false, occluded: true }}; "
+            f"  const cx = r.left + r.width / 2, cy = r.top + r.height / 2; "
+            f"  const hit = document.elementFromPoint(cx, cy); "
+            f"  const hittable = Boolean(hit && (hit === el || el.contains(hit) || hit.contains(el))); "
+            f"  return {{ index: i, visible: true, pointer_hittable: hittable, occluded: !hittable }}; "
+            f"}})); "
+            f"return JSON.stringify(out); }}"
+        )
+        try:
+            raw = await asyncio.wait_for(
+                self.mcp.call_tool("browser_run_code_unsafe", {"code": code}),
+                timeout=5.0,
+            )
+            txt = str(raw or "")
+            if "### Result" in txt:
+                txt = txt.split("### Result", 1)[-1].split("### Ran", 1)[0].strip()
+            if txt.startswith('"') and txt.endswith('"'):
+                txt = json.loads(txt)
+            candidates = json.loads(txt) if isinstance(txt, str) else txt
+            if isinstance(candidates, list) and candidates:
+                hittable = [c for c in candidates if isinstance(c, dict) and c.get("visible") and c.get("pointer_hittable")]
+                if hittable:
+                    return choose_preferred_duplicate_index(candidates, fallback_index=0)
+        except Exception:
+            pass
+        return None
+
     async def capture_and_verify_locator(self, target: dict[str, Any]) -> bool:
         """Capture live Playwright locator, strip .first()/.nth(), scope naked interactive roles, and verify count() === 1."""
         from utils.locator_parser import (
@@ -1232,16 +1273,21 @@ class LosslessPerception:
             target["captured_locator_verified"] = True
             return True
 
-        if cnt is not None and cnt > 1 and c_role and c_anchor:
-            scoped = attach_narrow_container(base, c_role, c_anchor)
-            if scoped is not None:
-                scoped_canonical = serialize_parsed_locator(scoped, include_index=False)
-                scnt = await self.verify_locator_uniqueness(scoped_canonical)
-                if scnt == 1:
-                    target["captured_locator"] = scoped_canonical
-                    target["captured_locator_count"] = 1
-                    target["captured_locator_verified"] = True
-                    return True
+        if cnt is not None and cnt > 1:
+            if c_role and c_anchor:
+                scoped = attach_narrow_container(base, c_role, c_anchor)
+                if scoped is not None:
+                    scoped_canonical = serialize_parsed_locator(scoped, include_index=False)
+                    scnt = await self.verify_locator_uniqueness(scoped_canonical)
+                    if scnt == 1:
+                        target["captured_locator"] = scoped_canonical
+                        target["captured_locator_count"] = 1
+                        target["captured_locator_verified"] = True
+                        return True
+            h_idx = await self.select_hittable_duplicate_index(canonical, cnt)
+            if h_idx is not None:
+                target["hittable_nth_index"] = h_idx
+                target["observed_index"] = h_idx
         target["captured_locator_verified"] = False
         target["captured_locator_count"] = cnt
         return False

@@ -6,6 +6,7 @@ from collections import Counter
 from agents.explorer_v2.stage1_hygiene import compact_ax_lines, strip_pua_icons
 from schemas import WorkflowActionObservation
 from schemas.test_plan_ir import TraceStep
+from utils.locator_resolver import extract_sibling_combobox_options
 
 
 def _normalize_trace_step(step: dict) -> dict:
@@ -271,6 +272,14 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                 target["captured_locator_count"] = int(_c.strip())
         if record.target.get("container_anchor_text"):
             target["container_anchor_text"] = record.target["container_anchor_text"]
+        if record.target.get("hittable_nth_index") is not None:
+            target["hittable_nth_index"] = record.target["hittable_nth_index"]
+        if target.get("role") == "combobox" and record.before_snapshot:
+            _sib_combos = extract_sibling_combobox_options(record.before_snapshot)
+            if _sib_combos:
+                target["sibling_combobox_options"] = _sib_combos
+                if ref_val and not target.get("ref"):
+                    target["ref"] = ref_val
         if record.target.get('interactive_text') == 'True':
             target['interactive_text'] = True
             target['dom_text'] = record.target.get('dom_text', target['name'])
@@ -312,7 +321,10 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                         and _node_frame_scope(node) == target_frame_scope
                     ]
                 target["observed_count"] = len(peers)
-                target["observed_index"] = peers.index(matched[0])
+                if target.get("hittable_nth_index") is not None:
+                    target["observed_index"] = int(target["hittable_nth_index"])
+                else:
+                    target["observed_index"] = peers.index(matched[0])
             if matched[0].parent and matched[0].parent.name:
                 target["parent"] = {"role": matched[0].parent.role, "name": matched[0].parent.name}
             parent_container = find_parent_role(matched[0])

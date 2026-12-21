@@ -34,8 +34,10 @@ from schemas.test_plan_ir import (
 from utils.ablation_hardener import SnapshotDeltaOracle
 from utils.assertion_noise_filter import (
     deduplicate_intermediate_checkpoints,
+    did_url_pathname_change,
     filter_noisy_other_region_assertions,
     is_noisy_counter_or_badge_token,
+    is_volatile_or_noisy_assertion_text,
     merge_step_region_metadata,
     resolve_assertion_region,
 )
@@ -2908,7 +2910,9 @@ def compile_trace_to_test_plan_ir(
                                     nth_index=0,
                                 )
                             )
-                            if not in_final and was_created_earlier:
+                            _end_url = (actions[-1].get("after_url") if actions and isinstance(actions[-1], dict) else None)
+                            _start_url = (actions[0].get("before_url") if actions and isinstance(actions[0], dict) else None)
+                            if not in_final and was_created_earlier and not did_url_pathname_change(_start_url, _end_url):
                                 rb_kind = AssertionKind.NOT_TO_BE_VISIBLE
                                 rb_desc = f"Verify deleted payload {val!r} is no longer visible"
                             else:
@@ -3357,7 +3361,7 @@ def compile_trace_to_test_plan_ir(
                     _bname.lower() not in _a_items_text_low
                     and _is_valid_text_assertion_candidate(_bname)
                     and not _is_bare_numeric_text(_bname)
-                    and not is_noisy_counter_or_badge_token(_bname)
+                    and not is_volatile_or_noisy_assertion_text(_bname)
                     and not is_volatile_assertion_text(_bname)
                     and _bname.lower() not in _GENERIC_CHROME_OUTCOME_LABELS
                     and _bname.lower() not in action_labels
@@ -4938,8 +4942,8 @@ def compile_trace_to_test_plan_ir(
                                 break
                     if (
                         _new_tok
-                        and not is_noisy_counter_or_badge_token(_ent_tok)
-                        and not is_noisy_counter_or_badge_token(_new_tok)
+                        and not is_volatile_or_noisy_assertion_text(_ent_tok)
+                        and not is_volatile_or_noisy_assertion_text(_new_tok)
                         and (_ent_tok.lower() not in final_snap_lower or _new_tok.lower() not in final_snap_lower)
                     ):
                         _rm_prop = _alloc_unique_prop_name("text", f"{_ent_tok} {_new_tok}", idx)
@@ -5098,8 +5102,8 @@ def compile_trace_to_test_plan_ir(
                     ))
                     continue
 
-            # 4. Delete/remove checkpoint (previously created payload disappears from after_snapshot)
-            if _created_payloads and _act_name == "click":
+            # 4. Delete/remove checkpoint (previously created payload disappears from after_snapshot on SAME route pathname)
+            if _created_payloads and _act_name == "click" and not did_url_pathname_change(_b_url, _a_url):
                 _p_val = _created_payloads[-1]
                 if _p_val.lower() in _b_snap.lower() and _p_val.lower() not in _a_snap.lower():
                     _del_prop = _alloc_unique_prop_name("text", f"removed {_p_val}", idx)

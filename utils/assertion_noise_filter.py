@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Mapping, Optional, Sequence
+from urllib.parse import urlparse
 
 from schemas.test_plan_ir import (
     AssertionIR,
@@ -24,7 +25,39 @@ from utils.locator_resolver import classify_assertion_region, extract_step_regio
 _NOISY_COUNTER_OR_BADGE_RE = re.compile(
     r"^(?:[\(\[\{]?\s*[\d,.]+\s*[kKmMbB+]?\s*[\)\]\}]?|[^\w\s]|[\ue000-\uf8ff]+)$"
 )
+# Matches volatile relative timestamps ("12h ago", "5 minutes ago", "just now", "yesterday")
+_RELATIVE_TIMESTAMP_RE = re.compile(
+    r"\b(?:\d+\s*(?:s|m|h|d|w|y|sec|secs|second|seconds|min|mins|minute|minutes|"
+    r"hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)\s+ago|"
+    r"just\s+now|yesterday)\b",
+    re.I,
+)
+# Matches broken prose fragments starting with stray closing/separator punctuation (e.g. ") and ...")
+_STRAY_LEADING_PUNCT_RE = re.compile(r"^[\)\]\},;:]\s*")
 _WORD_RE = re.compile(r"[a-zA-Z]{3,}")
+
+
+def is_volatile_or_noisy_assertion_text(text: Optional[str]) -> bool:
+    """Return True if text is a bare counter, volatile relative timestamp, long prose (>80 chars), or broken fragment."""
+    if is_noisy_counter_or_badge_token(text):
+        return True
+    cleaned = str(text or "").strip()
+    if len(cleaned) > 80:
+        return True
+    if _STRAY_LEADING_PUNCT_RE.match(cleaned):
+        return True
+    if _RELATIVE_TIMESTAMP_RE.search(cleaned):
+        return True
+    return False
+
+
+def did_url_pathname_change(before_url: Optional[str], after_url: Optional[str]) -> bool:
+    """Return True when two URLs have different normalized pathnames (suppressing cross-route 'deleted payload' checks)."""
+    if not before_url or not after_url:
+        return False
+    p_before = (urlparse(str(before_url).strip()).path or "/").rstrip("/") or "/"
+    p_after = (urlparse(str(after_url).strip()).path or "/").rstrip("/") or "/"
+    return p_before != p_after
 
 
 def is_noisy_counter_or_badge_token(text: Optional[str]) -> bool:
@@ -195,8 +228,14 @@ def filter_noisy_other_region_assertions(
             continue
         a = sc.assertion
         is_outcome = a.checkpoint is not None and a.checkpoint.category == CheckpointCategory.WORKFLOW_OUTCOME
+        exp_txt = a.expected_value or (loc_by_prop[a.target_property].value if a.target_property in loc_by_prop else "") or ""
+        if (
+            a.kind in (AssertionKind.TO_BE_VISIBLE, AssertionKind.TO_CONTAIN_TEXT, AssertionKind.TO_HAVE_TEXT)
+            and exp_txt
+            and is_volatile_or_noisy_assertion_text(exp_txt)
+        ):
+            continue
         if a.region_scope == "other_region" and not is_outcome and a.kind != AssertionKind.TO_HAVE_URL:
-            exp_txt = a.expected_value or (loc_by_prop[a.target_property].value if a.target_property in loc_by_prop else "") or ""
             a_words = {w.lower() for w in _WORD_RE.findall(exp_txt)}
             if not (goal_words and (a_words & goal_words)):
                 continue
