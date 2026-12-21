@@ -16,6 +16,7 @@ from agents.explorer_v2.ledger import (
     MilestoneTracker,
     ProgressLedger,
     compute_state_fingerprint,
+    detect_overwritten_type_without_submit,
     verify_finish_evidence,
 )
 from agents.explorer_v2.perception import (
@@ -123,7 +124,7 @@ Return a JSON object matching `ExplorerV2Decision`:
 - `wait_text_gone`: optional loading text to wait to disappear when `action` is `wait`
 - `dialog_accept`: boolean for `handle_dialog` (true to accept, false to dismiss)
 - `prompt_text`: optional text for prompt dialogs in `handle_dialog`
-- `submit`: boolean (true only if pressing Enter should submit the input)
+- `submit`: boolean (when typing into a single-field search, filter, or add-item textbox with no visible Submit/Add button nearby, pass `submit: true` to press Enter)
 - `success`: boolean (required for `finish`/`stop`)
 - `reason`: concise justification grounded in current page evidence
 """
@@ -459,7 +460,13 @@ class FlowExplorerV2Runner:
                             unmet_reasons.append("goal_achieved is false")
                         for pm in pending:
                             unmet_reasons.append(f"{pm.id}: {pm.clause}")
-                        evidence_gaps = verify_finish_evidence(intent, actions, milestone_tracker.milestones)
+                        evidence_gaps = verify_finish_evidence(
+                            intent,
+                            actions,
+                            milestone_tracker.milestones,
+                            final_snapshot=state.snapshot,
+                            final_url=state.url,
+                        )
                         for eg in evidence_gaps:
                             unmet_reasons.append(f"UNVERIFIED_FINISH_EVIDENCE: {eg}")
 
@@ -1371,6 +1378,19 @@ class FlowExplorerV2Runner:
                                 f"INERT_CLICK_BLOCKED_ON_SAME_STATE: Clicking '{target.get('name', '')}' produced zero state change. "
                                 "Do NOT click it again on this page state—choose another control or call action='search_snapshot'."
                             )
+                    if decision.action == "type":
+                        overwritten_hint = detect_overwritten_type_without_submit(
+                            actions[:-1],
+                            current_target=target,
+                            current_submit=bool(decision.submit),
+                            before_snapshot=before_snapshot,
+                            after_snapshot=after_state.snapshot,
+                            before_url=before_url,
+                            after_url=after_state.url,
+                        )
+                        if overwritten_hint:
+                            step_msg = f"{step_msg} {overwritten_hint}".strip() if step_msg else overwritten_hint
+
                     if step_msg:
                         stall_hint = await perception.diagnose_stall(target)
                         feedback = f"{step_msg} {stall_hint}".strip() if stall_hint else step_msg

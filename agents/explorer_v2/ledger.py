@@ -35,23 +35,194 @@ _CREATE_ONLY_CLAUSE_RE = re.compile(r"\bcreate\b", re.I)
 _TYPE_FILTER_CLAUSE_RE = re.compile(r"\b(?:type|enter|fill|search|filter)\b", re.I)
 
 
+_QUOTED_LITERAL_RE = re.compile(r"""(?<![A-Za-z0-9])(['"])([^'"\n]{1,80})\1""")
+_PURE_VERIFY_PREFIX_RE = re.compile(
+    r"^\s*(?:and\s+|then\s+)?(?:verify|confirm|ensure|assert|check\s+that|make\s+sure)\b",
+    re.I,
+)
+_CLAUSE_GENERIC_TOKENS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "then", "open",
+    "page", "verify", "check", "click", "button", "link", "named", "called",
+    "item", "items", "list", "state", "field", "form", "tab", "box", "input",
+    "value", "text", "name", "type", "enter", "fill", "select", "choose", "switch",
+    "mark", "show", "shown", "appears", "appear", "visible", "loads", "load",
+    "content", "heading", "updated", "new", "first", "second", "two", "all",
+    "matching", "result", "results", "option", "dropdown", "modal", "dialog",
+    "record", "row", "table", "their", "its", "site", "now", "not", "while",
+    "after", "before", "when", "using", "proceed", "navigate", "complete",
+    "finish", "add", "create", "submit", "confirm", "update", "edit", "delete",
+    "remove", "save", "close", "dismiss", "accept", "press", "use", "get",
+    "set", "run", "view", "see", "has", "have", "are", "was", "were", "can",
+    "will", "should", "must", "only", "back", "next", "previous", "current",
+    "empty", "reflects", "shows", "displays", "contains", "still", "longer",
+})
+
+
+def _mask_quotes_and_parens(text: str) -> tuple[str, dict[str, str]]:
+    """Mask quoted strings and balanced parenthetical groups so clause splitting never breaks inside them."""
+    placeholders: dict[str, str] = {}
+
+    def _mask_q(match: re.Match[str]) -> str:
+        key = f"__Q{len(placeholders)}__"
+        placeholders[key] = match.group(0)
+        return key
+
+    masked = _QUOTED_LITERAL_RE.sub(_mask_q, text)
+
+    # Mask simple balanced (...) parameter lists (e.g. "(First Name 'A', Age '32')")
+    def _mask_p(match: re.Match[str]) -> str:
+        key = f"__P{len(placeholders)}__"
+        placeholders[key] = match.group(0)
+        return key
+
+    masked = re.sub(r"\([^()\n]{2,300}\)", _mask_p, masked)
+    return masked, placeholders
+
+
+def _unmask_placeholders(text: str, placeholders: dict[str, str]) -> str:
+    out = text
+    # Unmask parens first, then quotes inside them
+    for k in sorted(placeholders.keys(), key=lambda x: (0 if x.startswith("__P") else 1, x)):
+        out = out.replace(k, placeholders[k])
+    return out
+
+
+def extract_goal_clauses(workflow: str) -> list[dict[str, Any]]:
+    """Split a user goal into ordered sequential clauses without relying on a hardcoded verb list.
+
+    Returns list of dicts: {clause, is_verify, quoted_literals, distinctive_tokens}.
+    """
+    if not workflow or not workflow.strip():
+        return []
+    masked, placeholders = _mask_quotes_and_parens(workflow.strip())
+    raw_clauses = re.split(
+        r"\s*(?:(?<=[.!?])\s+|->|→|;|,\s*(?:and\s+then|then)\b|\band\s+then\b|\bthen\b|,|\band\s+(?=[A-Za-z]+\s+(?:__Q\d+__|the\b|a\b|an\b|it\b|its\b|their\b|to\b|on\b|in\b|for\b|by\b|with\b)))",
+        masked,
+        flags=re.I,
+    )
+    clauses: list[dict[str, Any]] = []
+    for idx, raw in enumerate(raw_clauses):
+        clause = _unmask_placeholders(raw.strip(), placeholders).strip().rstrip(".,;:")
+        clause = re.sub(r"^(?:and\s+then|and|then)\s+", "", clause, flags=re.I).strip()
+        if not clause or len(clause) < 3:
+            continue
+        # Skip bare leading "Open <app>" navigation preamble when more clauses follow
+        if idx == 0 and re.match(r"^\s*open\s+\S+(?:\s+\S+)?$", clause, re.I) and len(raw_clauses) > 1:
+            continue
+        is_verify = bool(_PURE_VERIFY_PREFIX_RE.match(clause))
+        quoted = extract_goal_quoted_literals(clause)
+        words = [
+            w.lower()
+            for w in re.findall(r"[A-Za-z0-9]{3,}", clause)
+            if w.lower() not in _CLAUSE_GENERIC_TOKENS
+        ]
+        # Skip trivial 1-word non-quoted fragments unless they carry a quoted literal
+        if not quoted and len(clause.split()) < 2:
+            continue
+        clauses.append({
+            "clause": clause,
+            "is_verify": is_verify,
+            "quoted_literals": quoted,
+            "distinctive_tokens": list(dict.fromkeys(words))[:8],
+        })
+    return clauses
+
+
+def extract_goal_quoted_literals(text: str) -> list[str]:
+    """Deterministically extract explicit single- or double-quoted literals from goal text."""
+    if not text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in _QUOTED_LITERAL_RE.finditer(text):
+        lit = m.group(2).strip()
+        if not lit:
+            continue
+        # Skip pure punctuation/whitespace
+        if not re.search(r"[A-Za-z0-9]", lit):
+            continue
+        low = lit.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(lit)
+    return out
+
+
+def detect_overwritten_type_without_submit(
+    actions: list[dict[str, Any]],
+    *,
+    current_target: dict[str, Any],
+    current_submit: bool,
+    before_snapshot: str,
+    after_snapshot: str,
+    before_url: str,
+    after_url: str,
+) -> Optional[str]:
+    """Detect consecutive `type(..., submit=False)` calls on the same textbox with zero new DOM item/URL delta."""
+    if current_submit or not actions:
+        return None
+    if ToolGuards.normalize_url(before_url) != ToolGuards.normalize_url(after_url):
+        return None
+    cur_role = str(current_target.get("role") or "").strip().lower()
+    cur_name = str(current_target.get("name") or "").strip().lower()
+    cur_ref = str(current_target.get("ref") or "").strip()
+    if cur_role not in ("textbox", "searchbox", "spinbutton", "combobox"):
+        return None
+
+    # Inspect the immediately preceding executed action
+    prev = actions[-1]
+    prev_act_obj = prev.get("action") if isinstance(prev.get("action"), dict) else {}
+    prev_kind = str(prev_act_obj.get("action") or "").strip().lower()
+    if prev_kind != "type" or bool(prev_act_obj.get("submit")):
+        return None
+    prev_tgt = prev.get("target") if isinstance(prev.get("target"), dict) else {}
+    prev_role = str(prev_tgt.get("role") or "").strip().lower()
+    prev_name = str(prev_tgt.get("name") or "").strip().lower()
+    prev_ref = str(prev_tgt.get("ref") or "").strip()
+    same_target = (cur_ref and cur_ref == prev_ref) or (cur_role == prev_role and cur_name == prev_name)
+    if not same_target:
+        return None
+
+    # Check whether any non-textbox structural item/row/listitem was added between before and after
+    def _non_input_lines(snap: str) -> set[str]:
+        out: set[str] = set()
+        for ln in (snap or "").splitlines():
+            clean = _VOLATILE_AX_ATTR_RE.sub("", ln).strip().lower()
+            if not clean or clean.startswith(("### ", "```", "page url:", "- page ")):
+                continue
+            if re.match(r"^-\s+(?:textbox|searchbox|spinbutton)\b", clean):
+                continue
+            out.add(clean)
+        return out
+
+    added_structural = _non_input_lines(after_snapshot) - _non_input_lines(before_snapshot)
+    if added_structural:
+        return None
+
+    return (
+        "OVERWRITTEN_INPUT_DETECTED: Your previous typed value was overwritten with submit=False "
+        "and no item was created or submitted — retry with submit=True or press_key('Enter')."
+    )
+
+
 def verify_finish_evidence(
     workflow: str,
     actions: list[dict[str, Any]],
     milestones: list[MilestoneState] | None = None,
+    *,
+    final_snapshot: str = "",
+    final_url: str = "",
 ) -> list[str]:
-    """Deterministically verify that recorded actions + state deltas support finishing the workflow.
+    """Deterministically verify that recorded actions + state deltas cover all goal clauses and quoted literals.
 
     Returns a list of unmet evidence reasons (empty list means evidence is sufficient).
-    Prevents hallucinated `goal_achieved=True` when the trace only contains read-only or filter-only actions
-    for a workflow that explicitly requests creation, submission, checkout, update, or deletion.
     """
     reasons: list[str] = []
     wf = (workflow or "").strip()
     if not wf:
         return reasons
 
-    # 1. Check whether the workflow explicitly requires state-mutating actions (create/submit/update/delete/checkout)
+    # 1. Existing mutating-intent guard (catches filter-only traces for create/submit/update/delete goals)
     requires_create = bool(re.search(r"\bcreate\s+(?:a\s+|an\s+|new\s+)?\w+", wf, re.I))
     requires_checkout_or_submit = bool(
         re.search(
@@ -64,17 +235,17 @@ def verify_finish_evidence(
     requires_update_or_delete = bool(re.search(r"\b(?:update|edit|delete|remove)\b", wf, re.I))
     requires_mutation = requires_create or requires_checkout_or_submit or requires_update_or_delete
 
-    if not requires_mutation:
-        return reasons
-
-    if not actions:
+    if requires_mutation and not actions:
         reasons.append("zero browser actions were executed for a state-mutating workflow goal")
         return reasons
 
     non_filter_mutating_actions = 0
     submit_or_button_clicks = 0
     url_or_dialog_transitions = 0
-    select_or_toggle_actions = 0
+
+    # Build searchable action evidence corpus for literal & clause coverage checks
+    action_blobs: list[str] = []
+    post_delta_blobs: list[str] = []
 
     for step in actions:
         act_obj = step.get("action") if isinstance(step.get("action"), dict) else {}
@@ -82,6 +253,7 @@ def verify_finish_evidence(
         tgt = step.get("target") if isinstance(step.get("target"), dict) else {}
         tgt_role = str(tgt.get("role") or "").strip().lower()
         tgt_name = str(tgt.get("name") or "").strip()
+        tgt_anchor = str(tgt.get("container_anchor_text") or "").strip()
         is_filter_target = bool(
             tgt_role in ("textbox", "searchbox", "spinbutton")
             and _FILTER_SEARCH_TARGET_RE.search(tgt_name)
@@ -90,10 +262,10 @@ def verify_finish_evidence(
         after_url = str(step.get("after_url") or "")
         if before_url and after_url and before_url != after_url:
             url_or_dialog_transitions += 1
-        if step.get("dialog_events"):
+        dlgs = step.get("dialog_events") or []
+        if dlgs:
             url_or_dialog_transitions += 1
         if act_kind in ("select", "handle_dialog"):
-            select_or_toggle_actions += 1
             non_filter_mutating_actions += 1
         elif act_kind == "fill_form":
             if not is_filter_target:
@@ -105,11 +277,45 @@ def verify_finish_evidence(
                 submit_or_button_clicks += 1
         elif act_kind == "click":
             if tgt_role in ("checkbox", "radio", "switch", "option", "menuitem", "menuitemcheckbox", "menuitemradio"):
-                select_or_toggle_actions += 1
                 non_filter_mutating_actions += 1
             elif tgt_role in ("button", "link", "generic", "label") and not is_filter_target:
                 submit_or_button_clicks += 1
                 non_filter_mutating_actions += 1
+
+        dlg_msgs = " ".join(str(d.get("message") or "") for d in dlgs if isinstance(d, dict))
+        blob = " ".join(
+            str(x)
+            for x in (
+                act_kind,
+                tgt_role,
+                tgt_name,
+                tgt_anchor,
+                act_obj.get("text") or "",
+                act_obj.get("option_value") or "",
+                act_obj.get("search_query") or "",
+                act_obj.get("key") or "",
+                dlg_msgs,
+                after_url,
+            )
+            if x
+        ).lower()
+        action_blobs.append(blob)
+
+        b_snap = str(step.get("before_snapshot") or "")
+        a_snap = str(step.get("after_snapshot") or "")
+        if a_snap and a_snap != b_snap:
+            b_lines = {ln.strip().lower() for ln in b_snap.splitlines() if ln.strip()}
+            added = "\n".join(
+                ln.strip().lower()
+                for ln in a_snap.splitlines()
+                if ln.strip() and ln.strip().lower() not in b_lines
+            )
+            if added:
+                post_delta_blobs.append(added)
+        a_rend = str(step.get("after_rendered") or "").lower()
+        b_rend = str(step.get("before_rendered") or "").lower()
+        if a_rend and a_rend != b_rend:
+            post_delta_blobs.append(a_rend)
 
     if requires_create and submit_or_button_clicks == 0 and url_or_dialog_transitions == 0:
         reasons.append(
@@ -123,6 +329,73 @@ def verify_finish_evidence(
         reasons.append(
             "workflow requires updating/deleting state, but zero non-filter mutating actions were executed"
         )
+
+    # 2. Clause + Quoted-Literal coverage check (universal, zero hardcoded verb list)
+    clauses = extract_goal_clauses(wf)
+    action_clauses = [c for c in clauses if not c["is_verify"]]
+    all_action_text = "\n".join(action_blobs)
+    all_delta_text = "\n".join(post_delta_blobs)
+    final_obs_text = f"{(final_snapshot or '').lower()}\n{(final_url or '').lower()}"
+
+    # 2a. Every explicit quoted literal in an action clause must appear in executed action evidence or post-action DOM/URL delta
+    seen_lits: set[str] = set()
+    for c in action_clauses:
+        for lit in c["quoted_literals"]:
+            low = lit.lower()
+            if low in seen_lits:
+                continue
+            seen_lits.add(low)
+            if low not in all_action_text and low not in all_delta_text:
+                reasons.append(
+                    f"uncovered goal literal {lit!r} (from clause {c['clause']!r}) was never entered, selected, clicked, or observed in post-action deltas"
+                )
+
+    # 2b. For multi-clause goals (>= 2 action clauses), every action clause with distinctive tokens must have backing action evidence
+    satisfied_by_clause = {
+        m.clause.strip().lower(): (m.evidence or "")
+        for m in (milestones or [])
+        if m.status == "satisfied"
+    }
+    combined_evidence_text = f"{all_action_text}\n{all_delta_text}"
+    if len(action_clauses) >= 2 and actions:
+        for c in action_clauses:
+            if c["quoted_literals"]:
+                continue
+            ev = satisfied_by_clause.get(c["clause"].strip().lower(), "")
+            if ev and any(
+                k in ev.lower()
+                for k in ("checked", "toggled", "deleted", "reduced controls", "handled native dialog", "typed", "submitted", "hover")
+            ):
+                continue
+            tokens = c["distinctive_tokens"]
+            if not tokens:
+                continue
+            if not any((tok[:5] if len(tok) >= 6 else tok) in combined_evidence_text for tok in tokens):
+                reasons.append(
+                    f"uncovered goal clause {c['clause']!r} (no executed action matched {tokens[:3]})"
+                )
+
+    # 2c. Quoted literals in pure-verification clauses (positive checks) should appear in action/delta/final observation
+    for c in clauses:
+        if not c["is_verify"]:
+            continue
+        low_clause = c["clause"].lower()
+        # Skip absence/negative checks like "verify 'X' is not shown"
+        if re.search(r"\b(?:is\s+not|are\s+not|no\s+longer|not\s+(?:shown|visible|present|listed))\b", low_clause):
+            continue
+        for lit in c["quoted_literals"]:
+            low = lit.lower()
+            if low in seen_lits:
+                continue
+            seen_lits.add(low)
+            if (
+                low not in all_action_text
+                and low not in all_delta_text
+                and (final_obs_text.strip() and low not in final_obs_text)
+            ):
+                reasons.append(
+                    f"verification literal {lit!r} (from {c['clause']!r}) was not observed in post-action state"
+                )
 
     return reasons
 
@@ -176,40 +449,24 @@ def _extract_expected_tokens(clause: str) -> list[str]:
 
 
 def decompose_workflow_milestones(workflow: str) -> list[MilestoneState]:
-    """Decompose a workflow description generically into structured MilestoneState items."""
+    """Decompose a workflow description into ordered sequential MilestoneState items without a hardcoded verb gate."""
     if not workflow or not workflow.strip():
         return []
-    placeholders: dict[str, str] = {}
-
-    def _mask(match: re.Match[str]) -> str:
-        key = f"__Q{len(placeholders)}__"
-        placeholders[key] = match.group(0)
-        return key
-
-    masked = re.sub(r"""["'][^"'\n]+["']""", _mask, workflow)
-    raw_clauses = re.split(r"\s*(?:->|→|;|,|\band\s+then\b|\bthen\b|\band\b)\s*", masked, flags=re.I)
     milestones: list[MilestoneState] = []
-    for idx, raw in enumerate(raw_clauses):
-        clause = raw.strip().rstrip(".")
-        for k, v in placeholders.items():
-            clause = clause.replace(k, v)
-        if not clause or len(clause) < 3:
+    for entry in extract_goal_clauses(workflow):
+        if entry["is_verify"]:
             continue
-        if _MILESTONE_PURE_VERIFY_RE.match(clause):
-            continue
-        if idx == 0 and re.match(r"^\s*open\s+\S+(?:\s+\S+)?$", clause, re.I) and len(raw_clauses) > 1:
-            continue
-        if _MILESTONE_ACTION_VERB_RE.search(clause):
-            milestones.append(
-                MilestoneState(
-                    id=f"M{len(milestones) + 1}",
-                    clause=clause,
-                    kind=_classify_milestone_kind(clause),
-                    expected_tokens=_extract_expected_tokens(clause),
-                    status="pending",
-                    evidence="",
-                )
+        clause = entry["clause"]
+        milestones.append(
+            MilestoneState(
+                id=f"M{len(milestones) + 1}",
+                clause=clause,
+                kind=_classify_milestone_kind(clause),
+                expected_tokens=_extract_expected_tokens(clause),
+                status="pending",
+                evidence="",
             )
+        )
     return milestones
 
 
@@ -464,6 +721,11 @@ class MilestoneTracker:
                 tgt_role in ("tab", "combobox", "listbox", "option")
                 and after_fp.control_states_hash != before_fp.control_states_hash
             )
+            # When the navigate clause names an explicit quoted target (e.g. 'Tab X'), require matching it rather than any unrelated URL change
+            if quoted_tokens:
+                if (url_changed or after_fp.ax_structure_hash != before_fp.ax_structure_hash or aria_state_shifted) and token_hit:
+                    return f"navigated to {after_url} via {target.get('name', '')!r}"
+                return ""
             if (url_changed or after_fp.ax_structure_hash != before_fp.ax_structure_hash or aria_state_shifted) and (
                 token_hit or url_changed
             ):
@@ -564,6 +826,22 @@ class MilestoneTracker:
             and _MUTATING_GOAL_CLAUSE_RE.search(m.clause)
             and not _FILTER_SEARCH_TARGET_RE.search(m.clause)
         ):
+            return ""
+        # When a generic clause specifies explicit quoted literals (e.g. "deposit '500'" or "transfer '200'"),
+        # require an explicit match in input_text, target, URL, or post-action DOM delta rather than any unrelated input change.
+        if quoted_tokens:
+            in_low = (input_text or "").strip().lower()
+            quoted_hit = any(
+                qt in in_low
+                or qt in tgt_name
+                or qt in tgt_anchor
+                or qt in after_url_low
+                or (qt in after_snap_low and qt not in before_snap_low)
+                or (qt in after_vals_low)
+                for qt in quoted_tokens
+            )
+            if (fp_changed or input_delta_hit) and quoted_hit:
+                return f"{action} on {target.get('name', '')!r} matched expected literal"
             return ""
         if (fp_changed or input_delta_hit) and (
             token_hit or select_token_hit or len(m.expected_tokens) == 0 or url_changed or input_delta_hit

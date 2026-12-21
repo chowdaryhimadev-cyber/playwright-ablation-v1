@@ -12,6 +12,10 @@ from utils.llm_errors import StructuredOutputError
 
 
 DEFAULT_FAST_EXPLORE_MODEL = "deepseek/deepseek-chat-v3-0324"
+TYPE_SUBMIT_GUIDANCE = (
+    "When typing into a single-field search, filter, or add-item textbox with no visible Submit/Add button nearby, "
+    "pass submit=true (press Enter)."
+)
 
 
 def resolve_workflow_decision_model() -> str | None:
