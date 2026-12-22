@@ -161,6 +161,7 @@ class PipelineOrchestratorV5:
         max_llm_tokens: Optional[int] = None,
         min_mutation_score: Optional[float] = None,
         extra_http_headers: Optional[dict[str, str]] = None,
+        fail_on_app_bugs: bool = False,
     ):
         if (prd_path is None) == (workflow is None):
             raise ValueError('Provide exactly one PRD path or workflow')
@@ -213,6 +214,8 @@ class PipelineOrchestratorV5:
         self.report_junit = report_junit
         self.report_sarif = report_sarif
         self.min_mutation_score = min_mutation_score
+        self.fail_on_app_bugs = bool(fail_on_app_bugs)
+        self._runtime_bug_audits: dict[str, dict] = {}
         from validators.run_budget import RunBudgetTracker
         self.budget_tracker = RunBudgetTracker(
             max_wall_seconds=max_wall_seconds,
@@ -1168,6 +1171,7 @@ class PipelineOrchestratorV5:
                                     _rt_p.parent.mkdir(parents=True, exist_ok=True)
                                     _rt_p.write_text(json.dumps(self._repair_telemetry, indent=2), encoding="utf-8")
 
+                            self._run_and_attach_runtime_bug_audit(check_id, ab_res, result)
                             try:
                                 write_ci_reports(
                                     ab_res,
@@ -1712,6 +1716,7 @@ class PipelineOrchestratorV5:
             new_ab["ablation_tightener"] = dict(tighten_meta)
             tel.update(tighten_meta)
             if contract is not None:
+                self._refresh_contract_source_hashes(contract, pom_p, spec_p)
                 contract.test_results = retest_res
                 contract.save()
             self._executed_results[(suite, check_id)] = retest_res
@@ -1727,6 +1732,52 @@ class PipelineOrchestratorV5:
         ab_res["ablation_tightener"] = dict(tighten_meta)
         log.info("ablation_tighten_rolled_back", check_id=check_id, survived_before=survived_before, candidate_survived=survived_after)
         return ab_res, result
+
+    @staticmethod
+    def _refresh_contract_source_hashes(contract: Any, pom_path: Optional[Path], spec_path: Optional[Path]) -> None:
+        """Recompute stored SHA-256 source hashes ONLY after a guard-verified repair/tightening promotion."""
+        binding = getattr(contract, "generation_binding", None)
+        if binding is None:
+            return
+        if pom_path is not None and pom_path.exists():
+            binding.pom_sha256 = hashlib.sha256(pom_path.read_bytes()).hexdigest()
+        if spec_path is not None and spec_path.exists():
+            binding.spec_sha256 = hashlib.sha256(spec_path.read_bytes()).hexdigest()
+
+    def _run_and_attach_runtime_bug_audit(self, check_id: str, ab_res: dict, result: Any = None) -> dict:
+        """Run zero-token deterministic runtime bug audit, persist runtime_bug_audit.json, and attach to ab_res."""
+        from utils.runtime_bug_audit import run_runtime_bug_audit
+
+        target_url = check_id if str(check_id).startswith(("http://", "https://")) else self.base_url
+        ev_paths = getattr(result, "evidence_paths", None) or []
+        try:
+            bug_audit = run_runtime_bug_audit(
+                target_url,
+                storage_state_path=getattr(self, "storage_state_path", None),
+                extra_http_headers=getattr(self, "extra_http_headers", None),
+                evidence_paths=ev_paths,
+            )
+        except Exception as exc:
+            bug_audit = {
+                "url": target_url,
+                "findings": [],
+                "summary": {"total": 0, "errors": 0, "warnings": 0, "by_rule": {}},
+                "audit_error": str(exc)[:300],
+            }
+        if not hasattr(self, "_runtime_bug_audits"):
+            self._runtime_bug_audits = {}
+        self._runtime_bug_audits[check_id] = bug_audit
+        ab_res["runtime_bug_audit"] = bug_audit
+        try:
+            out_p = self.workspace.output / "runtime_bug_audit.json"
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(bug_audit, indent=2), encoding="utf-8")
+            run_p = self.run_artifacts / "runtime_bug_audit.json"
+            run_p.parent.mkdir(parents=True, exist_ok=True)
+            run_p.write_text(json.dumps(bug_audit, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        return bug_audit
 
     def _check_compiler_trace_divergence(self, suite: str, check_id: str, contract: Any, result: Any) -> None:
         """Structured diagnostic mapping failing Playwright test step back to FlowExplorer trace action."""
@@ -1963,6 +2014,11 @@ class PipelineOrchestratorV5:
                                             log.info("zero_token_healing_verified", check_id=check_id, healed_locator=heal_match.healed_locator)
                                             healed_bytes = observed_name_edit(inv, selected_c)
                                             Path(inv.attribution.target_file).write_bytes(healed_bytes)
+                                            self._refresh_contract_source_hashes(
+                                                contract,
+                                                Path(pom_f) if pom_f else None,
+                                                Path(spec) if spec else None,
+                                            )
                                             contract.status = LifecycleStatus.HEALED
                                             contract.test_results = retest_res
                                             self._executed_results[(suite, check_id)] = retest_res
@@ -2039,6 +2095,7 @@ class PipelineOrchestratorV5:
                                             retest_res = None
                                             prev_rejection = f"Retest crashed: {rt_exc}"
                                         if retest_res and retest_res.passed and not retest_res.runner_error:
+                                            self._refresh_contract_source_hashes(contract, pom_path, spec_path)
                                             contract.status = LifecycleStatus.HEALED
                                             contract.test_results = retest_res
                                             self._executed_results[(suite, check_id)] = retest_res
@@ -2125,6 +2182,7 @@ class PipelineOrchestratorV5:
                                     self._ablation_reports = {}
                                 self._ablation_verdicts[(suite, check_id)] = ab_res.get("verdict", "ERROR")
                                 self._ablation_reports[(suite, check_id)] = ab_res
+                                self._run_and_attach_runtime_bug_audit(check_id, ab_res, self._executed_results.get((suite, check_id)))
                                 ab_out = self.workspace.output / "ablation_report.json"
                                 ab_out.parent.mkdir(parents=True, exist_ok=True)
                                 ab_out.write_text(json.dumps(ab_res, indent=2, default=str), encoding="utf-8")
@@ -2293,6 +2351,11 @@ class PipelineOrchestratorV5:
                 ablation_verdict = getattr(self, "_ablation_verdicts", {}).get(("core", module))
                 if getattr(self, "verify_ablation", False) and runtime_passed and ablation_verdict in ("SURVIVED", "ERROR", "INFRA_ERROR", "APP_REGRESSION"):
                     return f"Final workflow action ablation failed closed: verdict={ablation_verdict}"
+                if getattr(self, "fail_on_app_bugs", False):
+                    _bug_audit = getattr(self, "_runtime_bug_audits", {}).get(module) or {}
+                    _bug_errs = int((_bug_audit.get("summary") or {}).get("errors") or 0)
+                    if _bug_errs > 0:
+                        return f"Runtime bug audit detected {_bug_errs} error-level application defect(s)"
                 coverage = inspect_requirement_coverage(requirements, manifest)
                 outcome_coverage = inspect_outcome_assertion_coverage(
                     spec.read_bytes().decode("utf-8"), outcomes, manifest, ablation_verdict=ablation_verdict)
@@ -2540,6 +2603,7 @@ def main():
     parser.add_argument("--max-wall-seconds", type=float, default=None, help="Optional wall-clock budget in seconds")
     parser.add_argument("--max-llm-tokens", type=int, default=None, help="Optional LLM token budget")
     parser.add_argument("--min-mutation-score", type=float, default=None, help="Fail CI if mutation_score < FLOAT (0.0-1.0)")
+    parser.add_argument("--fail-on-app-bugs", action="store_true", default=False, help="Fail CI (non-zero exit) if deterministic runtime bug audit finds error-level defects")
     parser.add_argument("--suites", nargs="+", choices=["core", "journey", "adversarial", "visual", "cleanup"],
                         help="Select required suites to execute and evaluate (default: core for workflow runs, or all suites)")
     args = parser.parse_args()
@@ -2618,6 +2682,7 @@ def main():
         max_llm_tokens=args.max_llm_tokens,
         min_mutation_score=args.min_mutation_score,
         extra_http_headers=parsed_extra_headers,
+        fail_on_app_bugs=args.fail_on_app_bugs,
     )
     exit_code = asyncio.run(orchestrator.run())
     sys.exit(exit_code)

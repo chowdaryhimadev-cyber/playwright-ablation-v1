@@ -127,6 +127,23 @@ def render_markdown_summary(report: dict[str, Any]) -> str:
             f"- Recommended re-capture scope: `{overflow.get('recommended_scope')}`",
         ])
 
+    bug_audit = report.get("runtime_bug_audit") or {}
+    bug_findings = report.get("runtime_bug_findings") or (bug_audit.get("findings") if isinstance(bug_audit, dict) else None)
+    if isinstance(bug_findings, list):
+        lines.extend(["", "### Runtime Bug Audit (Zero-Token Deterministic)"])
+        if not bug_findings:
+            lines.append("- No runtime defects detected (`0` errors, `0` warnings).")
+        else:
+            lines.extend([
+                "| Rule ID | Level | Details |",
+                "| --- | --- | --- |",
+            ])
+            for bf in bug_findings:
+                rid = str(bf.get("rule_id") or "")
+                lvl = str(bf.get("level") or "warning")
+                msg = str(bf.get("message") or "").replace("|", "\\|")
+                lines.append(f"| `{rid}` | `{lvl}` | {msg} |")
+
     return "\n".join(lines) + "\n"
 
 
@@ -218,7 +235,9 @@ def render_junit_xml(report: dict[str, Any]) -> str:
 
 
 def render_sarif_json(report: dict[str, Any]) -> dict[str, Any]:
-    """Render valid SARIF v2.1.0 dict for survived mutations, locator drift, network fatals, and app regressions."""
+    """Render valid SARIF v2.1.0 dict for survived mutations, locator drift, network fatals, app regressions, and runtime bug findings."""
+    from utils.runtime_bug_audit import RUNTIME_BUG_RULES, build_runtime_bug_sarif_results
+
     rules = [
         {
             "id": "ABLATION-SURVIVED-MUTATION",
@@ -236,6 +255,7 @@ def render_sarif_json(report: dict[str, Any]) -> dict[str, Any]:
             "id": "ABLATION-APP-REGRESSION",
             "shortDescription": {"text": "Same-origin HTTP 5xx application regression detected during workflow."},
         },
+        *RUNTIME_BUG_RULES,
     ]
 
     results: list[dict[str, Any]] = []
@@ -322,6 +342,10 @@ def render_sarif_json(report: dict[str, Any]) -> dict[str, Any]:
                 "locations": [{"physicalLocation": {"artifactLocation": {"uri": spec_uri}}}],
             }
         )
+
+    bug_audit = report.get("runtime_bug_audit") or {}
+    bug_findings = report.get("runtime_bug_findings") or (bug_audit.get("findings") if isinstance(bug_audit, dict) else None) or []
+    results.extend(build_runtime_bug_sarif_results(bug_findings, spec_uri=spec_uri))
 
     return {
         "version": "2.1.0",
