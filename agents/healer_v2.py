@@ -199,18 +199,19 @@ Return ONLY valid JSON:
         attempt: int = 0,
         previous_rejection: str = "",
     ) -> dict[str, str] | None:
-        """Propose a bounded, anti-cheat POM repair given Playwright failure evidence and live ARIA snapshot."""
+        """Propose a bounded, anti-cheat paired POM + optional Spec repair given Playwright failure evidence."""
         from utils.llm_client import call_llm
 
         rej_block = f"\nPREVIOUS PATCH REJECTED BY GUARD:\n{previous_rejection[:800]}\n" if previous_rejection else ""
-        prompt = f"""You are a deterministic Playwright Page Object Model (POM) Repair Agent (Attempt {attempt + 1}/2).
-A generated Playwright test failed during replay. Repair ONLY the failing locator, container scope, or action step in the POM class below.
+        prompt = f"""You are a deterministic Playwright Repair Agent (Attempt {attempt + 1}/2).
+A generated Playwright test failed during replay. Repair the failing locator, container scope, action step in the POM class, and/or brittle assertion in the spec file if needed.
 
 STRICT ANTI-CHEAT RULES (VIOLATION CAUSES IMMEDIATE REJECTION):
 1. NEVER add `force: true`, `waitForTimeout`, `setTimeout`, `test.skip`, or `test.fixme`.
-2. NEVER delete, comment out, or weaken any assertion or change public method/property names used by the spec.
-3. ONLY fix the broken locator/container/action step grounded in the LIVE ARIA SNAPSHOT AT FAILURE below.
-4. Return the COMPLETE TypeScript POM file (imports, class, constructor, all methods).
+2. NEVER delete, comment out, or weaken any `WORKFLOW_OUTCOME` / `EXPLICIT_INTENT` assertion or reduce total assertion count.
+3. ONLY fix the broken locator/container/action step or brittle text/regex matcher grounded in the LIVE ARIA SNAPSHOT AT FAILURE below.
+4. Preserve all public POM method/property names used by the spec, and preserve all `// [CHECKPOINT: ...]` and `// [PROVENANCE: ...]` comments.
+5. Return the COMPLETE TypeScript POM file in `fixed_pom`. Include `fixed_spec` (complete TypeScript spec) ONLY if the spec file itself also requires a repair; otherwise omit `fixed_spec` or set it to null.
 
 PLAYWRIGHT FAILURE ERROR & STACK:
 {error_trace[:2500]}
@@ -218,14 +219,14 @@ PLAYWRIGHT FAILURE ERROR & STACK:
 LIVE ARIA SNAPSHOT AT FAILURE (redacted):
 {aria_snapshot[:6000]}
 
-SPEC FILE (READ-ONLY — DO NOT MODIFY):
+CURRENT SPEC FILE:
 {spec_code[:4000]}
 
 CURRENT FAILING POM FILE:
 {broken_pom[:8000]}
 
 Return ONLY valid JSON:
-{{"thought": "exact root cause and minimal fix", "fixed_pom": "complete TypeScript POM code"}}"""
+{{"thought": "exact root cause and minimal fix", "fixed_pom": "complete TypeScript POM code", "fixed_spec": null}}"""
 
         response = await asyncio.get_running_loop().run_in_executor(None, call_llm, prompt)
         try:
@@ -238,10 +239,84 @@ Return ONLY valid JSON:
                         raw = raw[4:]
                     raw = raw.strip()
             data = json.loads(raw)
-            fixed = str(data.get("fixed_pom") or "").strip()
-            if not fixed:
+            fixed_pom = str(data.get("fixed_pom") or "").strip()
+            raw_spec = data.get("fixed_spec")
+            fixed_spec = str(raw_spec).strip() if isinstance(raw_spec, str) and raw_spec.strip() else ""
+            if not fixed_pom and not fixed_spec:
                 return None
-            return {"thought": str(data.get("thought") or ""), "fixed_pom": fixed}
+            out: dict[str, str] = {"thought": str(data.get("thought") or ""), "fixed_pom": fixed_pom or broken_pom}
+            if fixed_spec:
+                out["fixed_spec"] = fixed_spec
+            return out
         except Exception as exc:
             log.error("active_healer_propose_parse_failed", module=module, error=str(exc))
+            return None
+
+    async def propose_ablation_tightening(
+        self,
+        *,
+        module: str,
+        survived_mutations: list[dict],
+        aria_snapshot: str,
+        pom_code: str,
+        spec_code: str,
+    ) -> dict[str, str] | None:
+        """1-shot ablation-guided assertion tightening when SURVIVED > 0 with INFRA_ERROR == 0."""
+        from utils.llm_client import call_llm
+
+        surv_lines = []
+        for sm in (survived_mutations or [])[:6]:
+            surv_lines.append(
+                f"- mutation_id={sm.get('mutation_id')} step={sm.get('step_index')} "
+                f"kind={sm.get('action_kind')} target={sm.get('target_property')} "
+                f"line={sm.get('line_number')} code={sm.get('ablated_line') or sm.get('source_line') or ''}"
+            )
+        surv_block = "\n".join(surv_lines) or "- (unlisted surviving action mutation)"
+        prompt = f"""You are a Playwright Assertion Tightening Agent (1-shot ablation hardening).
+The Playwright test PASSED, but Action Ablation proved that removing the action(s) below STILL allowed the test to pass (`SURVIVED > 0`).
+
+SURVIVING ACTION MUTATIONS (removing these did NOT fail any assertion):
+{surv_block}
+
+STRICT RULES (VIOLATION CAUSES IMMEDIATE REJECTION):
+1. ADD one or more deterministic Playwright `await expect(...)` assertions in `.spec.ts` that verify the observable UI state change caused by the surviving action(s), grounded in the ARIA SNAPSHOT below.
+2. NEVER delete, weaken, or modify any existing `expect(...)` assertion or workflow action call.
+3. NEVER add `force: true`, `waitForTimeout`, `setTimeout`, `test.skip`, `test.fixme`, or hollow assertions like `expect(true).toBe(true)`.
+4. You may add a new read-only Locator property to the POM class if needed (`fixed_pom`), or leave `fixed_pom` null if only `.spec.ts` changes.
+5. Keep all `// [CHECKPOINT: ...]` and `// [PROVENANCE: ...]` comments intact.
+
+OBSERVED ARIA SNAPSHOT:
+{aria_snapshot[:6000]}
+
+CURRENT POM FILE:
+{pom_code[:6000]}
+
+CURRENT SPEC FILE:
+{spec_code[:6000]}
+
+Return ONLY valid JSON:
+{{"thought": "what observable UI state proves the surviving action ran", "fixed_spec": "complete TypeScript spec code", "fixed_pom": null}}"""
+
+        response = await asyncio.get_running_loop().run_in_executor(None, call_llm, prompt)
+        try:
+            raw = str(response or "").strip()
+            if "```" in raw:
+                parts = raw.split("```")
+                if len(parts) >= 2:
+                    raw = parts[1]
+                    if raw.startswith("json"):
+                        raw = raw[4:]
+                    raw = raw.strip()
+            data = json.loads(raw)
+            fixed_spec = str(data.get("fixed_spec") or "").strip()
+            raw_pom = data.get("fixed_pom")
+            fixed_pom = str(raw_pom).strip() if isinstance(raw_pom, str) and raw_pom.strip() else ""
+            if not fixed_spec:
+                return None
+            out: dict[str, str] = {"thought": str(data.get("thought") or ""), "fixed_spec": fixed_spec}
+            if fixed_pom:
+                out["fixed_pom"] = fixed_pom
+            return out
+        except Exception as exc:
+            log.error("active_healer_tighten_parse_failed", module=module, error=str(exc))
             return None

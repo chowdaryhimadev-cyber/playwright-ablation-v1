@@ -9,9 +9,21 @@ from pathlib import Path
 _FORBIDDEN_REPAIR_PATTERNS = (
     (re.compile(r"\bforce\s*:\s*true\b", re.I), "force: true is forbidden in repairs"),
     (re.compile(r"\bwaitForTimeout\s*\(", re.I), "waitForTimeout() is forbidden in repairs"),
+    (re.compile(r"\bsetTimeout\s*\(", re.I), "setTimeout() is forbidden in repairs"),
     (re.compile(r"\btest\.(?:skip|fixme)\s*\(", re.I), "test.skip/test.fixme is forbidden in repairs"),
 )
 _OUTCOME_MARKER_RE = re.compile(r"\[(?:CHECKPOINT:\s*WORKFLOW_OUTCOME|PROVENANCE:\s*EXPLICIT_INTENT)\b")
+_EXPECT_CALL_RE = re.compile(r"\bexpect\s*\(([^)]+)\)")
+_HOLLOW_EXPECT_ARG_RE = re.compile(r"^\s*(?:true|false|1|0|null|undefined|['\"][^'\"]*['\"])\s*$", re.I)
+
+
+def _count_meaningful_assertions(spec_code: str) -> int:
+    count = 0
+    for m in _EXPECT_CALL_RE.finditer(spec_code or ""):
+        arg = m.group(1)
+        if not _HOLLOW_EXPECT_ARG_RE.match(arg):
+            count += 1
+    return count
 
 
 def locator_only_repair(before: str, after: str) -> bool:
@@ -45,6 +57,7 @@ def validate_active_healer_patch(
     after_spec: str | None = None,
     pom_path: Path | None = None,
     spec_path: Path | None = None,
+    strictly_additive_assertions: bool = False,
 ) -> tuple[bool, str]:
     """Validate an ActiveHealer candidate patch through anti-cheat, monotonic_spec_repair, and ast_validator.js.
 
@@ -59,10 +72,17 @@ def validate_active_healer_patch(
             return False, f"rejected_integrity: {msg}"
 
     # 2. Protect WORKFLOW_OUTCOME / EXPLICIT_INTENT assertions & monotonic spec integrity
-    if eff_spec != before_spec:
+    if eff_spec != before_spec or strictly_additive_assertions:
         if len(_OUTCOME_MARKER_RE.findall(eff_spec)) < len(_OUTCOME_MARKER_RE.findall(before_spec)):
             return False, "rejected_integrity: deleted WORKFLOW_OUTCOME or EXPLICIT_INTENT assertion"
-        if not monotonic_spec_repair(before_spec, eff_spec):
+        before_cnt = _count_meaningful_assertions(before_spec)
+        after_cnt = _count_meaningful_assertions(eff_spec)
+        if strictly_additive_assertions:
+            if after_cnt <= before_cnt:
+                return False, "rejected_integrity: ablation tightening must strictly add at least one meaningful assertion"
+        elif after_cnt < before_cnt:
+            return False, "rejected_integrity: patch reduced total meaningful assertion count"
+        if eff_spec != before_spec and not monotonic_spec_repair(before_spec, eff_spec):
             return False, "rejected_integrity: monotonic_spec_repair rejected weakened/removed assertion"
 
     # 3. Static AST gate (validators/ast_validator.js) on staged candidate files

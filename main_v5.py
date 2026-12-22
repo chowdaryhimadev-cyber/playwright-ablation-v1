@@ -1151,6 +1151,23 @@ class PipelineOrchestratorV5:
                                     plan=plan,
                                 )
 
+                            if int(ab_res.get("survived_count") or 0) > 0 and int(ab_res.get("infra_error_count") or 0) == 0 and ab_res.get("verdict") != "APP_REGRESSION":
+                                ab_res, result = await self._run_one_shot_ablation_tightener(
+                                    suite=suite,
+                                    check_id=check_id,
+                                    contract=contract,
+                                    result=result,
+                                    spec_p=_spec_p,
+                                    pom_p=_pom_p,
+                                    ir_path=_cand_ir if _cand_ir and _cand_ir.exists() else None,
+                                    ab_res=ab_res,
+                                    aria_snapshot="",
+                                )
+                                if getattr(self, "_repair_telemetry", None):
+                                    _rt_p = self.workspace.output / "repair_telemetry.json"
+                                    _rt_p.parent.mkdir(parents=True, exist_ok=True)
+                                    _rt_p.write_text(json.dumps(self._repair_telemetry, indent=2), encoding="utf-8")
+
                             try:
                                 write_ci_reports(
                                     ab_res,
@@ -1512,6 +1529,205 @@ class PipelineOrchestratorV5:
 
         return ab_res, result
 
+    async def _run_one_shot_ablation_tightener(
+        self,
+        *,
+        suite: str,
+        check_id: str,
+        contract: Any,
+        result: Any,
+        spec_p: Path,
+        pom_p: Optional[Path],
+        ir_path: Optional[Path],
+        ab_res: dict,
+        aria_snapshot: str = "",
+    ) -> tuple[dict, Any]:
+        """1-shot bounded ablation-guided assertion tightening when SURVIVED > 0 and INFRA_ERROR == 0."""
+        import difflib as _difflib
+        from agents.healer_v2 import ActiveHealer
+        from engine.playwright_runner import execute_suite
+        from utils.repair_integrity import validate_active_healer_patch
+        from validators.action_ablation import run_action_ablation
+        from validators.run_budget import evaluate_mutation_score_threshold
+
+        survived_before = int(ab_res.get("survived_count") or 0)
+        infra_before = int(ab_res.get("infra_error_count") or 0)
+        if not hasattr(self, "_repair_telemetry"):
+            self._repair_telemetry = {}
+        tel = self._repair_telemetry.setdefault(
+            check_id,
+            {
+                "zero_token_applied": False,
+                "active_healer_attempts": 0,
+                "active_healer_status": "not_needed",
+                "final_reason": "",
+            },
+        )
+        tighten_meta = {
+            "ablation_tighten_attempted": False,
+            "ablation_tighten_status": "skipped",
+            "survived_before": survived_before,
+            "survived_after": survived_before,
+        }
+        if survived_before <= 0 or infra_before > 0 or ab_res.get("verdict") == "APP_REGRESSION" or not spec_p.exists() or not pom_p or not pom_p.exists():
+            tel.update(tighten_meta)
+            ab_res["ablation_tightener"] = dict(tighten_meta)
+            return ab_res, result
+
+        # Load observed ARIA snapshot from execution evidence if not already provided
+        eff_aria = aria_snapshot
+        if not eff_aria and result and getattr(result, "evidence_paths", None):
+            try:
+                ev_p = Path(result.evidence_paths[0])
+                if ev_p.exists():
+                    ev_doc = json.loads(ev_p.read_text(encoding="utf-8", errors="replace"))
+                    for _t in ev_doc.get("tests", []):
+                        for _obs in _t.get("observations", []):
+                            if _obs.get("snapshot"):
+                                eff_aria = str(_obs["snapshot"])
+                                break
+                        if eff_aria:
+                            break
+            except Exception:
+                pass
+
+        orig_spec = spec_p.read_text(encoding="utf-8")
+        orig_pom = pom_p.read_text(encoding="utf-8")
+        survived_list = list(ab_res.get("survived_mutations") or [])
+        if not survived_list:
+            survived_list = [
+                m for m in (ab_res.get("mutations") or [])
+                if str(m.get("classification") or m.get("status") or "").upper() == "SURVIVED"
+            ]
+
+        tighten_meta["ablation_tighten_attempted"] = True
+        healer = ActiveHealer()
+        proposal = await healer.propose_ablation_tightening(
+            module=check_id,
+            survived_mutations=survived_list,
+            aria_snapshot=eff_aria,
+            pom_code=orig_pom,
+            spec_code=orig_spec,
+        )
+        if not proposal or not proposal.get("fixed_spec"):
+            tighten_meta["ablation_tighten_status"] = "rolled_back"
+            tel.update(tighten_meta)
+            ab_res["ablation_tightener"] = dict(tighten_meta)
+            return ab_res, result
+
+        cand_spec = proposal["fixed_spec"]
+        cand_pom = proposal.get("fixed_pom") or orig_pom
+        ok_guard, guard_reason = validate_active_healer_patch(
+            before_pom=orig_pom,
+            after_pom=cand_pom,
+            before_spec=orig_spec,
+            after_spec=cand_spec,
+            pom_path=pom_p,
+            spec_path=spec_p,
+            strictly_additive_assertions=True,
+        )
+        if not ok_guard:
+            tighten_meta["ablation_tighten_status"] = "rejected_guard"
+            tighten_meta["guard_reason"] = guard_reason
+            tel.update(tighten_meta)
+            ab_res["ablation_tightener"] = dict(tighten_meta)
+            log.warning("ablation_tighten_rejected_guard", check_id=check_id, reason=guard_reason)
+            return ab_res, result
+
+        # Apply candidate, verify Playwright replay, then re-run ablation
+        spec_p.write_text(cand_spec, encoding="utf-8")
+        if cand_pom != orig_pom:
+            pom_p.write_text(cand_pom, encoding="utf-8")
+        try:
+            retest_map = await execute_suite(
+                {check_id: spec_p},
+                suite,
+                self.run_id,
+                self.workspace.root,
+                self.base_url,
+                self.use_auth,
+                self.headless,
+                timeout=120,
+                storage_state_path=getattr(self, "storage_state_path", None),
+                extra_http_headers=getattr(self, "extra_http_headers", None),
+            )
+            retest_res = retest_map.get(check_id)
+        except Exception as exc:
+            retest_res = None
+            log.warning("ablation_tighten_retest_error", check_id=check_id, error=str(exc))
+
+        if not (retest_res and retest_res.passed and not retest_res.runner_error):
+            spec_p.write_text(orig_spec, encoding="utf-8")
+            pom_p.write_text(orig_pom, encoding="utf-8")
+            tighten_meta["ablation_tighten_status"] = "rolled_back"
+            tel.update(tighten_meta)
+            ab_res["ablation_tightener"] = dict(tighten_meta)
+            return ab_res, result
+
+        new_ab = run_action_ablation(
+            spec_p,
+            pom_p,
+            normal_passed=True,
+            env_extra={"BASE_URL": self.base_url, "PLAYWRIGHT_BASE_URL": self.base_url},
+            ir_path=ir_path if (ir_path and ir_path.exists()) else None,
+            storage_state_path=getattr(self, "storage_state_path", None),
+            run_id_prefix=self.run_id_prefix,
+            setup_cmd=self.setup_cmd,
+            teardown_cmd=self.teardown_cmd,
+            ablation_mode=self.ablation_mode,
+            max_mutations=self.max_mutations,
+            ablation_workers=self.ablation_workers,
+            serialize_hooks=self.serialize_hooks,
+            budget_tracker=self.budget_tracker,
+            extra_http_headers=getattr(self, "extra_http_headers", None),
+        )
+        _thresh = evaluate_mutation_score_threshold(new_ab.get("mutation_score"), self.min_mutation_score)
+        new_ab["mutation_score_threshold"] = _thresh
+        if _thresh["enforced"] and not _thresh["passed"]:
+            new_ab["verdict"] = "SURVIVED"
+
+        survived_after = int(new_ab.get("survived_count") or 0)
+        infra_after = int(new_ab.get("infra_error_count") or 0)
+        if survived_after < survived_before and infra_after == 0:
+            tighten_meta["ablation_tighten_status"] = "improved"
+            tighten_meta["survived_after"] = survived_after
+            tighten_meta["tighten_spec_diff"] = "".join(
+                _difflib.unified_diff(
+                    orig_spec.splitlines(keepends=True),
+                    cand_spec.splitlines(keepends=True),
+                    fromfile=f"a/{spec_p.name}",
+                    tofile=f"b/{spec_p.name}",
+                )
+            )
+            if cand_pom != orig_pom:
+                tighten_meta["tighten_pom_diff"] = "".join(
+                    _difflib.unified_diff(
+                        orig_pom.splitlines(keepends=True),
+                        cand_pom.splitlines(keepends=True),
+                        fromfile=f"a/{pom_p.name}",
+                        tofile=f"b/{pom_p.name}",
+                    )
+                )
+            new_ab["pre_hardening_mutation_score"] = ab_res.get("pre_hardening_mutation_score", ab_res.get("mutation_score"))
+            new_ab["ablation_tightener"] = dict(tighten_meta)
+            tel.update(tighten_meta)
+            if contract is not None:
+                contract.test_results = retest_res
+                contract.save()
+            self._executed_results[(suite, check_id)] = retest_res
+            log.info("ablation_tighten_improved", check_id=check_id, survived_before=survived_before, survived_after=survived_after)
+            return new_ab, retest_res
+
+        # Did not strictly reduce SURVIVED (or introduced infra error) -> roll back cleanly
+        spec_p.write_text(orig_spec, encoding="utf-8")
+        pom_p.write_text(orig_pom, encoding="utf-8")
+        tighten_meta["ablation_tighten_status"] = "rolled_back"
+        tighten_meta["survived_after"] = survived_before
+        tel.update(tighten_meta)
+        ab_res["ablation_tightener"] = dict(tighten_meta)
+        log.info("ablation_tighten_rolled_back", check_id=check_id, survived_before=survived_before, candidate_survived=survived_after)
+        return ab_res, result
+
     def _check_compiler_trace_divergence(self, suite: str, check_id: str, contract: Any, result: Any) -> None:
         """Structured diagnostic mapping failing Playwright test step back to FlowExplorer trace action."""
         from utils.naming import get_module_slug
@@ -1781,16 +1997,17 @@ class PipelineOrchestratorV5:
                                             attempt=attempt_idx,
                                             previous_rejection=prev_rejection,
                                         )
-                                        if not proposal or not proposal.get("fixed_pom"):
+                                        if not proposal or (not proposal.get("fixed_pom") and not proposal.get("fixed_spec")):
                                             last_status = "exhausted"
                                             last_reason = "ActiveHealer returned empty proposal"
                                             continue
-                                        cand_pom = proposal["fixed_pom"]
+                                        cand_pom = proposal.get("fixed_pom") or orig_pom_text
+                                        cand_spec = proposal.get("fixed_spec") or orig_spec_text
                                         ok_guard, guard_reason = validate_active_healer_patch(
                                             before_pom=orig_pom_text,
                                             after_pom=cand_pom,
                                             before_spec=orig_spec_text,
-                                            after_spec=orig_spec_text,
+                                            after_spec=cand_spec,
                                             pom_path=pom_path,
                                             spec_path=spec_path,
                                         )
@@ -1800,8 +2017,10 @@ class PipelineOrchestratorV5:
                                             last_reason = guard_reason
                                             log.warning("active_healer_patch_rejected", check_id=check_id, attempt=attempt_idx + 1, reason=guard_reason)
                                             continue
-                                        # Retest candidate POM via execute_suite; restore immediately on failure
+                                        # Retest candidate POM + optional spec via execute_suite; restore both on failure
                                         pom_path.write_text(cand_pom, encoding="utf-8")
+                                        if cand_spec != orig_spec_text:
+                                            spec_path.write_text(cand_spec, encoding="utf-8")
                                         try:
                                             retest_map = await execute_suite(
                                                 {check_id: spec_path},
@@ -1826,20 +2045,32 @@ class PipelineOrchestratorV5:
                                             contract.save()
                                             healed_successfully = True
                                             last_status = "repaired"
-                                            last_reason = proposal.get("thought") or "ActiveHealer repaired POM and passed retest"
+                                            last_reason = proposal.get("thought") or "ActiveHealer repaired POM/spec and passed retest"
                                             import difflib as _difflib
-                                            telemetry_rec["pom_unified_diff"] = "".join(
-                                                _difflib.unified_diff(
-                                                    orig_pom_text.splitlines(keepends=True),
-                                                    cand_pom.splitlines(keepends=True),
-                                                    fromfile=f"a/{pom_path.name}",
-                                                    tofile=f"b/{pom_path.name}",
+                                            if cand_pom != orig_pom_text:
+                                                telemetry_rec["pom_unified_diff"] = "".join(
+                                                    _difflib.unified_diff(
+                                                        orig_pom_text.splitlines(keepends=True),
+                                                        cand_pom.splitlines(keepends=True),
+                                                        fromfile=f"a/{pom_path.name}",
+                                                        tofile=f"b/{pom_path.name}",
+                                                    )
                                                 )
-                                            )
+                                            if cand_spec != orig_spec_text:
+                                                telemetry_rec["spec_unified_diff"] = "".join(
+                                                    _difflib.unified_diff(
+                                                        orig_spec_text.splitlines(keepends=True),
+                                                        cand_spec.splitlines(keepends=True),
+                                                        fromfile=f"a/{spec_path.name}",
+                                                        tofile=f"b/{spec_path.name}",
+                                                    )
+                                                )
                                             log.info("active_healer_repair_verified", check_id=check_id, attempt=attempt_idx + 1)
                                             break
                                         else:
                                             pom_path.write_text(orig_pom_text, encoding="utf-8")
+                                            if cand_spec != orig_spec_text:
+                                                spec_path.write_text(orig_spec_text, encoding="utf-8")
                                             last_status = "exhausted"
                                             last_reason = str(getattr(retest_res, "runner_error", "") or "Retest failed after ActiveHealer patch")
                                             prev_rejection = f"Retest failed: {last_reason}"
@@ -1876,21 +2107,33 @@ class PipelineOrchestratorV5:
                                 ab_res["mutation_score_threshold"] = _thresh
                                 if _thresh["enforced"] and not _thresh["passed"]:
                                     ab_res["verdict"] = "SURVIVED"
+                                if int(ab_res.get("survived_count") or 0) > 0 and int(ab_res.get("infra_error_count") or 0) == 0 and ab_res.get("verdict") != "APP_REGRESSION":
+                                    ab_res, _ = await self._run_one_shot_ablation_tightener(
+                                        suite=suite,
+                                        check_id=check_id,
+                                        contract=contract,
+                                        result=self._executed_results.get((suite, check_id)),
+                                        spec_p=_spec_p,
+                                        pom_p=_pom_p,
+                                        ir_path=_cand_ir if _cand_ir.exists() else None,
+                                        ab_res=ab_res,
+                                        aria_snapshot=aria_snapshot_on_fail,
+                                    )
                                 if not hasattr(self, "_ablation_verdicts"):
                                     self._ablation_verdicts = {}
                                 if not hasattr(self, "_ablation_reports"):
                                     self._ablation_reports = {}
-                                self._ablation_verdicts[check_id] = ab_res.get("verdict", "ERROR")
-                                self._ablation_reports[check_id] = ab_res
+                                self._ablation_verdicts[(suite, check_id)] = ab_res.get("verdict", "ERROR")
+                                self._ablation_reports[(suite, check_id)] = ab_res
                                 ab_out = self.workspace.output / "ablation_report.json"
                                 ab_out.parent.mkdir(parents=True, exist_ok=True)
-                                ab_out.write_text(json.dumps(ab_res, indent=2), encoding="utf-8")
+                                ab_out.write_text(json.dumps(ab_res, indent=2, default=str), encoding="utf-8")
                                 if self.report_md or self.report_junit or self.report_sarif:
                                     write_ci_reports(
                                         ab_res,
-                                        md_path=self.report_md,
-                                        junit_path=self.report_junit,
-                                        sarif_path=self.report_sarif,
+                                        report_md=self.report_md,
+                                        report_junit=self.report_junit,
+                                        report_sarif=self.report_sarif,
                                     )
                         except Exception as heal_err:
                             log.warning("zero_token_healing_attempt_failed", check_id=check_id, error=str(heal_err))
