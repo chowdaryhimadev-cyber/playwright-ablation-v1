@@ -25,6 +25,15 @@ from utils.locator_resolver import classify_assertion_region, extract_step_regio
 _NOISY_COUNTER_OR_BADGE_RE = re.compile(
     r"^(?:[\(\[\{]?\s*[\d,.]+\s*[kKmMbB+]?\s*[\)\]\}]?|[^\w\s]|[\ue000-\uf8ff]+)$"
 )
+# Matches Private Use Area icon font glyphs (U+E000..U+F8FF) embedded in rendered UI text
+_PUA_GLYPH_RE = re.compile(r"[\ue000-\uf8ff]+")
+
+
+def strip_pua_glyphs(text: Optional[str]) -> str:
+    """Strip Unicode Private Use Area icon-font glyphs (U+E000..U+F8FF) and collapse whitespace."""
+    if not text or not isinstance(text, str):
+        return ""
+    return re.sub(r"\s{2,}", " ", _PUA_GLYPH_RE.sub("", text)).strip()
 # Matches volatile relative timestamps ("12h ago", "5 minutes ago", "just now", "yesterday")
 _RELATIVE_TIMESTAMP_RE = re.compile(
     r"\b(?:\d+\s*(?:s|m|h|d|w|y|sec|secs|second|seconds|min|mins|minute|minutes|"
@@ -281,6 +290,25 @@ def filter_noisy_other_region_assertions(
     - Any assertion whose text overlaps with workflow goal terms
     - At least one assertion overall (never empties the assertion suite)
     """
+    # Sanitize Unicode PUA icon-font glyphs (U+E000..U+F8FF) out of text assertions unconditionally
+    sanitized_flow: list[SpecCallIR] = []
+    for sc in spec_flow:
+        if (
+            sc.step_type == "assertion"
+            and sc.assertion is not None
+            and sc.assertion.kind in (AssertionKind.TO_CONTAIN_TEXT, AssertionKind.TO_HAVE_TEXT)
+            and sc.assertion.expected_value
+            and _PUA_GLYPH_RE.search(sc.assertion.expected_value)
+        ):
+            cleaned_val = strip_pua_glyphs(sc.assertion.expected_value)
+            if cleaned_val:
+                sanitized_flow.append(
+                    sc.model_copy(update={"assertion": sc.assertion.model_copy(update={"expected_value": cleaned_val})})
+                )
+            continue
+        sanitized_flow.append(sc)
+    spec_flow = sanitized_flow
+
     goal_words = {w.lower() for w in _WORD_RE.findall(workflow_goal or "")}
     assertions = [sc for sc in spec_flow if sc.step_type == "assertion" and sc.assertion is not None]
     if len(assertions) <= 1:

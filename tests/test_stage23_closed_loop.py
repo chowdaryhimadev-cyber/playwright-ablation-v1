@@ -166,7 +166,12 @@ def test_validate_active_healer_patch_rejects_force_true_and_deleted_outcome_ass
 # ---------------------------------------------------------------------------
 
 
-def _build_orchestrator_with_failed_contract(tmp_path: Path, *, network_errors: list[dict] | None = None):
+def _build_orchestrator_with_failed_contract(
+    tmp_path: Path,
+    *,
+    network_errors: list[dict] | None = None,
+    console_errors: list[str] | None = None,
+):
     run_id = "a" * 32
     ws = RunWorkspace(run_id, "https://app.example.test", tmp_path / run_id)
     ws.prepare()
@@ -219,7 +224,7 @@ def _build_orchestrator_with_failed_contract(tmp_path: Path, *, network_errors: 
                             "snapshot": '- main:\n  - button "Save Changes"\n',
                             "network_errors": network_errors or [],
                             "page_errors": [],
-                            "console_errors": [],
+                            "console_errors": console_errors or [],
                         }
                     ],
                 }
@@ -358,3 +363,154 @@ async def test_stage2_active_healer_stops_after_2_failed_attempts(tmp_path: Path
     tel = orch._repair_telemetry["home"]
     assert tel["active_healer_attempts"] == 2
     assert tel["active_healer_status"] == "exhausted"
+
+
+# ---------------------------------------------------------------------------
+# Stage 2.3.1: Real unmocked Node ast_validator.js Rule 10 + 3rd-party DNS + PUA stripping
+# ---------------------------------------------------------------------------
+
+
+def test_validate_active_healer_patch_real_ast_validator_allows_basepage_and_blocks_escapes():
+    """Unmocked Node invocation of validators/ast_validator.js against a run's output/ layout."""
+    import shutil
+    import uuid
+
+    repo_root = Path(__file__).resolve().parents[1]
+    run_tmp = repo_root / "qa-artifacts" / f"_pytest_rule10_{uuid.uuid4().hex[:8]}"
+    out_dir = run_tmp / "output"
+    pages_dir = out_dir / "pages"
+    tests_dir = out_dir / "tests"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    tests_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        (pages_dir / "BasePage.ts").write_text(
+            "import { Locator, Page } from '@playwright/test';\n"
+            "export class BasePage {\n"
+            "  public readonly root: Locator;\n"
+            "  constructor(protected page: Page) {\n"
+            "    this.root = page.locator(':root');\n"
+            "  }\n"
+            "  public async waitForAppHydration(): Promise<void> {\n"
+            "    await this.page.waitForLoadState('domcontentloaded');\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        pom_path = pages_dir / "samplePage.ts"
+        spec_path = tests_dir / "sample.spec.ts"
+        before_pom = (
+            "import { Locator, Page } from '@playwright/test';\n"
+            "import { BasePage } from './BasePage';\n"
+            "export class SamplePage extends BasePage {\n"
+            "  public readonly submitButton: Locator;\n"
+            "  constructor(page: Page) {\n"
+            "    super(page);\n"
+            "    this.submitButton = this.root.getByRole('button', { name: 'Old Submit', exact: true });\n"
+            "  }\n"
+            "  public async executeStep1(): Promise<void> {\n"
+            "    await this.submitButton.click();\n"
+            "  }\n"
+            "}\n"
+        )
+        (run_tmp / "escape.ts").write_text("export const leak = 1;\n", encoding="utf-8")
+        legit_after_pom = before_pom.replace("Old Submit", "Save Changes")
+        escape_after_pom = legit_after_pom.replace(
+            "import { BasePage } from './BasePage';",
+            "import { BasePage } from './BasePage';\nimport { leak } from '../../escape';\nvoid leak;",
+        )
+        force_after_pom = legit_after_pom.replace("this.submitButton.click()", "this.submitButton.click({ force: true })")
+        spec_code = (
+            "import { test, expect } from '@playwright/test';\n"
+            "import { SamplePage } from '../pages/samplePage';\n"
+            "test('submit flow', async ({ page }) => {\n"
+            "  const samplePage = new SamplePage(page);\n"
+            "  await page.goto('/');\n"
+            "  await samplePage.waitForAppHydration();\n"
+            "  await samplePage.executeStep1();\n"
+            "  await expect(page.getByText('Saved', { exact: true })).toBeVisible();\n"
+            "});\n"
+        )
+        pom_path.write_text(before_pom, encoding="utf-8")
+        spec_path.write_text(spec_code, encoding="utf-8")
+
+        ok, reason = validate_active_healer_patch(
+            before_pom=before_pom,
+            after_pom=legit_after_pom,
+            before_spec=spec_code,
+            after_spec=spec_code,
+            pom_path=pom_path,
+            spec_path=spec_path,
+        )
+        assert ok is True, f"Legit ./BasePage import should pass Rule 10, got: {reason}"
+
+        ok_esc, reason_esc = validate_active_healer_patch(
+            before_pom=before_pom,
+            after_pom=escape_after_pom,
+            before_spec=spec_code,
+            after_spec=spec_code,
+            pom_path=pom_path,
+            spec_path=spec_path,
+        )
+        assert ok_esc is False
+        assert "rejected_ast" in reason_esc and "Rule 10" in reason_esc
+
+        ok_force, reason_force = validate_active_healer_patch(
+            before_pom=before_pom,
+            after_pom=force_after_pom,
+            before_spec=spec_code,
+            after_spec=spec_code,
+            pom_path=pom_path,
+            spec_path=spec_path,
+        )
+        assert ok_force is False
+        assert "rejected_integrity" in reason_force and "force: true" in reason_force
+    finally:
+        shutil.rmtree(run_tmp, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_stage2_active_healer_not_blocked_by_third_party_dns_console_noise(tmp_path: Path, monkeypatch):
+    orch, contract, pom_path = _build_orchestrator_with_failed_contract(
+        tmp_path,
+        network_errors=[],
+        console_errors=["Failed to load resource: net::ERR_NAME_NOT_RESOLVED"],
+    )
+    healed_pom = pom_path.read_text(encoding="utf-8").replace("Old Submit", "Save Changes")
+
+    monkeypatch.setattr("engine.repair_candidates.read_candidate_inventories", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "agents.healer_v2.ActiveHealer.propose_pom_patch",
+        AsyncMock(return_value={"thought": "Updated button name", "fixed_pom": healed_pom}),
+    )
+    monkeypatch.setattr("utils.repair_integrity.validate_active_healer_patch", lambda **kw: (True, "ok"))
+    monkeypatch.setattr(
+        "engine.playwright_runner.execute_suite",
+        AsyncMock(return_value={"home": TestExecutionResultsModel(run_id=orch.run_id, passed=True, pass_count=1, runner_exit_code=0)}),
+    )
+
+    await orch._phase_self_healing()
+
+    assert contract.status == LifecycleStatus.HEALED
+    assert orch._repair_telemetry["home"]["active_healer_status"] == "repaired"
+
+
+def test_assertion_noise_filter_strips_unicode_pua_glyphs_from_text_assertions():
+    from schemas.test_plan_ir import AssertionIR, AssertionKind, ProvenanceTag, SpecCallIR
+    from utils.assertion_noise_filter import filter_noisy_other_region_assertions, strip_pua_glyphs
+
+    assert strip_pua_glyphs("\uf058 Action completed successfully!") == "Action completed successfully!"
+    sc = SpecCallIR(
+        step_type="assertion",
+        assertion=AssertionIR(
+            obligation_id="O1",
+            provenance=ProvenanceTag.EXPLICIT_INTENT,
+            description="Verify banner text",
+            kind=AssertionKind.TO_CONTAIN_TEXT,
+            target_property="bannerText",
+            expected_value="\uf058 Action completed successfully!",
+        ),
+    )
+    out = filter_noisy_other_region_assertions([sc], {})
+    assert len(out) == 1
+    assert out[0].assertion is not None
+    assert out[0].assertion.expected_value == "Action completed successfully!"

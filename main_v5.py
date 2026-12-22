@@ -1696,6 +1696,10 @@ class PipelineOrchestratorV5:
                                         js_errs.extend(
                                             ce for ce in _obs.get("console_errors", [])
                                             if "mixed content" not in ce.lower()
+                                            and not (
+                                                not net_errs
+                                                and "failed to load resource: net::err_" in ce.lower()
+                                            )
                                         )
                                 if net_errs or js_errs:
                                     telemetry_blocked_reason = (
@@ -1823,6 +1827,15 @@ class PipelineOrchestratorV5:
                                             healed_successfully = True
                                             last_status = "repaired"
                                             last_reason = proposal.get("thought") or "ActiveHealer repaired POM and passed retest"
+                                            import difflib as _difflib
+                                            telemetry_rec["pom_unified_diff"] = "".join(
+                                                _difflib.unified_diff(
+                                                    orig_pom_text.splitlines(keepends=True),
+                                                    cand_pom.splitlines(keepends=True),
+                                                    fromfile=f"a/{pom_path.name}",
+                                                    tofile=f"b/{pom_path.name}",
+                                                )
+                                            )
                                             log.info("active_healer_repair_verified", check_id=check_id, attempt=attempt_idx + 1)
                                             break
                                         else:

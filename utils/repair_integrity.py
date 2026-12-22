@@ -1,5 +1,6 @@
 """Fail closed if a repair changes anything beyond semantic locator arguments or cheats assertions."""
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -68,8 +69,15 @@ def validate_active_healer_patch(
     repo_root = Path(__file__).resolve().parents[1]
     ast_validator = repo_root / "validators" / "ast_validator.js"
     if ast_validator.exists():
-        # Stage beside original pom/spec inside a temp dir (or sibling temp files if pom_path provided so relative imports resolve)
+        # Stage beside original pom/spec preserving the run's output/ root for Rule 10
         if pom_path is not None and spec_path is not None and pom_path.parent.exists() and spec_path.parent.exists():
+            resolved_pom = pom_path.resolve()
+            output_root = next(
+                (p for p in resolved_pom.parents if p.name.lower() == "output"),
+                resolved_pom.parent.parent if resolved_pom.parent.name.lower() == "pages" else resolved_pom.parent,
+            )
+            ast_env = dict(os.environ)
+            ast_env["QA_WORKSPACE_OUTPUT"] = str(output_root)
             tmp_pom = pom_path.parent / f".heal_cand_{pom_path.name}"
             tmp_spec = spec_path.parent / f".heal_cand_{spec_path.name}"
             # Point temp spec's POM import at temp pom name
@@ -82,6 +90,7 @@ def validate_active_healer_patch(
                 proc = subprocess.run(
                     ["node", str(ast_validator), str(tmp_pom), str(tmp_spec)],
                     cwd=str(repo_root),
+                    env=ast_env,
                     capture_output=True,
                     text=True,
                     timeout=30,
@@ -95,14 +104,21 @@ def validate_active_healer_patch(
                 tmp_spec.unlink(missing_ok=True)
         else:
             with tempfile.TemporaryDirectory() as td:
-                td_p = Path(td)
-                tmp_pom = td_p / "CandidatePage.ts"
-                tmp_spec = td_p / "candidate.spec.ts"
+                td_out = Path(td) / "output"
+                pages_dir = td_out / "pages"
+                tests_dir = td_out / "tests"
+                pages_dir.mkdir(parents=True, exist_ok=True)
+                tests_dir.mkdir(parents=True, exist_ok=True)
+                tmp_pom = pages_dir / "CandidatePage.ts"
+                tmp_spec = tests_dir / "candidate.spec.ts"
                 tmp_pom.write_text(after_pom, encoding="utf-8")
                 tmp_spec.write_text(eff_spec, encoding="utf-8")
+                ast_env = dict(os.environ)
+                ast_env["QA_WORKSPACE_OUTPUT"] = str(td_out.resolve())
                 proc = subprocess.run(
                     ["node", str(ast_validator), str(tmp_pom), str(tmp_spec)],
                     cwd=str(repo_root),
+                    env=ast_env,
                     capture_output=True,
                     text=True,
                     timeout=30,
