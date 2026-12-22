@@ -1953,9 +1953,8 @@ class PipelineOrchestratorV5:
                                         for _ne in _obs.get("network_errors", []):
                                             if int(_ne.get("status", 0)) >= 400:
                                                 failed_net_dicts.append(_ne)
-                                            if int(_ne.get("status", 0)) >= 500 or self.base_url.split("/")[2] in str(_ne.get("url", "")):
-                                                net_errs.append(f"HTTP {_ne.get('status')} {_ne.get('url')}")
                                             if int(_ne.get("status", 0)) >= 500:
+                                                net_errs.append(f"HTTP {_ne.get('status')} {_ne.get('url')}")
                                                 has_5xx_or_fatal = True
                                         js_errs.extend(_obs.get("page_errors", []))
                                         if _obs.get("page_errors"):
@@ -1965,7 +1964,10 @@ class PipelineOrchestratorV5:
                                             if "mixed content" not in ce.lower()
                                             and not (
                                                 not net_errs
-                                                and "failed to load resource: net::err_" in ce.lower()
+                                                and (
+                                                    "failed to load resource: net::err_" in ce.lower()
+                                                    or "failed to load resource: the server responded with a status of 40" in ce.lower()
+                                                )
                                             )
                                         )
                                 if net_errs or js_errs:
@@ -2031,7 +2033,7 @@ class PipelineOrchestratorV5:
 
                             # Stage 2: Bounded ActiveHealer (max 2 attempts) when Stage 1 could not repair and no 5xx/fatal crash
                             if not healed_successfully:
-                                if has_5xx_or_fatal or telemetry_blocked_reason:
+                                if has_5xx_or_fatal:
                                     telemetry_rec["active_healer_status"] = "skipped_5xx"
                                     telemetry_rec["final_reason"] = telemetry_blocked_reason or "Skipped Stage 2 ActiveHealer due to same-origin 5xx/fatal error"
                                 elif pom_f and Path(pom_f).exists() and Path(spec).exists():

@@ -176,8 +176,9 @@ class ToolGuards:
                 allowed=False,
                 code="REPEAT_CYCLE_WARNING",
                 message=(
-                    f"Action '{action}' on '{tgt.get('name', '')}' at '{key[0]}' was already attempted; "
-                    "pick a different control, use navigate_back, or report gap."
+                    f"Action '{action}' on '{tgt.get('name', '')}' at '{key[0]}' was already attempted and caused no new progress; "
+                    "check whether the goal's target state is ALREADY visible on the current page (and call action 'finish' with goal_achieved: true if so), "
+                    "or pick a different control / use navigate_back."
                 ),
             )
         return GuardDecision(allowed=True, code="OK", message="")

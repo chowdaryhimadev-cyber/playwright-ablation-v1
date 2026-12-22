@@ -499,6 +499,15 @@ class FlowExplorerV2Runner:
                         break
 
                     if decision.action == "gap":
+                        _pixels_below = int((getattr(state, "page_info", None) or {}).get("pixels_below") or 0)
+                        if actions_executed == 0 and not getattr(ledger, "_premature_gap_scroll_nudged", False) and _pixels_below > 100:
+                            setattr(ledger, "_premature_gap_scroll_nudged", True)
+                            feedback = (
+                                f"PREMATURE_GAP_REJECTED: Do NOT report a gap on Turn 1 with 0 actions executed while "
+                                f"{_pixels_below}px of scrollable content remains below the viewport. "
+                                "Call action='scroll' (scroll_direction='down') or action='search_snapshot' to inspect below-the-fold controls first."
+                            )
+                            continue
                         ledger.mark_terminal(
                             "completed",
                             goal_achieved=False,
@@ -1375,8 +1384,9 @@ class FlowExplorerV2Runner:
                         ):
                             inert_clicks.add((before_fp.digest, _tgt_ref))
                             step_msg = (
-                                f"INERT_CLICK_BLOCKED_ON_SAME_STATE: Clicking '{target.get('name', '')}' produced zero state change. "
-                                "Do NOT click it again on this page state—choose another control or call action='search_snapshot'."
+                                f"INERT_CLICK_BLOCKED_ON_SAME_STATE: Clicking '{target.get('name', '')}' produced zero URL and zero DOM state change. "
+                                "Check whether the goal's target state is ALREADY visible on the current page (and call action='finish' with goal_achieved=true if so), "
+                                "or choose a different control / call action='search_snapshot'."
                             )
                     if decision.action == "type":
                         overwritten_hint = detect_overwritten_type_without_submit(

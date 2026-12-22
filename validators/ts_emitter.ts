@@ -1368,13 +1368,16 @@ export function emitFromTestPlanIR(
           const rawVal = step.default_test_value ?? "";
           const envMatch = typeof rawVal === "string" ? rawVal.match(/^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$/) : null;
           const secretEnv = step.value_source === "secret_env" && step.secret_env_var ? step.secret_env_var : null;
+          const isPasswordTarget = /(?:password|passwd|passcode|pwd)/i.test(step.target_property || "");
           const formattedLit = secretEnv
             ? `process.env.${secretEnv} || ""`
             : envMatch
               ? `process.env.${envMatch[1]} || ""`
-              : (typeof rawVal === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawVal)
-                ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
-                : JSON.stringify(rawVal));
+              : isPasswordTarget && typeof rawVal === "string" && rawVal.length > 0
+                ? `process.env.TEST_PASSWORD || ${JSON.stringify(rawVal)}`
+                : (typeof rawVal === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawVal)
+                  ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
+                  : JSON.stringify(rawVal));
           const argExpr = step.input_param_name ? step.input_param_name : formattedLit;
           const searchTag = step.value_source === "search_query" && !step.secret_env_var && step.action_role !== "login_setup"
             ? "/* [VALUE_SOURCE: search_query] */ "
@@ -1386,13 +1389,16 @@ export function emitFromTestPlanIR(
           const rawVal = step.default_test_value ?? "";
           const envMatch = typeof rawVal === "string" ? rawVal.match(/^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$/) : null;
           const secretEnv = step.value_source === "secret_env" && step.secret_env_var ? step.secret_env_var : null;
+          const isPasswordTarget = /(?:password|passwd|passcode|pwd)/i.test(step.target_property || "");
           const formattedLit = secretEnv
             ? `process.env.${secretEnv} || ""`
             : envMatch
               ? `process.env.${envMatch[1]} || ""`
-              : (typeof rawVal === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawVal)
-                ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
-                : JSON.stringify(rawVal));
+              : isPasswordTarget && typeof rawVal === "string" && rawVal.length > 0
+                ? `process.env.TEST_PASSWORD || ${JSON.stringify(rawVal)}`
+                : (typeof rawVal === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawVal)
+                  ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
+                  : JSON.stringify(rawVal));
           const argExpr = step.input_param_name ? step.input_param_name : formattedLit;
           const searchTag = step.value_source === "search_query" && !step.secret_env_var && step.action_role !== "login_setup"
             ? "/* [VALUE_SOURCE: search_query] */ "
