@@ -146,6 +146,8 @@ class PipelineOrchestratorV5:
         run_id_prefix: Optional[str] = None,
         setup_cmd: Optional[str] = None,
         teardown_cmd: Optional[str] = None,
+        seed_cmd: Optional[str] = None,
+        seed_timeout: int = 120,
         ablation_mode: str = "coarse",
         max_mutations: Optional[int] = None,
         ablation_workers: int = 1,
@@ -198,6 +200,10 @@ class PipelineOrchestratorV5:
         self.run_id_prefix = run_id_prefix or f"ablation-{int(time.time() * 1000)}-{uuid4().hex[:4]}"
         self.setup_cmd = setup_cmd
         self.teardown_cmd = teardown_cmd
+        self.seed_cmd = seed_cmd
+        self.seed_timeout = max(1, int(seed_timeout))
+        if self.storage_state_path is not None:
+            os.environ["QA_STORAGE_STATE"] = str(self.storage_state_path)
         if ablation_workers < 1:
             raise ValueError("--ablation-workers must be >= 1")
         if min_mutation_score is not None and not (0.0 <= float(min_mutation_score) <= 1.0):
@@ -1768,6 +1774,8 @@ class PipelineOrchestratorV5:
             self._runtime_bug_audits = {}
         self._runtime_bug_audits[check_id] = bug_audit
         ab_res["runtime_bug_audit"] = bug_audit
+        if getattr(self, "storage_state_path", None) is not None:
+            ab_res["storage_state_used"] = True
         try:
             out_p = self.workspace.output / "runtime_bug_audit.json"
             out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -2503,7 +2511,34 @@ class PipelineOrchestratorV5:
         try:
             self._clean_stale_artifacts()
             self._stage_workflow_input()
-            log.info("pipeline_start", url=self.base_url, prd=str(self.prd_path), concurrency=self.concurrency)
+            log.info(
+                "pipeline_start",
+                url=self.base_url,
+                prd=str(self.prd_path),
+                concurrency=self.concurrency,
+                storage_state_used=self.storage_state_path is not None,
+            )
+            # Preflight: Deterministic seed hook before Explorer
+            if getattr(self, "seed_cmd", None):
+                try:
+                    seed_proc = subprocess.run(
+                        self.seed_cmd,
+                        shell=True,
+                        timeout=getattr(self, "seed_timeout", 120),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if seed_proc.returncode != 0:
+                        log.error("seed_cmd_failed", returncode=seed_proc.returncode, stderr=(seed_proc.stderr or "")[:400])
+                        self._pipeline_error = f"Seed command failed with exit code {seed_proc.returncode}"
+                        await self._finalize_run()
+                        return 2
+                except subprocess.TimeoutExpired:
+                    log.error("seed_cmd_timeout", timeout_s=getattr(self, "seed_timeout", 120))
+                    self._pipeline_error = f"Seed command timed out after {getattr(self, 'seed_timeout', 120)}s"
+                    await self._finalize_run()
+                    return 2
             # Preflight: Auth validation
             if self.use_auth:
                 auth_ok = await self._validate_auth_before_pipeline()
@@ -2568,6 +2603,19 @@ class PipelineOrchestratorV5:
             log.error("pipeline_crashed", error=str(exc), trace=traceback.format_exc())
             self._pipeline_error = "Pipeline crash: " + type(exc).__name__
             return await self._finalize_run()
+        finally:
+            if getattr(self, "teardown_cmd", None):
+                try:
+                    subprocess.run(
+                        self.teardown_cmd,
+                        shell=True,
+                        timeout=getattr(self, "seed_timeout", 120),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                except Exception as td_err:
+                    log.warning("teardown_cmd_error", error=str(td_err))
         # Phase 6: Deterministic Exit Gatekeeper
         return await self._finalize_run()
 def main():
@@ -2576,7 +2624,9 @@ def main():
     intent.add_argument("--prd", help="Path to PRD PDF or text file")
     intent.add_argument("--workflow", help="Plain-language workflow to test (maximum 64KB UTF-8)")
     intent.add_argument("--pr-diff", help="Path to git diff or patch file to catch regressions")
-    parser.add_argument("--url", required=True, help="Base URL of application under test")
+    intent.add_argument("--suite", help="Path to multi-goal suite manifest JSON for parallel execution")
+    parser.add_argument("--suite-workers", type=int, default=None, help="Bounded parallel worker count for --suite runs")
+    parser.add_argument("--url", required=False, help="Base URL of application under test")
     parser.add_argument("--run-id", help="Fresh canonical 32-character hex run identity")
     parser.add_argument("--concurrency", type=int, default=1, help="Concurrent explorer limit")
     parser.add_argument("--no-auth", action="store_true", default=False, help="Disable authentication requirement")
@@ -2584,8 +2634,10 @@ def main():
     parser.add_argument("--storage-state", help="Path to Playwright storageState JSON file for authenticated sessions")
     parser.add_argument("--extra-http-headers", help="JSON object string or UTF-8 JSON file path of extra HTTP headers")
     parser.add_argument("--run-id-prefix", help="Optional prefix for per-run ABLATION_RUN_ID isolation")
+    parser.add_argument("--seed-cmd", help="Optional shell command run before Explorer (non-zero or timeout aborts with exit 2)")
+    parser.add_argument("--seed-timeout", type=int, default=120, help="Timeout in seconds for --seed-cmd / run-level --teardown-cmd (default 120)")
     parser.add_argument("--setup-cmd", help="Optional shell command run before baseline and each ablated run")
-    parser.add_argument("--teardown-cmd", help="Optional shell command run after baseline and each ablated run")
+    parser.add_argument("--teardown-cmd", help="Optional shell command run after baseline and each ablated run (and in run finally)")
     parser.add_argument("--headed", action="store_true", default=False, help="Run browser in headed mode")
     parser.add_argument("--force-codegen", action="store_true", default=False, help="Force regeneration of specs and journeys")
     parser.add_argument("--verify-ablation", action="store_true", default=False, help="Run action ablation check on passing specs")
@@ -2609,6 +2661,39 @@ def main():
     parser.add_argument("--suites", nargs="+", choices=["core", "journey", "adversarial", "visual", "cleanup"],
                         help="Select required suites to execute and evaluate (default: core for workflow runs, or all suites)")
     args = parser.parse_args()
+    if args.suite:
+        from utils.suite_runner import run_suite
+
+        fwd: list[str] = []
+        if args.verify_ablation:
+            fwd.append("--verify-ablation")
+        if args.ablation_mode:
+            fwd.extend(["--ablation-mode", args.ablation_mode])
+        if args.max_mutations is not None:
+            fwd.extend(["--max-mutations", str(args.max_mutations)])
+        if args.ablation_workers:
+            fwd.extend(["--ablation-workers", str(args.ablation_workers)])
+        if args.serialize_hooks:
+            fwd.append("--serialize-hooks")
+        if args.fail_on_app_bugs:
+            fwd.append("--fail-on-app-bugs")
+        if args.seed_timeout != 120:
+            fwd.extend(["--seed-timeout", str(args.seed_timeout)])
+        try:
+            suite_exit, suite_summary = run_suite(
+                args.suite,
+                workers=args.suite_workers,
+                extra_cli_args=fwd,
+                report_md=args.report_md,
+                report_sarif=args.report_sarif,
+            )
+            print(json.dumps(suite_summary, indent=2))
+            sys.exit(suite_exit)
+        except ValueError as suite_err:
+            print(json.dumps({"error": "INVALID_SUITE_MANIFEST", "message": str(suite_err)}), file=sys.stderr)
+            sys.exit(2)
+    if not args.url:
+        parser.error("--url is required unless --suite is provided")
     if args.ablation_workers < 1:
         parser.error("--ablation-workers must be >= 1")
     if args.min_mutation_score is not None and not (0.0 <= args.min_mutation_score <= 1.0):
@@ -2669,6 +2754,8 @@ def main():
         run_id_prefix=args.run_id_prefix,
         setup_cmd=args.setup_cmd,
         teardown_cmd=args.teardown_cmd,
+        seed_cmd=args.seed_cmd,
+        seed_timeout=args.seed_timeout,
         ablation_mode=args.ablation_mode,
         max_mutations=args.max_mutations,
         ablation_workers=args.ablation_workers,

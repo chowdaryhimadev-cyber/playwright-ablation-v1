@@ -465,6 +465,23 @@ export interface TestPlanIR {
 
 
 
+function getDuplicateRoleKeysFromEnv(): Set<string> {
+  const out = new Set<string>();
+  const raw = process.env.QA_DUPLICATE_ROLES;
+  if (!raw) return out;
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) out.add(String(item).toLowerCase());
+    } else if (parsed && typeof parsed === "object") {
+      for (const key of Object.keys(parsed)) out.add(String(key).toLowerCase());
+    }
+  } catch {
+    // ignore malformed QA_DUPLICATE_ROLES
+  }
+  return out;
+}
+
 function escapeRegexLiteral(input: string): string {
 
 
@@ -880,16 +897,14 @@ function buildLocatorExpression(loc: LocatorChainIR): string {
 
 
   if (typeof loc.nth_index === "number") {
-
-
-
     expr += `.nth(${loc.nth_index})`;
-
-
-
+  } else if (!loc.container && !loc.has_text && loc.role && loc.value) {
+    const dupRoles = getDuplicateRoleKeysFromEnv();
+    const roleKey = `${String(loc.role).toLowerCase()}::${String(loc.value).toLowerCase()}`;
+    if (dupRoles.has(roleKey)) {
+      expr += `.nth(0)`;
+    }
   }
-
-
 
   return expr;
 
