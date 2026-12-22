@@ -19,11 +19,11 @@ def compact_control_states_delta(
     target: dict | None = None,
     action_kind: str = "",
 ) -> tuple[list[dict], list[dict]]:
-    """Prune unchanged non-target control snapshots so dense storefronts stay under budget while preserving all real deltas."""
+    """Prune unchanged non-target control snapshots on EVERY step so multi-step flows stay under budget while preserving all real deltas."""
     b_list = [c for c in (before_cs or []) if isinstance(c, dict)]
     a_list = [c for c in (after_cs or []) if isinstance(c, dict)]
-    if len(b_list) + len(a_list) <= 20:
-        return b_list, a_list
+    if not b_list and not a_list:
+        return [], []
 
     _state_keys = (
         "checked",
@@ -870,6 +870,48 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
                         else:
                             other_tm.append(entry)
                     act_item["transient_mutations"] = (priority_tm + other_tm)[:20]
+
+    if _serialized_len(result) > max_characters:
+        # Progressive fallback pruning before raising CompactionOverflowError:
+        # Level 1: Shrink semantic_delta / rendered_text_delta / rendered_control_delta lists on all steps to [:3]
+        act_list = result.get("actions")
+        if isinstance(act_list, list):
+            for act_item in act_list:
+                if not isinstance(act_item, dict):
+                    continue
+                for delta_k in ("rendered_text_delta", "rendered_control_delta", "semantic_delta"):
+                    d_val = act_item.get(delta_k)
+                    if isinstance(d_val, dict):
+                        for dk, dv in list(d_val.items()):
+                            if isinstance(dv, list):
+                                d_val[dk] = _prune_non_invariant_list(dv, 3)
+
+    if _serialized_len(result) > max_characters:
+        # Level 2: Drop non-final intermediate semantic_delta / rendered_control_delta (keep final step & all URLs/targets/dialogs)
+        act_list = result.get("actions")
+        if isinstance(act_list, list) and len(act_list) > 1:
+            for act_item in act_list[:-1]:
+                if not isinstance(act_item, dict):
+                    continue
+                act_item.pop("semantic_delta", None)
+                act_item.pop("rendered_control_delta", None)
+
+    if _serialized_len(result) > max_characters:
+        # Level 3: Drop non-final before/after control states that have no active modal/dialog and trim top-level text summaries
+        act_list = result.get("actions")
+        if isinstance(act_list, list) and len(act_list) > 1:
+            for act_item in act_list[:-1]:
+                if not isinstance(act_item, dict):
+                    continue
+                if not act_item.get("dialog_events"):
+                    act_item.pop("before_control_states", None)
+                    act_item.pop("after_control_states", None)
+                    act_item.pop("before_input_values", None)
+                    act_item.pop("after_input_values", None)
+        if isinstance(result.get("final_observed_text_lines"), list):
+            result["final_observed_text_lines"] = result["final_observed_text_lines"][:5]
+        if isinstance(result.get("final_role_names"), list):
+            result["final_role_names"] = result["final_role_names"][:5]
 
     final_len = _serialized_len(result)
     if final_len > max_characters:

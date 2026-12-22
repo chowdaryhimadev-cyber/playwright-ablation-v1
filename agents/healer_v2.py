@@ -160,12 +160,11 @@ PIPELINE CONTEXT (Live DOM & Requirements):
 {full_context}
 
 HEALING RULES - ALL ARE MANDATORY:
-1. NEVER output test.fixme() or test.skip() inside the POM.
-2. ONLY update the Playwright locators (e.g. page.getByRole(...) or page.locator(...)).
-3. You MUST use Playwright's .or() cascading locators (e.g., primaryLocator.or(fallbackLocator).first()).
-4. Look at the "LIVE DOM WHEN TEST FAILED" to find the NEW structural element. Do NOT guess.
-5. If the element is hidden behind a modal or overlay, add waitFor() or use forced clicks ONLY IF absolutely necessary, but prefer updating the base locator.
-6. The output must be the COMPLETE and FULL TypeScript POM file (import statements, class, everything).
+1. NEVER output test.fixme(), test.skip(), waitForTimeout(), or force: true inside the POM.
+2. ONLY update the failing Playwright locator, container scope, or action step in the POM.
+3. Look at the "LIVE DOM WHEN TEST FAILED" to find the real structural element. Do NOT guess.
+4. NEVER delete or weaken any test assertions in the .spec.ts file.
+5. The output must be the COMPLETE and FULL TypeScript POM file (import statements, class, everything).
 
 Return ONLY valid JSON:
 {{"thought": "what locator broke and why, and how you are fixing it", 
@@ -187,4 +186,62 @@ Return ONLY valid JSON:
             return fixed
         except Exception as e:
             log.error("healer_parse_failed", error=str(e))
+            return None
+
+    async def propose_pom_patch(
+        self,
+        *,
+        module: str,
+        error_trace: str,
+        aria_snapshot: str,
+        broken_pom: str,
+        spec_code: str,
+        attempt: int = 0,
+        previous_rejection: str = "",
+    ) -> dict[str, str] | None:
+        """Propose a bounded, anti-cheat POM repair given Playwright failure evidence and live ARIA snapshot."""
+        from utils.llm_client import call_llm
+
+        rej_block = f"\nPREVIOUS PATCH REJECTED BY GUARD:\n{previous_rejection[:800]}\n" if previous_rejection else ""
+        prompt = f"""You are a deterministic Playwright Page Object Model (POM) Repair Agent (Attempt {attempt + 1}/2).
+A generated Playwright test failed during replay. Repair ONLY the failing locator, container scope, or action step in the POM class below.
+
+STRICT ANTI-CHEAT RULES (VIOLATION CAUSES IMMEDIATE REJECTION):
+1. NEVER add `force: true`, `waitForTimeout`, `setTimeout`, `test.skip`, or `test.fixme`.
+2. NEVER delete, comment out, or weaken any assertion or change public method/property names used by the spec.
+3. ONLY fix the broken locator/container/action step grounded in the LIVE ARIA SNAPSHOT AT FAILURE below.
+4. Return the COMPLETE TypeScript POM file (imports, class, constructor, all methods).
+
+PLAYWRIGHT FAILURE ERROR & STACK:
+{error_trace[:2500]}
+{rej_block}
+LIVE ARIA SNAPSHOT AT FAILURE (redacted):
+{aria_snapshot[:6000]}
+
+SPEC FILE (READ-ONLY — DO NOT MODIFY):
+{spec_code[:4000]}
+
+CURRENT FAILING POM FILE:
+{broken_pom[:8000]}
+
+Return ONLY valid JSON:
+{{"thought": "exact root cause and minimal fix", "fixed_pom": "complete TypeScript POM code"}}"""
+
+        response = await asyncio.get_running_loop().run_in_executor(None, call_llm, prompt)
+        try:
+            raw = str(response or "").strip()
+            if "```" in raw:
+                parts = raw.split("```")
+                if len(parts) >= 2:
+                    raw = parts[1]
+                    if raw.startswith("json"):
+                        raw = raw[4:]
+                    raw = raw.strip()
+            data = json.loads(raw)
+            fixed = str(data.get("fixed_pom") or "").strip()
+            if not fixed:
+                return None
+            return {"thought": str(data.get("thought") or ""), "fixed_pom": fixed}
+        except Exception as exc:
+            log.error("active_healer_propose_parse_failed", module=module, error=str(exc))
             return None

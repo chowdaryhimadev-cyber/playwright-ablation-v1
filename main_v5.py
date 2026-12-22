@@ -1629,10 +1629,16 @@ class PipelineOrchestratorV5:
         from engine.repair_candidates import read_candidate_inventories, observed_name_edit
         from engine.repair_attempts import prepare_observed_repair, retest_repair
         from engine.zero_token_healer import ZeroTokenHealer
+        from engine.playwright_runner import execute_suite
+        from agents.healer_v2 import ActiveHealer
         from agents.self_healing_pr_engine import SelfHealingPREngine
+        from utils.repair_integrity import validate_active_healer_patch
         log.info("phase_start", phase="SELF_HEALING_PR_ENGINE")
         engine = SelfHealingPREngine()
         healer = ZeroTokenHealer(confidence_threshold=0.65)
+        active_healer = ActiveHealer(base_url=self.base_url)
+        if not hasattr(self, "_repair_telemetry"):
+            self._repair_telemetry: dict[str, dict] = {}
         suites = {
             "core": {check: self.contracts.get(check) for check in self.discovered_modules},
             "journey": self.journey_contracts,
@@ -1650,10 +1656,22 @@ class PipelineOrchestratorV5:
                         continue
                     spec = (getattr(getattr(contract, "generated_files", None), "spec_file", None)
                             if suite == "core" else getattr(contract, "spec_file", None))
-                    # Closed-loop Zero-Token Healing Attempt (gated on clean network/console telemetry)
+                    pom_f = (getattr(getattr(contract, "generated_files", None), "pom_file", None)
+                             if suite == "core" else None)
+                    telemetry_rec = {
+                        "zero_token_applied": False,
+                        "active_healer_attempts": 0,
+                        "active_healer_status": "not_needed",
+                        "final_reason": "",
+                    }
+                    self._repair_telemetry[check_id] = telemetry_rec
+                    # Closed-loop Stage 1 (Zero-Token) + Stage 2 (Bounded ActiveHealer) Healing
                     healed_successfully = False
                     telemetry_blocked_reason = ""
+                    has_5xx_or_fatal = False
                     failed_net_dicts, js_errs = [], []
+                    aria_snapshot_on_fail = ""
+                    pw_error_trace = ""
                     if spec and recorded and recorded.evidence_paths and recorded.runner_exit_code is not None:
                         try:
                             report_path = Path(recorded.evidence_paths[0])
@@ -1663,12 +1681,18 @@ class PipelineOrchestratorV5:
                                 net_errs = []
                                 for _t in exec_payload.get("tests", []):
                                     for _obs in _t.get("observations", []):
+                                        if not aria_snapshot_on_fail and _obs.get("snapshot"):
+                                            aria_snapshot_on_fail = str(_obs.get("snapshot") or "")
                                         for _ne in _obs.get("network_errors", []):
                                             if int(_ne.get("status", 0)) >= 400:
                                                 failed_net_dicts.append(_ne)
                                             if int(_ne.get("status", 0)) >= 500 or self.base_url.split("/")[2] in str(_ne.get("url", "")):
                                                 net_errs.append(f"HTTP {_ne.get('status')} {_ne.get('url')}")
+                                            if int(_ne.get("status", 0)) >= 500:
+                                                has_5xx_or_fatal = True
                                         js_errs.extend(_obs.get("page_errors", []))
+                                        if _obs.get("page_errors"):
+                                            has_5xx_or_fatal = True
                                         js_errs.extend(
                                             ce for ce in _obs.get("console_errors", [])
                                             if "mixed content" not in ce.lower()
@@ -1679,6 +1703,31 @@ class PipelineOrchestratorV5:
                                         "blocking self-healing to avoid masking a real application regression."
                                     )
                                     log.warning("zero_token_healing_blocked_by_telemetry", check_id=check_id, reason=telemetry_blocked_reason)
+                                # Extract exact Playwright failure message + stack from sibling playwright.json
+                                pw_json_p = report_path.parent / "playwright.json"
+                                if pw_json_p.exists():
+                                    try:
+                                        pw_data = _json.loads(pw_json_p.read_text(encoding="utf-8", errors="replace"))
+                                        err_chunks: list[str] = []
+                                        for _su in pw_data.get("suites", []):
+                                            for _sp in _su.get("specs", []):
+                                                for _to in _sp.get("tests", []):
+                                                    for _ro in _to.get("results", []):
+                                                        _err = _ro.get("error") or {}
+                                                        if _err.get("message") or _err.get("stack"):
+                                                            err_chunks.append(
+                                                                f"{_err.get('message', '')}\n{_err.get('stack', '')}".strip()
+                                                            )
+                                        if err_chunks:
+                                            pw_error_trace = "\n---\n".join(err_chunks)[:3000]
+                                    except Exception:
+                                        pass
+                            if not pw_error_trace:
+                                pw_error_trace = str(getattr(recorded, "runner_error", "") or "")
+                            if "APP_REGRESSION" in pw_error_trace or "HTTP 5" in pw_error_trace:
+                                has_5xx_or_fatal = True
+
+                            # Stage 1: ZeroTokenHealer (fast deterministic single-name repair)
                             inventories = [] if telemetry_blocked_reason else read_candidate_inventories(self.workspace, Path(spec), report_path, recorded.runner_exit_code)
                             for inv in inventories:
                                 broken_loc = inv.attribution.locator_text
@@ -1692,7 +1741,6 @@ class PipelineOrchestratorV5:
                                         retest_res, _ = await retest_repair(prepared, self.use_auth, fixtures=[])
                                         if retest_res.passed:
                                             log.info("zero_token_healing_verified", check_id=check_id, healed_locator=heal_match.healed_locator)
-                                            # Apply permanent healed code to target POM file
                                             healed_bytes = observed_name_edit(inv, selected_c)
                                             Path(inv.attribution.target_file).write_bytes(healed_bytes)
                                             contract.status = LifecycleStatus.HEALED
@@ -1700,9 +1748,140 @@ class PipelineOrchestratorV5:
                                             self._executed_results[(suite, check_id)] = retest_res
                                             contract.save()
                                             healed_successfully = True
+                                            telemetry_rec["zero_token_applied"] = True
+                                            telemetry_rec["active_healer_status"] = "not_needed"
+                                            telemetry_rec["final_reason"] = f"ZeroTokenHealer repaired {broken_loc} -> {heal_match.healed_locator}"
                                             break
+
+                            # Stage 2: Bounded ActiveHealer (max 2 attempts) when Stage 1 could not repair and no 5xx/fatal crash
+                            if not healed_successfully:
+                                if has_5xx_or_fatal or telemetry_blocked_reason:
+                                    telemetry_rec["active_healer_status"] = "skipped_5xx"
+                                    telemetry_rec["final_reason"] = telemetry_blocked_reason or "Skipped Stage 2 ActiveHealer due to same-origin 5xx/fatal error"
+                                elif pom_f and Path(pom_f).exists() and Path(spec).exists():
+                                    pom_path = Path(pom_f)
+                                    spec_path = Path(spec)
+                                    orig_pom_text = pom_path.read_text(encoding="utf-8")
+                                    orig_spec_text = spec_path.read_text(encoding="utf-8")
+                                    prev_rejection = ""
+                                    last_status = "exhausted"
+                                    last_reason = "ActiveHealer exhausted 2 repair attempts"
+                                    for attempt_idx in range(2):
+                                        telemetry_rec["active_healer_attempts"] = attempt_idx + 1
+                                        proposal = await active_healer.propose_pom_patch(
+                                            module=check_id,
+                                            error_trace=pw_error_trace,
+                                            aria_snapshot=aria_snapshot_on_fail,
+                                            broken_pom=orig_pom_text,
+                                            spec_code=orig_spec_text,
+                                            attempt=attempt_idx,
+                                            previous_rejection=prev_rejection,
+                                        )
+                                        if not proposal or not proposal.get("fixed_pom"):
+                                            last_status = "exhausted"
+                                            last_reason = "ActiveHealer returned empty proposal"
+                                            continue
+                                        cand_pom = proposal["fixed_pom"]
+                                        ok_guard, guard_reason = validate_active_healer_patch(
+                                            before_pom=orig_pom_text,
+                                            after_pom=cand_pom,
+                                            before_spec=orig_spec_text,
+                                            after_spec=orig_spec_text,
+                                            pom_path=pom_path,
+                                            spec_path=spec_path,
+                                        )
+                                        if not ok_guard:
+                                            prev_rejection = guard_reason
+                                            last_status = "rejected_ast" if guard_reason.startswith("rejected_ast") else "rejected_integrity"
+                                            last_reason = guard_reason
+                                            log.warning("active_healer_patch_rejected", check_id=check_id, attempt=attempt_idx + 1, reason=guard_reason)
+                                            continue
+                                        # Retest candidate POM via execute_suite; restore immediately on failure
+                                        pom_path.write_text(cand_pom, encoding="utf-8")
+                                        try:
+                                            retest_map = await execute_suite(
+                                                {check_id: spec_path},
+                                                suite,
+                                                self.run_id,
+                                                self.workspace.root,
+                                                self.base_url,
+                                                self.use_auth,
+                                                self.headless,
+                                                timeout=120,
+                                                storage_state_path=getattr(self, "storage_state_path", None),
+                                                extra_http_headers=getattr(self, "extra_http_headers", None),
+                                            )
+                                            retest_res = retest_map.get(check_id)
+                                        except Exception as rt_exc:
+                                            retest_res = None
+                                            prev_rejection = f"Retest crashed: {rt_exc}"
+                                        if retest_res and retest_res.passed and not retest_res.runner_error:
+                                            contract.status = LifecycleStatus.HEALED
+                                            contract.test_results = retest_res
+                                            self._executed_results[(suite, check_id)] = retest_res
+                                            contract.save()
+                                            healed_successfully = True
+                                            last_status = "repaired"
+                                            last_reason = proposal.get("thought") or "ActiveHealer repaired POM and passed retest"
+                                            log.info("active_healer_repair_verified", check_id=check_id, attempt=attempt_idx + 1)
+                                            break
+                                        else:
+                                            pom_path.write_text(orig_pom_text, encoding="utf-8")
+                                            last_status = "exhausted"
+                                            last_reason = str(getattr(retest_res, "runner_error", "") or "Retest failed after ActiveHealer patch")
+                                            prev_rejection = f"Retest failed: {last_reason}"
+                                    telemetry_rec["active_healer_status"] = last_status
+                                    telemetry_rec["final_reason"] = last_reason
+
+                            # Gate repaired core contracts through --verify-ablation before allowing exit 0
+                            if healed_successfully and self.verify_ablation and suite == "core":
+                                from validators.action_ablation import run_action_ablation
+                                from validators.run_budget import evaluate_mutation_score_threshold
+                                from validators.report_exporters import write_ci_reports
+
+                                _spec_p = Path(spec)
+                                _pom_p = Path(pom_f) if pom_f and Path(pom_f).exists() else None
+                                _cand_ir = _spec_p.parent.parent / "ir" / f"{_spec_p.name.removesuffix('.spec.ts')}.test_plan_ir.json"
+                                ab_res = run_action_ablation(
+                                    _spec_p,
+                                    _pom_p,
+                                    normal_passed=True,
+                                    env_extra={"BASE_URL": self.base_url, "PLAYWRIGHT_BASE_URL": self.base_url},
+                                    ir_path=_cand_ir if _cand_ir.exists() else None,
+                                    storage_state_path=getattr(self, "storage_state_path", None),
+                                    run_id_prefix=self.run_id_prefix,
+                                    setup_cmd=self.setup_cmd,
+                                    teardown_cmd=self.teardown_cmd,
+                                    ablation_mode=self.ablation_mode,
+                                    max_mutations=self.max_mutations,
+                                    ablation_workers=self.ablation_workers,
+                                    serialize_hooks=self.serialize_hooks,
+                                    budget_tracker=self.budget_tracker,
+                                    extra_http_headers=getattr(self, "extra_http_headers", None),
+                                )
+                                _thresh = evaluate_mutation_score_threshold(ab_res.get("mutation_score"), self.min_mutation_score)
+                                ab_res["mutation_score_threshold"] = _thresh
+                                if _thresh["enforced"] and not _thresh["passed"]:
+                                    ab_res["verdict"] = "SURVIVED"
+                                if not hasattr(self, "_ablation_verdicts"):
+                                    self._ablation_verdicts = {}
+                                if not hasattr(self, "_ablation_reports"):
+                                    self._ablation_reports = {}
+                                self._ablation_verdicts[check_id] = ab_res.get("verdict", "ERROR")
+                                self._ablation_reports[check_id] = ab_res
+                                ab_out = self.workspace.output / "ablation_report.json"
+                                ab_out.parent.mkdir(parents=True, exist_ok=True)
+                                ab_out.write_text(json.dumps(ab_res, indent=2), encoding="utf-8")
+                                if self.report_md or self.report_junit or self.report_sarif:
+                                    write_ci_reports(
+                                        ab_res,
+                                        md_path=self.report_md,
+                                        junit_path=self.report_junit,
+                                        sarif_path=self.report_sarif,
+                                    )
                         except Exception as heal_err:
                             log.warning("zero_token_healing_attempt_failed", check_id=check_id, error=str(heal_err))
+                            telemetry_rec["final_reason"] = str(heal_err)
                     if healed_successfully:
                         continue
                     # Suppress false incident escalation for newly synthesized tests whose qualification was incomplete
@@ -1741,6 +1920,10 @@ class PipelineOrchestratorV5:
                         verification_logs=incident_reason)
                     pr.save()
                     self.pr_contracts[f"{suite}:{check_id}"] = pr
+            if getattr(self, "_repair_telemetry", None):
+                rt_path = self.workspace.output / "repair_telemetry.json"
+                rt_path.parent.mkdir(parents=True, exist_ok=True)
+                rt_path.write_text(json.dumps(self._repair_telemetry, indent=2), encoding="utf-8")
             log.info("phase_done", phase="SELF_HEALING_PR_ENGINE", incidents=len(self.pr_contracts))
         except Exception as exc:
             self._pipeline_error = (self._pipeline_error + "\nFailure diagnosis unavailable: "

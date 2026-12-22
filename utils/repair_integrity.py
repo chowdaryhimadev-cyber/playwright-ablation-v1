@@ -1,7 +1,16 @@
-"""Fail closed if a repair changes anything beyond semantic locator arguments."""
+"""Fail closed if a repair changes anything beyond semantic locator arguments or cheats assertions."""
 import json
+import re
 import subprocess
+import tempfile
 from pathlib import Path
+
+_FORBIDDEN_REPAIR_PATTERNS = (
+    (re.compile(r"\bforce\s*:\s*true\b", re.I), "force: true is forbidden in repairs"),
+    (re.compile(r"\bwaitForTimeout\s*\(", re.I), "waitForTimeout() is forbidden in repairs"),
+    (re.compile(r"\btest\.(?:skip|fixme)\s*\(", re.I), "test.skip/test.fixme is forbidden in repairs"),
+)
+_OUTCOME_MARKER_RE = re.compile(r"\[(?:CHECKPOINT:\s*WORKFLOW_OUTCOME|PROVENANCE:\s*EXPLICIT_INTENT)\b")
 
 
 def locator_only_repair(before: str, after: str) -> bool:
@@ -25,3 +34,82 @@ def monotonic_spec_repair(before: str, after: str) -> bool:
         return False
     result = json.loads(process.stdout)
     return result.get("passed") is True
+
+
+def validate_active_healer_patch(
+    *,
+    before_pom: str,
+    after_pom: str,
+    before_spec: str,
+    after_spec: str | None = None,
+    pom_path: Path | None = None,
+    spec_path: Path | None = None,
+) -> tuple[bool, str]:
+    """Validate an ActiveHealer candidate patch through anti-cheat, monotonic_spec_repair, and ast_validator.js.
+
+    Returns `(True, "ok")` or `(False, "<status_code>: <reason>")` where `<status_code>` is
+    `rejected_integrity` or `rejected_ast`.
+    """
+    eff_spec = before_spec if after_spec is None else after_spec
+
+    # 1. Anti-cheat pattern guard (POM and spec)
+    for rx, msg in _FORBIDDEN_REPAIR_PATTERNS:
+        if rx.search(after_pom) or rx.search(eff_spec):
+            return False, f"rejected_integrity: {msg}"
+
+    # 2. Protect WORKFLOW_OUTCOME / EXPLICIT_INTENT assertions & monotonic spec integrity
+    if eff_spec != before_spec:
+        if len(_OUTCOME_MARKER_RE.findall(eff_spec)) < len(_OUTCOME_MARKER_RE.findall(before_spec)):
+            return False, "rejected_integrity: deleted WORKFLOW_OUTCOME or EXPLICIT_INTENT assertion"
+        if not monotonic_spec_repair(before_spec, eff_spec):
+            return False, "rejected_integrity: monotonic_spec_repair rejected weakened/removed assertion"
+
+    # 3. Static AST gate (validators/ast_validator.js) on staged candidate files
+    repo_root = Path(__file__).resolve().parents[1]
+    ast_validator = repo_root / "validators" / "ast_validator.js"
+    if ast_validator.exists():
+        # Stage beside original pom/spec inside a temp dir (or sibling temp files if pom_path provided so relative imports resolve)
+        if pom_path is not None and spec_path is not None and pom_path.parent.exists() and spec_path.parent.exists():
+            tmp_pom = pom_path.parent / f".heal_cand_{pom_path.name}"
+            tmp_spec = spec_path.parent / f".heal_cand_{spec_path.name}"
+            # Point temp spec's POM import at temp pom name
+            pom_stem = pom_path.stem
+            tmp_pom_stem = tmp_pom.stem
+            staged_spec = eff_spec.replace(f"/{pom_stem}'", f"/{tmp_pom_stem}'").replace(f'/{pom_stem}"', f'/{tmp_pom_stem}"')
+            try:
+                tmp_pom.write_text(after_pom, encoding="utf-8")
+                tmp_spec.write_text(staged_spec, encoding="utf-8")
+                proc = subprocess.run(
+                    ["node", str(ast_validator), str(tmp_pom), str(tmp_spec)],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    err = (proc.stdout or proc.stderr or "AST validation failed").strip()
+                    return False, f"rejected_ast: {err[:400]}"
+            finally:
+                tmp_pom.unlink(missing_ok=True)
+                tmp_spec.unlink(missing_ok=True)
+        else:
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                tmp_pom = td_p / "CandidatePage.ts"
+                tmp_spec = td_p / "candidate.spec.ts"
+                tmp_pom.write_text(after_pom, encoding="utf-8")
+                tmp_spec.write_text(eff_spec, encoding="utf-8")
+                proc = subprocess.run(
+                    ["node", str(ast_validator), str(tmp_pom), str(tmp_spec)],
+                    cwd=str(repo_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    err = (proc.stdout or proc.stderr or "AST validation failed").strip()
+                    return False, f"rejected_ast: {err[:400]}"
+
+    return True, "ok"

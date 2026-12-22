@@ -5932,17 +5932,19 @@ def _build_locator_chain_ir_impl(
             if c_role in ("row", "listitem", "region", "group", "article", "dialog", "form"):
                 if c_anchor:
                     scope = ContainerScopeIR(role=c_role, match_mode=MatchMode.NONE, has_text=c_anchor)
-                else:
+                elif c_role != "form":
                     scope = ContainerScopeIR(role=c_role, match_mode=MatchMode.NONE)
         if scope is None:
             landmark = target.get("landmark") or {}
             if isinstance(landmark, dict) and landmark.get("role"):
+                lm_role_val = str(landmark["role"]).strip().lower()
                 lm_name_val = (landmark.get("name") or "").strip() or None
-                scope = ContainerScopeIR(
-                    role=landmark["role"],
-                    match_mode=MatchMode.EXACT if lm_name_val else MatchMode.NONE,
-                    name=lm_name_val,
-                )
+                if lm_role_val != "form" or lm_name_val:
+                    scope = ContainerScopeIR(
+                        role=landmark["role"],
+                        match_mode=MatchMode.EXACT if lm_name_val else MatchMode.NONE,
+                        name=lm_name_val,
+                    )
         try:
             _obs_cnt = int(target.get("observed_count") or 1)
         except Exception:
@@ -6024,15 +6026,18 @@ def _build_locator_chain_ir_impl(
 
         if isinstance(landmark, dict) and landmark.get("role"):
 
-            scope = ContainerScopeIR(
+            lm_role_val = str(landmark["role"]).strip().lower()
+            lm_name_val = (landmark.get("name") or "").strip() or None
+            if lm_role_val != "form" or lm_name_val:
+                scope = ContainerScopeIR(
 
-                role=landmark["role"],
+                    role=landmark["role"],
 
-                match_mode=MatchMode.EXACT,
+                    match_mode=MatchMode.EXACT if lm_name_val else MatchMode.NONE,
 
-                name=landmark.get("name") or None,
+                    name=lm_name_val,
 
-            )
+                )
 
         return LocatorChainIR(
 
