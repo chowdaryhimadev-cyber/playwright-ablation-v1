@@ -1696,8 +1696,9 @@ class SurgeonAgent:
         if not workflow_observations:
             try:
                 ws = current_workspace()
-                if ws and ws.handoffs_dir:
-                    trace_p = ws.handoffs_dir / f"{module_slug}_workflow_trace.json"
+                handoffs_dir = getattr(ws, "handoffs", None) or getattr(ws, "handoffs_dir", None) if ws else None
+                if handoffs_dir:
+                    trace_p = Path(handoffs_dir) / f"{module_slug}_workflow_trace.json"
                     if trace_p.exists():
                         import json as _json
                         workflow_observations = _json.loads(trace_p.read_text(encoding="utf-8"))

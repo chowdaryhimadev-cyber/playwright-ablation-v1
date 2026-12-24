@@ -7,7 +7,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 from agents.explorer_v2.dom_probes import (
     DOM_PROBE_JS,
@@ -395,19 +395,39 @@ def compact_delta_summary(
                 for d in state_diffs[:6]
             ]
             parts.append("Control state changed: " + "; ".join(diff_strs))
-    strip_ref = lambda s: re.sub(r"\s*\[ref=[^\]]+\]", "", s).strip()
-    before_lines = {strip_ref(ln) for ln in (before_snapshot or "").splitlines() if ln.strip()}
-    added = []
-    for ln in (after_snapshot or "").splitlines():
-        cleaned = strip_ref(ln)
-        if cleaned and cleaned not in before_lines and not cleaned.startswith(("### ", "```", "- Page ")):
-            added.append(cleaned)
-    if added:
-        parts.append("New/updated state: " + " | ".join(added[:10]))
+    strip_ref = lambda s: re.sub(r"\s*\[(?:ref|cursor|box)=[^\]]+\]", "", s).strip()
+    before_lines_list = [
+        strip_ref(ln)
+        for ln in (before_snapshot or "").splitlines()
+        if strip_ref(ln) and not strip_ref(ln).startswith(("### ", "```", "- Page "))
+    ]
+    after_lines_list = [
+        strip_ref(ln)
+        for ln in (after_snapshot or "").splitlines()
+        if strip_ref(ln) and not strip_ref(ln).startswith(("### ", "```", "- Page "))
+    ]
+    before_lines = set(before_lines_list)
+    after_lines = set(after_lines_list)
+    added = [ln for ln in after_lines_list if ln not in before_lines]
+    removed = [ln for ln in before_lines_list if ln not in after_lines]
+    if added or removed:
+        if before_url == after_url and added:
+            if removed:
+                parts.append(
+                    "In-place DOM change (same URL, previous action succeeded): "
+                    f"BEFORE [{' | '.join(removed[:4])}] -> AFTER [{' | '.join(added[:6])}]"
+                )
+            else:
+                parts.append(
+                    "In-place DOM change (same URL, previous action succeeded): "
+                    + " | ".join(added[:8])
+                )
+        elif added:
+            parts.append("New/updated state: " + " | ".join(added[:10]))
     if not parts:
         return "No visible URL or ARIA line changes."
     summary = "; ".join(parts)
-    return summary[:max_chars]
+    return summary[: max(max_chars, 750)]
 
 
 def extract_added_snapshot_lines(before_snapshot: str, after_snapshot: str, limit: int = 25) -> list[str]:
@@ -499,6 +519,289 @@ def extract_input_values(intent: str) -> list[dict[str, Any]]:
     return values
 
 
+def _normalize_url_for_current_page(url: str) -> str:
+    """Normalize scheme, netloc, path (ignoring trailing slash), and query for (CURRENT PAGE) tagging."""
+    parsed = urlparse((url or "").strip())
+    path = parsed.path.rstrip("/") or "/"
+    frag = (parsed.fragment or "").strip()
+    keep_frag = frag.rstrip("/") if frag.startswith("/") else ""
+    return urlunparse((parsed.scheme.lower(), parsed.netloc.lower(), path, "", parsed.query, keep_frag))
+
+
+def extract_scope_context_map(snapshot: str) -> dict[str, dict[str, str]]:
+    """Walk the ARIA YAML indentation tree and attach nearest meaningful container scope per ref."""
+    scope_map: dict[str, dict[str, str]] = {}
+    if not snapshot:
+        return scope_map
+
+    _SCOPE_ROLES = {"dialog", "alertdialog", "form", "row", "listitem", "article", "region", "table", "grid"}
+    stack: list[tuple[int, str, str]] = []
+    last_heading: str = ""
+
+    for raw_ln in snapshot.splitlines():
+        stripped = raw_ln.lstrip(" ")
+        if not stripped.startswith("- "):
+            continue
+        indent = len(raw_ln) - len(stripped)
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+
+        m_head = re.match(r'^-\s+heading\s+"([^"]+)"(?:\s+\[level=([1-4])\])?', stripped)
+        if m_head:
+            last_heading = m_head.group(1).strip()
+
+        m_node = re.match(r'^-\s+([a-zA-Z0-9_-]+)(?:\s+"([^"]*)")?', stripped)
+        role = m_node.group(1).lower() if m_node else ""
+        name = (m_node.group(2) or "").strip() if m_node else ""
+
+        m_ref = re.search(r"\[ref=([^\]]+)\]", stripped)
+        if m_ref:
+            ref_id = m_ref.group(1).strip()
+            nearest_role = ""
+            nearest_name = ""
+            for _, s_role, s_name in reversed(stack):
+                if s_role in _SCOPE_ROLES:
+                    nearest_role = s_role
+                    nearest_name = s_name
+                    break
+            ctx: dict[str, str] = {}
+            if nearest_role:
+                ctx["container_role"] = nearest_role
+                if nearest_name:
+                    ctx["container_name"] = nearest_name[:80]
+            if last_heading:
+                ctx["heading"] = last_heading[:80]
+            if ctx:
+                scope_map[ref_id] = ctx
+
+        if role in _SCOPE_ROLES:
+            stack.append((indent, role, name))
+    return scope_map
+
+
+def serialize_structured_page_context(
+    snapshot: str,
+    *,
+    current_url: str = "",
+    page_title: str = "",
+    last_change: str = "",
+    workflow_goal: str = "",
+    delta_lines: Optional[list[str]] = None,
+    max_chars: int = 4500,
+) -> tuple[str, dict[str, dict[str, str]]]:
+    """Serialize ARIA YAML snapshot into priority-budgeted structured sections with (CURRENT PAGE) tagging and scope_context.
+
+    Priority order:
+      1. PAGE_STATE header (url, title, active_overlay, last_change)
+      2. [DIALOG / MODAL] (100% priority when open; trims background MAIN before truncating modal)
+      3. [MAIN CONTENT] (~70% of remaining budget)
+      4. [NAVIGATION] (~20% of remaining budget, compact one-liners)
+      5. [FOOTER] (collapsed to 'N links omitted' when over budget unless goal mentions footer)
+    """
+    scope_map = extract_scope_context_map(snapshot)
+    raw_lines = (snapshot or "").splitlines()
+
+    detected_title = page_title
+    detected_url = current_url
+    yaml_lines: list[str] = []
+    in_yaml = False
+    for ln in raw_lines:
+        s = ln.strip()
+        if s.startswith("- Page URL:") and not detected_url:
+            detected_url = s.split(":", 1)[1].strip()
+        elif s.startswith("- Page Title:") and not detected_title:
+            detected_title = s.split(":", 1)[1].strip()
+        elif s.startswith("```yaml"):
+            in_yaml = True
+            continue
+        elif s == "```" and in_yaml:
+            in_yaml = False
+            continue
+        elif in_yaml or s.startswith("- "):
+            yaml_lines.append(ln)
+
+    norm_cur_url = _normalize_url_for_current_page(detected_url) if detected_url else ""
+
+    link_href_by_idx: dict[int, str] = {}
+    for idx, ln in enumerate(yaml_lines):
+        stripped = ln.lstrip(" ")
+        if re.match(r"^-\s+link\b", stripped):
+            p_indent = len(ln) - len(stripped)
+            for j in range(idx + 1, min(idx + 4, len(yaml_lines))):
+                c_stripped = yaml_lines[j].lstrip(" ")
+                c_indent = len(yaml_lines[j]) - len(c_stripped)
+                if c_indent <= p_indent:
+                    break
+                if c_stripped.startswith("- /url:"):
+                    link_href_by_idx[idx] = c_stripped.split(":", 1)[1].strip().strip('"').strip("'")
+                    break
+
+    dialog_lines: list[str] = []
+    nav_lines: list[str] = []
+    main_lines: list[str] = []
+    footer_lines: list[str] = []
+    active_overlay = "none"
+
+    has_main_landmark = any(re.match(r"^\s*-\s+main\b", l) for l in yaml_lines)
+    has_nav_landmark = any(re.match(r"^\s*-\s+(?:navigation|banner)\b", l) for l in yaml_lines)
+
+    section_stack: list[tuple[int, str]] = []
+    seen_first_heading_in_soup = False
+
+    for idx, ln in enumerate(yaml_lines):
+        stripped = ln.lstrip(" ")
+        if not stripped or stripped.startswith("- /url:"):
+            continue
+        indent = len(ln) - len(stripped)
+        while section_stack and section_stack[-1][0] >= indent:
+            section_stack.pop()
+
+        cur_sec = section_stack[-1][1] if section_stack else "main"
+        if re.match(r"^-\s+(?:dialog|alertdialog)\b", stripped):
+            cur_sec = "dialog"
+            section_stack.append((indent, "dialog"))
+            m_dlg = re.search(r'"([^"]+)"', stripped)
+            if m_dlg and active_overlay == "none":
+                active_overlay = m_dlg.group(1).strip()[:80]
+            elif active_overlay == "none":
+                active_overlay = "dialog"
+        elif re.match(r"^-\s+(?:navigation|banner)\b", stripped):
+            cur_sec = "nav"
+            section_stack.append((indent, "nav"))
+        elif re.match(r"^-\s+contentinfo\b", stripped):
+            cur_sec = "footer"
+            section_stack.append((indent, "footer"))
+        elif re.match(r"^-\s+main\b", stripped):
+            cur_sec = "main"
+            section_stack.append((indent, "main"))
+        elif not has_main_landmark and not has_nav_landmark and cur_sec == "main":
+            if re.match(r"^-\s+heading\b", stripped):
+                seen_first_heading_in_soup = True
+            elif not seen_first_heading_in_soup and re.match(r"^-\s+link\b", stripped) and len(nav_lines) < 12:
+                cur_sec = "nav"
+
+        clean_ln = re.sub(r"\s*\[cursor=[^\]]+\]", "", stripped).strip()
+        if not clean_ln or clean_ln in ("- generic:", "- generic", "- list:", "- listitem:", "- paragraph:"):
+            continue
+
+        if idx in link_href_by_idx and norm_cur_url:
+            raw_href = link_href_by_idx[idx]
+            if raw_href and not raw_href.startswith(("javascript:", "mailto:", "tel:")):
+                resolved = urljoin(detected_url, raw_href)
+                if _normalize_url_for_current_page(resolved) == norm_cur_url:
+                    clean_ln = f"{clean_ln} (CURRENT PAGE)"
+
+        m_ref = re.search(r"\[ref=([^\]]+)\]", clean_ln)
+        if m_ref and cur_sec != "nav":
+            sc = scope_map.get(m_ref.group(1).strip())
+            if sc and re.match(r"^-\s+(?:button|link|textbox|checkbox|radio|combobox|menuitem)\b", clean_ln):
+                sc_label = sc.get("container_name") or sc.get("heading") or sc.get("container_role") or ""
+                if sc_label and sc_label.lower() not in clean_ln.lower():
+                    clean_ln = f"{clean_ln} [in: {sc_label[:40]}]"
+
+        if cur_sec == "dialog":
+            dialog_lines.append("  " + clean_ln)
+        elif cur_sec == "nav":
+            nav_lines.append("  " + clean_ln)
+        elif cur_sec == "footer":
+            footer_lines.append("  " + clean_ln)
+        else:
+            main_lines.append("  " + clean_ln)
+
+    header_parts = [
+        "PAGE_STATE:",
+        f"  url: {detected_url or 'unknown'}",
+        f"  title: {detected_title or 'unknown'}",
+        f"  active_overlay: {active_overlay}",
+        f"  last_change: {(last_change or 'none')[:450]}",
+    ]
+    header_str = "\n".join(header_parts)
+    remaining = max(400, max_chars - len(header_str) - 80)
+
+    def _fit(lines: list[str], budget: int, priority_norms: Optional[set[str]] = None) -> str:
+        if not priority_norms:
+            out: list[str] = []
+            used = 0
+            for l in lines:
+                if used + len(l) + 1 > budget:
+                    if len(lines) > len(out):
+                        out.append(f"  ... ({len(lines) - len(out)} more lines omitted)")
+                    break
+                out.append(l)
+                used += len(l) + 1
+            return "\n".join(out)
+        # Prioritize newly added DOM lines (e.g. new table rows after modal close) so truncation never drops them
+        _strip_ref = lambda s: re.sub(r"\s*\[(?:ref|cursor|box|in)=[^\]]+\]|\s*\[in:[^\]]+\]", "", s).strip().lower()
+        prio_idx: list[int] = [i for i, l in enumerate(lines) if _strip_ref(l) in priority_norms]
+        if not prio_idx:
+            return _fit(lines, budget, None)
+        chosen: set[int] = set()
+        used = 0
+        for i in prio_idx:
+            l = lines[i]
+            if used + len(l) + 1 <= budget:
+                chosen.add(i)
+                used += len(l) + 1
+        for i, l in enumerate(lines):
+            if i in chosen:
+                continue
+            if used + len(l) + 1 > budget:
+                break
+            chosen.add(i)
+            used += len(l) + 1
+        out_lines: list[str] = []
+        omitted = len(lines) - len(chosen)
+        last_i = -1
+        for i in sorted(chosen):
+            if last_i != -1 and i > last_i + 1:
+                out_lines.append("  ...")
+            out_lines.append(lines[i])
+            last_i = i
+        if omitted > 0:
+            out_lines.append(f"  ... ({omitted} more lines omitted)")
+        return "\n".join(out_lines)
+
+    sections: list[str] = [header_str]
+
+    if dialog_lines:
+        dlg_budget = min(remaining, max(1200, int(remaining * 0.65)))
+        dlg_body = _fit(dialog_lines, dlg_budget)
+        sections.append("[DIALOG / MODAL]\n" + dlg_body)
+        remaining = max(200, remaining - len(dlg_body) - 24)
+
+    goal_mentions_footer = "footer" in (workflow_goal or "").lower()
+    footer_block = ""
+    if footer_lines:
+        if goal_mentions_footer:
+            f_budget = min(400, max(120, int(remaining * 0.15)))
+            footer_block = "[FOOTER]\n" + _fit(footer_lines, f_budget)
+            remaining = max(200, remaining - len(footer_block) - 16)
+        else:
+            footer_link_cnt = sum(1 for l in footer_lines if "- link " in l)
+            footer_block = f"[FOOTER]\n  ({footer_link_cnt or len(footer_lines)} links omitted)"
+            remaining = max(200, remaining - len(footer_block) - 16)
+
+    delta_norms = (
+        {
+            re.sub(r"\s*\[(?:ref|cursor|box)=[^\]]+\]", "", dl).strip().lower()
+            for dl in delta_lines
+            if isinstance(dl, str) and dl.strip()
+        }
+        if delta_lines
+        else None
+    )
+    nav_budget = max(220, int(remaining * 0.25))
+    main_budget = max(300, remaining - nav_budget - 32)
+    if main_lines:
+        sections.append("[MAIN CONTENT]\n" + _fit(main_lines, main_budget, delta_norms))
+    if nav_lines:
+        sections.append("[NAVIGATION]\n" + _fit(nav_lines, nav_budget))
+    if footer_block:
+        sections.append(footer_block)
+
+    return "\n\n".join(sections)[:max_chars], scope_map
+
+
 @dataclass
 class ObservedState:
     """Structured snapshot + lossless interactive control inventory."""
@@ -508,6 +811,7 @@ class ObservedState:
     controls: list[dict[str, Any]]
     rendered_text: str = ""
     dialog_events: list[dict[str, Any]] = field(default_factory=list)
+    scope_context_by_ref: dict[str, dict[str, str]] = field(default_factory=dict)
     input_values: dict[str, str] = field(default_factory=dict)
     validation_messages: dict[str, str] = field(default_factory=dict)
     loading_active: bool = False
@@ -523,12 +827,41 @@ class ObservedState:
     page_title: str = ""
 
 
+_ACTIVE_TRANSITION_PHRASE_RE = re.compile(
+    r"\b(?:loading(?:\.\.\.)?|please\s+wait|wait\s+for\s+it|processing(?:\.\.\.)?|"
+    r"saving(?:\.\.\.)?|submitting(?:\.\.\.)?|fetching(?:\.\.\.)?)\b",
+    re.I,
+)
+_ARIA_BUSY_OR_PROGRESS_RE = re.compile(r"\b(?:progressbar|aria-busy=\"?true\"?|\[busy\])\b", re.I)
+
+
+def has_active_transition_signals(snapshot: str, clicked_target_name: str = "") -> bool:
+    """Detect generic async UI transition signals in an ARIA snapshot."""
+    if not snapshot:
+        return False
+    if _ARIA_BUSY_OR_PROGRESS_RE.search(snapshot):
+        return True
+    if _ACTIVE_TRANSITION_PHRASE_RE.search(snapshot):
+        return True
+    if clicked_target_name:
+        escaped = re.escape(clicked_target_name.strip())
+        if escaped and re.search(rf'"{escaped}"[^\n]*\[disabled\]', snapshot, re.I):
+            return True
+    return False
+
+
+def _normalize_snapshot_for_stability(snapshot: str) -> str:
+    """Normalize dynamic ref/cursor tokens so consecutive settled snapshots compare equal."""
+    return re.sub(r"\s*\[(?:ref|cursor|box)=[^\]]+\]", "", snapshot or "").strip()
+
+
 class LosslessPerception:
     """Wraps Playwright MCP observation without consuming the agent's action budget."""
 
     def __init__(self, mcp: Any, start_url: str) -> None:
         self.mcp = mcp
         self.start_url = start_url
+        self.total_settle_polls: int = 0
         self._last_transient_events: list[dict[str, str]] = []
         self._last_network_busy: bool = False
         self._last_pending_requests: int = 0
@@ -536,6 +869,66 @@ class LosslessPerception:
         self._last_select_options: dict[str, Any] = {}
         self._last_control_states: list[dict[str, Any]] = []
         self._last_portal_containers: list[dict[str, Any]] = []
+
+    async def settle_post_action_snapshot(
+        self,
+        initial_state: ObservedState,
+        fallback_url: str,
+        *,
+        clicked_target_name: str = "",
+        max_wait_s: float = 6.0,
+        poll_interval_s: float = 0.45,
+        include_rendered: bool = True,
+    ) -> tuple[ObservedState, int]:
+        """Poll browser_snapshot only when active transition/loading signals are present until stable (capped at max_wait_s).
+
+        Returns immediately with 0 polls on already-settled pages so fast sites incur zero extra latency.
+        """
+        needs_settle = has_active_transition_signals(initial_state.snapshot, clicked_target_name)
+        if not needs_settle:
+            return initial_state, 0
+
+        t0 = asyncio.get_running_loop().time()
+        polls = 0
+        prev_norm = _normalize_snapshot_for_stability(initial_state.snapshot)
+        stable_consecutive = 0
+        latest_snap = initial_state.snapshot
+
+        while (asyncio.get_running_loop().time() - t0) < max_wait_s:
+            await asyncio.sleep(poll_interval_s)
+            polls += 1
+            self.total_settle_polls += 1
+            try:
+                raw_snap = str(
+                    await asyncio.wait_for(self.mcp.call_tool("browser_snapshot", {}), timeout=5.0)
+                )
+            except Exception:
+                break
+            latest_snap = raw_snap
+            cur_norm = _normalize_snapshot_for_stability(raw_snap)
+            still_transitioning = has_active_transition_signals(raw_snap, clicked_target_name)
+            if not still_transitioning:
+                if cur_norm == prev_norm:
+                    stable_consecutive += 1
+                    if stable_consecutive >= 1:
+                        break
+                else:
+                    stable_consecutive = 0
+            else:
+                stable_consecutive = 0
+            prev_norm = cur_norm
+
+        if polls == 0:
+            return initial_state, 0
+
+        settled_state = await self.observe(fallback_url, include_rendered=include_rendered)
+        if not settled_state.snapshot and latest_snap:
+            settled_state.snapshot = latest_snap
+        settled_state.observed_wait_ms = max(
+            int(getattr(settled_state, "observed_wait_ms", 0) or 0),
+            int((asyncio.get_running_loop().time() - t0) * 1000),
+        )
+        return settled_state, polls
 
     async def settle(self, max_settle_checks: int = 2, backoff_s: float = 0.25) -> int:
         """Bounded hydration settle that never deducts from max_actions; returns elapsed ms."""
@@ -1779,7 +2172,18 @@ class LosslessPerception:
                 await asyncio.sleep(0.2)
                 after_state = await self.observe(current_url, include_rendered=True)
 
-        # Deterministic async settle: wait up to 18s when a spinner OR in-flight fetch/XHR is active
+        # Dynamic DOM settle & loading-state respect: poll when ARIA transition/loading signals are active (zero latency when already settled)
+        if action in ("click", "type", "press_key", "select", "handle_dialog") and not mock_mode:
+            after_state, _ = await self.settle_post_action_snapshot(
+                after_state,
+                current_url,
+                clicked_target_name=str(target.get("name") or "") if action == "click" else "",
+                max_wait_s=6.0,
+                poll_interval_s=0.45,
+                include_rendered=True,
+            )
+
+        # Extended async settle if SPA spinner or in-flight fetch/XHR still active past initial 6s poll
         if (
             action in ("click", "type", "press_key", "select", "handle_dialog")
             and (after_state.loading_active or after_state.network_busy)
@@ -1903,6 +2307,14 @@ class LosslessPerception:
 
         await asyncio.sleep(0.25)
         after_state = await self.observe(current_url, include_rendered=True)
+        if not _is_mock_mcp(self.mcp):
+            after_state, _ = await self.settle_post_action_snapshot(
+                after_state,
+                current_url,
+                max_wait_s=6.0,
+                poll_interval_s=0.45,
+                include_rendered=True,
+            )
         if (after_state.loading_active or after_state.network_busy) and not _is_mock_mcp(self.mcp):
             wait_t0 = asyncio.get_running_loop().time()
             waited_s = 0.0

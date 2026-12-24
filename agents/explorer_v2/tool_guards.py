@@ -29,12 +29,47 @@ class GuardDecision:
 class ToolGuards:
     """Evaluates disabled-target, navigation/protocol, and normalized repeat-cycle invariants."""
 
-    def __init__(self, start_origin: str) -> None:
+    def __init__(self, start_origin: str, *, goal: str = "") -> None:
         self.start_origin = start_origin
+        self.goal = goal or ""
         self._attempt_counts: dict[tuple[str, ...], int] = {}
         self._state_action_counts: dict[tuple[str, ...], int] = {}
+        self._zero_delta_counts: dict[tuple[str, str, str], int] = {}
         self._wait_seconds_by_state: dict[tuple[str, str], float] = {}
         self._scroll_counts_by_state: dict[tuple[str, str, str], int] = {}
+
+    def record_action_delta(
+        self,
+        action: str,
+        target: dict[str, Any] | None,
+        current_url: str,
+        *,
+        delta_non_empty: bool,
+    ) -> GuardDecision:
+        """2-strike mechanical circuit breaker ONLY when the exact same (normalized_url, ref, action_type) produces ZERO DOM/URL delta."""
+        tgt = target or {}
+        ref = str(tgt.get("ref") or tgt.get("name") or "").strip()
+        if not ref:
+            return GuardDecision(allowed=True, code="OK", message="")
+        norm_u = self.normalize_url(current_url)
+        key = (norm_u, ref, str(action or "").lower())
+        if delta_non_empty:
+            self._zero_delta_counts.pop(key, None)
+            sem_id = build_semantic_target_identity(action, tgt)
+            self._attempt_counts.pop((norm_u, *sem_id), None)
+            return GuardDecision(allowed=True, code="OK", message="")
+        cnt = self._zero_delta_counts.get(key, 0) + 1
+        self._zero_delta_counts[key] = cnt
+        if cnt >= 2:
+            return GuardDecision(
+                allowed=False,
+                code="ZERO_DELTA_CIRCUIT_BREAKER",
+                message=(
+                    f"Circuit breaker: '{action}' on ref '{ref}' at '{norm_u}' produced zero DOM/URL delta "
+                    f"{cnt} consecutive times. Choose a different control or finish if goal requirements are already met."
+                ),
+            )
+        return GuardDecision(allowed=True, code="OK", message="")
 
     @staticmethod
     def normalize_url(url: str) -> str:
@@ -58,6 +93,7 @@ class ToolGuards:
         key_name: str = "",
         state_fingerprint: str = "",
         record_attempt: bool = True,
+        action_intent: str = "",
     ) -> GuardDecision:
         """Evaluate all pre-execution guards before dispatching any MCP browser action."""
         tgt = target or {}
@@ -70,6 +106,19 @@ class ToolGuards:
                 message=(
                     f"Target {tgt.get('role', 'control')} '{tgt.get('name', '')}' is disabled; "
                     "choose an enabled control, use navigate_back, or report gap."
+                ),
+            )
+
+        # 1.5 Mechanical 2-strike zero-delta circuit breaker (allows valid in-place mutations with DOM delta)
+        norm_u_pre = self.normalize_url(current_url)
+        ref_pre = str(tgt.get("ref") or tgt.get("name") or "").strip()
+        if ref_pre and self._zero_delta_counts.get((norm_u_pre, ref_pre, str(action or "").lower()), 0) >= 2:
+            return GuardDecision(
+                allowed=False,
+                code="ZERO_DELTA_CIRCUIT_BREAKER",
+                message=(
+                    f"Circuit breaker: '{action}' on '{tgt.get('name', ref_pre)}' at '{norm_u_pre}' "
+                    "already produced zero DOM/URL delta twice; choose another control or finish."
                 ),
             )
 
@@ -171,14 +220,15 @@ class ToolGuards:
                     "repeat cycle blocked."
                 ),
             )
-        if effective_count == 2:
+        if effective_count == 2 and self._zero_delta_counts.get((norm_u_pre, ref_pre, str(action or "").lower()), 0) == 0:
             return GuardDecision(
                 allowed=False,
                 code="REPEAT_CYCLE_WARNING",
                 message=(
-                    f"Action '{action}' on '{tgt.get('name', '')}' at '{key[0]}' was already attempted and caused no new progress; "
-                    "check whether the goal's target state is ALREADY visible on the current page (and call action 'finish' with goal_achieved: true if so), "
-                    "or pick a different control / use navigate_back."
+                    f"Action '{action}' on '{tgt.get('name', '')}' at '{key[0]}' was ALREADY executed; "
+                    "check `last_action_delta` and `executed_actions`—if that sub-step already updated the page "
+                    "(e.g., badge/counter/state changed), advance immediately to the NEXT step/control, "
+                    "or if the goal's target state is ALREADY visible, call action 'finish' with goal_achieved: true."
                 ),
             )
         return GuardDecision(allowed=True, code="OK", message="")

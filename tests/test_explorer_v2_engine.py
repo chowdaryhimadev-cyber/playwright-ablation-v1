@@ -687,7 +687,7 @@ def test_observe_calls_snapshot_and_handles_dialog_before_evaluate():
 
 
 def test_system_prompt_includes_v2_operational_rules():
-    assert "Read state, not just labels" in SYSTEM_PROMPT
-    assert "clipped/styled checkboxes" in SYSTEM_PROMPT
-    assert "recent_tool_errors" in SYSTEM_PROMPT
-    assert 'action: "scroll"' in SYSTEM_PROMPT
+    assert "PAGE_STATE.last_change" in SYSTEM_PROMPT
+    assert "[DIALOG / MODAL]" in SYSTEM_PROMPT
+    assert "(CURRENT PAGE)" in SYSTEM_PROMPT
+    assert "all_requirements_met" in SYSTEM_PROMPT

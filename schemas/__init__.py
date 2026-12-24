@@ -267,6 +267,8 @@ class WorkflowActionObservation(BaseModel):
 
     portal_containers: List[Dict[str, Any]] = Field(default_factory=list)
 
+    scope_context: Optional[Dict[str, Any]] = None
+
 
 
 

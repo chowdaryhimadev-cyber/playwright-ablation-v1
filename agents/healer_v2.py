@@ -1,5 +1,6 @@
 import json
 import asyncio
+import re
 import subprocess
 from pathlib import Path
 from pydantic import BaseModel
@@ -188,6 +189,24 @@ Return ONLY valid JSON:
             log.error("healer_parse_failed", error=str(e))
             return None
 
+    @staticmethod
+    def _parse_llm_json(response: object) -> dict:
+        """Parse LLM JSON safely, sanitizing invalid backslash escapes (e.g. \\/, \\d, \\s in regexes) on retry."""
+        raw = str(response or "").strip()
+        if "```" in raw:
+            parts = raw.split("```")
+            if len(parts) >= 2:
+                raw = parts[1]
+                if raw.startswith("json"):
+                    raw = raw[4:]
+                raw = raw.strip()
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            sanitized = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", raw)
+            data = json.loads(sanitized)
+        return data if isinstance(data, dict) else {}
+
     async def propose_pom_patch(
         self,
         *,
@@ -230,15 +249,7 @@ Return ONLY valid JSON:
 
         response = await asyncio.get_running_loop().run_in_executor(None, call_llm, prompt)
         try:
-            raw = str(response or "").strip()
-            if "```" in raw:
-                parts = raw.split("```")
-                if len(parts) >= 2:
-                    raw = parts[1]
-                    if raw.startswith("json"):
-                        raw = raw[4:]
-                    raw = raw.strip()
-            data = json.loads(raw)
+            data = self._parse_llm_json(response)
             fixed_pom = str(data.get("fixed_pom") or "").strip()
             raw_spec = data.get("fixed_spec")
             fixed_spec = str(raw_spec).strip() if isinstance(raw_spec, str) and raw_spec.strip() else ""
@@ -299,15 +310,7 @@ Return ONLY valid JSON:
 
         response = await asyncio.get_running_loop().run_in_executor(None, call_llm, prompt)
         try:
-            raw = str(response or "").strip()
-            if "```" in raw:
-                parts = raw.split("```")
-                if len(parts) >= 2:
-                    raw = parts[1]
-                    if raw.startswith("json"):
-                        raw = raw[4:]
-                    raw = raw.strip()
-            data = json.loads(raw)
+            data = self._parse_llm_json(response)
             fixed_spec = str(data.get("fixed_spec") or "").strip()
             raw_pom = data.get("fixed_pom")
             fixed_pom = str(raw_pom).strip() if isinstance(raw_pom, str) and raw_pom.strip() else ""

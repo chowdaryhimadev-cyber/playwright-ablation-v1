@@ -22,6 +22,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
+from urllib.parse import urlparse
 from uuid import uuid4
 from dotenv import load_dotenv
 load_dotenv()
@@ -65,6 +66,24 @@ from utils.naming import (
 )
 from engine.run_workspace import RunWorkspace, artifact_path, workspace_scoped, subprocess_environment, current_workspace
 log = StructuredLogger("Orchestrator_v5")
+
+
+def _normalize_deferred_url(url: str | None) -> str:
+    """Normalize URLs for deferred-workflow equality (strip # fragment, normalize case & trailing slash)."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    netloc = (parsed.netloc or "").lower()
+    path = (parsed.path or "").rstrip("/")
+    query = parsed.query or ""
+    if scheme and netloc:
+        base = f"{scheme}://{netloc}{path}"
+        return f"{base}?{query}" if query else base
+    return raw.split("#", 1)[0].rstrip("/")
+
+
 TIMEOUT_EXPLORER = 600   # per module; bounded long workflows plus observation/recovery
 TIMEOUT_SURGEON  = 90    # per module
 TIMEOUT_AUDITOR  = 600   # full suite batch
@@ -485,7 +504,7 @@ class PipelineOrchestratorV5:
             except ValidationError:
                 return report_gap("INVALID_CACHE_MAPPING_CONFIDENCE")
             deferred = scenario.get("exploration_mode") == "deferred_workflow"
-            if deferred and (not self.workflow or scenario.get("module") != self.base_url
+            if deferred and (not self.workflow or _normalize_deferred_url(scenario.get("module")) != _normalize_deferred_url(self.base_url)
                     or scenario.get("deferred_obligations") != [self.workflow]
                     or len(scenarios) != 1):
                 return report_gap("INVALID_DEFERRED_WORKFLOW")
@@ -1601,8 +1620,10 @@ class PipelineOrchestratorV5:
             except Exception:
                 pass
 
-        orig_spec = spec_p.read_text(encoding="utf-8")
-        orig_pom = pom_p.read_text(encoding="utf-8")
+        orig_spec_bytes = spec_p.read_bytes()
+        orig_pom_bytes = pom_p.read_bytes()
+        orig_spec = orig_spec_bytes.decode("utf-8")
+        orig_pom = orig_pom_bytes.decode("utf-8")
         survived_list = list(ab_res.get("survived_mutations") or [])
         if not survived_list:
             survived_list = [
@@ -1667,8 +1688,8 @@ class PipelineOrchestratorV5:
             log.warning("ablation_tighten_retest_error", check_id=check_id, error=str(exc))
 
         if not (retest_res and retest_res.passed and not retest_res.runner_error):
-            spec_p.write_text(orig_spec, encoding="utf-8")
-            pom_p.write_text(orig_pom, encoding="utf-8")
+            spec_p.write_bytes(orig_spec_bytes)
+            pom_p.write_bytes(orig_pom_bytes)
             tighten_meta["ablation_tighten_status"] = "rolled_back"
             tel.update(tighten_meta)
             ab_res["ablation_tightener"] = dict(tighten_meta)
@@ -1729,9 +1750,9 @@ class PipelineOrchestratorV5:
             log.info("ablation_tighten_improved", check_id=check_id, survived_before=survived_before, survived_after=survived_after)
             return new_ab, retest_res
 
-        # Did not strictly reduce SURVIVED (or introduced infra error) -> roll back cleanly
-        spec_p.write_text(orig_spec, encoding="utf-8")
-        pom_p.write_text(orig_pom, encoding="utf-8")
+        # Did not strictly reduce SURVIVED (or introduced infra error) -> roll back cleanly (byte-exact)
+        spec_p.write_bytes(orig_spec_bytes)
+        pom_p.write_bytes(orig_pom_bytes)
         tighten_meta["ablation_tighten_status"] = "rolled_back"
         tighten_meta["survived_after"] = survived_before
         tel.update(tighten_meta)
@@ -2047,8 +2068,10 @@ class PipelineOrchestratorV5:
                                 elif pom_f and Path(pom_f).exists() and Path(spec).exists():
                                     pom_path = Path(pom_f)
                                     spec_path = Path(spec)
-                                    orig_pom_text = pom_path.read_text(encoding="utf-8")
-                                    orig_spec_text = spec_path.read_text(encoding="utf-8")
+                                    orig_pom_bytes = pom_path.read_bytes()
+                                    orig_spec_bytes = spec_path.read_bytes()
+                                    orig_pom_text = orig_pom_bytes.decode("utf-8")
+                                    orig_spec_text = orig_spec_bytes.decode("utf-8")
                                     prev_rejection = ""
                                     last_status = "exhausted"
                                     last_reason = "ActiveHealer exhausted 2 repair attempts"
@@ -2135,9 +2158,9 @@ class PipelineOrchestratorV5:
                                             log.info("active_healer_repair_verified", check_id=check_id, attempt=attempt_idx + 1)
                                             break
                                         else:
-                                            pom_path.write_text(orig_pom_text, encoding="utf-8")
+                                            pom_path.write_bytes(orig_pom_bytes)
                                             if cand_spec != orig_spec_text:
-                                                spec_path.write_text(orig_spec_text, encoding="utf-8")
+                                                spec_path.write_bytes(orig_spec_bytes)
                                             last_status = "exhausted"
                                             last_reason = str(getattr(retest_res, "runner_error", "") or "Retest failed after ActiveHealer patch")
                                             prev_rejection = f"Retest failed: {last_reason}"

@@ -1070,38 +1070,47 @@ def generate_single_action_mutants(
         from schemas.test_plan_ir import ActionRole
 
         step_counter = 0
+        business_entries: list[tuple[int, int, int, Any, Any]] = []
+        nav_entries: list[tuple[int, int, int, Any, Any]] = []
         for m_idx, method in enumerate(loaded_plan.methods):
             for s_idx, step in enumerate(method.steps):
                 step_counter += 1
                 if step_counter <= setup_boundary_steps:
                     continue
-                if step.action_role in (ActionRole.LOGIN_SETUP, ActionRole.SCAFFOLDING, ActionRole.NAVIGATION):
+                if step.action_role in (ActionRole.LOGIN_SETUP, ActionRole.SCAFFOLDING):
                     continue
-                mutated_plan = loaded_plan.model_copy(deep=True)
-                mutated_plan.methods[m_idx].steps[s_idx].ablated = True
-                abl_pom = _emit_ablated_pom_from_ir(mutated_plan)
-                if STEP_K_MARKER not in abl_pom:
-                    abl_pom = re.sub(
-                        r"([ \t]*)(//\s*\[ABLATED\][^\n]*)",
-                        rf"\1console.log('{STEP_K_MARKER}'); \2",
-                        abl_pom,
-                        count=1,
-                    )
-                mutants.append(
-                    {
-                        "mutation_id": f"M{len(mutants) + 1}",
-                        "step_index": step_counter,
-                        "action_kind": step.kind.value,
-                        "target_property": step.target_property or "page",
-                        "action_role": step.action_role.value,
-                        "line_number": step_counter,
-                        "ablated_pom": abl_pom,
-                        "ablated_spec": spec_code,
-                        "ablated_line": f"{method.method_name}: {step.kind.value}({step.target_property or 'page'})",
-                    }
+                if step.action_role == ActionRole.NAVIGATION:
+                    nav_entries.append((step_counter, m_idx, s_idx, method, step))
+                else:
+                    business_entries.append((step_counter, m_idx, s_idx, method, step))
+
+        selected_entries = business_entries or nav_entries
+        for step_pos, m_idx, s_idx, method, step in selected_entries:
+            mutated_plan = loaded_plan.model_copy(deep=True)
+            mutated_plan.methods[m_idx].steps[s_idx].ablated = True
+            abl_pom = _emit_ablated_pom_from_ir(mutated_plan)
+            if STEP_K_MARKER not in abl_pom:
+                abl_pom = re.sub(
+                    r"([ \t]*)(//\s*\[ABLATED\][^\n]*)",
+                    rf"\1console.log('{STEP_K_MARKER}'); \2",
+                    abl_pom,
+                    count=1,
                 )
-                if max_mutations is not None and len(mutants) >= max_mutations:
-                    return mutants
+            mutants.append(
+                {
+                    "mutation_id": f"M{len(mutants) + 1}",
+                    "step_index": step_pos,
+                    "action_kind": step.kind.value,
+                    "target_property": step.target_property or "page",
+                    "action_role": step.action_role.value,
+                    "line_number": step_pos,
+                    "ablated_pom": abl_pom,
+                    "ablated_spec": spec_code,
+                    "ablated_line": f"{method.method_name}: {step.kind.value}({step.target_property or 'page'})",
+                }
+            )
+            if max_mutations is not None and len(mutants) >= max_mutations:
+                return mutants
         return mutants
 
     # Fallback: comment out one action line at a time in POM (or spec_code) past auth boundary
@@ -1130,9 +1139,19 @@ def generate_single_action_mutants(
             else:
                 prefix_end = _find_login_prefix_end([txt for _, txt in exec_action_indices])
 
-            for step_pos, (line_idx, orig) in enumerate(exec_action_indices[prefix_end:], start=prefix_end + 1):
-                if not _is_business_mutation_statement(orig):
-                    continue
+            post_prefix_actions = list(enumerate(exec_action_indices[prefix_end:], start=prefix_end + 1))
+            business_candidates = [
+                (step_pos, line_idx, orig, "business_mutation")
+                for step_pos, (line_idx, orig) in post_prefix_actions
+                if _is_business_mutation_statement(orig)
+            ]
+            # Fallback for read-only navigation workflows: if zero business-mutation statements exist,
+            # ablate the workflow's interactive navigation/link clicks instead of failing with 0 mutants.
+            selected_candidates = business_candidates or [
+                (step_pos, line_idx, orig, "navigation_fallback")
+                for step_pos, (line_idx, orig) in post_prefix_actions
+            ]
+            for step_pos, line_idx, orig, action_role in selected_candidates:
                 m_act = _ACTION_CALL_RE.match(orig)
                 new_lines = list(lines)
                 indent = orig[: len(orig) - len(orig.lstrip())]
@@ -1144,7 +1163,7 @@ def generate_single_action_mutants(
                         "step_index": step_pos,
                         "action_kind": (m_act.group("method") if m_act else "action"),
                         "target_property": (m_act.group("prop") or m_act.group("page") or "page") if m_act else "page",
-                        "action_role": "business_mutation",
+                        "action_role": action_role,
                         "line_number": line_idx + 1,
                         "ablated_pom": mutated_pom,
                         "ablated_spec": spec_code,

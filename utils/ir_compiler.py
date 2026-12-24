@@ -1285,6 +1285,9 @@ def _extract_live_region_texts(snapshot_yaml: str, transient_mutations: list | N
         if not isinstance(mut, dict):
             continue
         r_raw = str(mut.get("role") or "").strip().lower()
+        # Never emit whole-modal/form container text dumps as a single toContainText assertion
+        if r_raw in ("dialog", "alertdialog", "form"):
+            continue
         aria_live = str(mut.get("aria_live") or "").strip().lower()
         is_live = bool(mut.get("is_live_region")) or r_raw in ("status", "alert") or aria_live in ("polite", "assertive")
         if not is_live:
@@ -1292,6 +1295,8 @@ def _extract_live_region_texts(snapshot_yaml: str, transient_mutations: list | N
         r = r_raw or "status"
         kind = str(mut.get("kind") or "added").strip().lower()
         txt = str(mut.get("text") or "").strip()
+        if len(txt) > 80 or len(txt.split()) >= 10:
+            continue
         if kind in ("added", "text_change", "") and txt and (r, txt) not in seen:
             seen.add((r, txt))
             out.append((r, txt))
@@ -2497,7 +2502,13 @@ def compile_trace_to_test_plan_ir(
                         for c in causal_candidates
                     )
                 )
-                if _has_post_action_delta:
+                _url_path_changed = any(
+                    urlparse(str(a.get("before_url") or "")).path.rstrip("/")
+                    != urlparse(str(a.get("after_url") or "")).path.rstrip("/")
+                    for a in actions
+                    if isinstance(a, dict) and a.get("before_url") and a.get("after_url")
+                )
+                if _has_post_action_delta and not _url_path_changed:
                     unique_matched = [
                         (node, label_data)
                         for node, label_data in unique_matched
@@ -2691,7 +2702,13 @@ def compile_trace_to_test_plan_ir(
 
             if not verified_phrase_added:
 
-                quoted_matches = re.findall(r"['\"]([^'\"]{2,})['\"]", target_scope)
+                quoted_matches = [
+                    (m.group(1) or m.group(2) or "").strip()
+                    for m in re.finditer(
+                        r"""(?<![A-Za-z0-9])(?:"([^"\n]{2,80})"|'((?:[^'\n]|(?<=[A-Za-z])'(?=[A-Za-z])){2,80})'(?![A-Za-z0-9]))""",
+                        target_scope,
+                    )
+                ]
 
                 grounded_target = None
 
@@ -2794,6 +2811,86 @@ def compile_trace_to_test_plan_ir(
 
 
 
+        # Shared Compiler/Verdict value-verification alignment:
+        # When an outcome requires value proof (e.g. price_or_amount or quantity) and no value-checking
+        # matcher has been emitted for it yet, bind a resilient format-regex TO_CONTAIN_TEXT assertion to
+        # the matching observed data node instead of leaving only bare visibility checks.
+        try:
+            from utils.assertion_policy import required_value_dimensions
+            _val_dims_needed = required_value_dimensions(
+                f"{test_title or ''} " + " ".join(
+                    str(o.get("requested") or o.get("description") or "")
+                    for o in (workflow_outcomes or [])
+                    if isinstance(o, dict)
+                )
+            )
+            _value_kinds = {
+                AssertionKind.TO_HAVE_TEXT,
+                AssertionKind.TO_CONTAIN_TEXT,
+                AssertionKind.TO_HAVE_VALUE,
+            }
+            _primary_oid = (
+                (workflow_outcomes[0].get("outcome_id") or workflow_outcomes[0].get("id") or "O1")
+                if workflow_outcomes and isinstance(workflow_outcomes[0], dict)
+                else "O1"
+            )
+            _has_o1_value_assert = any(
+                c.assertion
+                and c.assertion.obligation_id == _primary_oid
+                and c.assertion.kind in _value_kinds
+                for c in spec_flow
+            )
+            if "price_or_amount" in _val_dims_needed and not _has_o1_value_assert:
+                _CURRENCY_VAL_RE = re.compile(r"(?:[$€£¥₹]|USD|EUR|GBP)\s*\d[\d,]*(?:\.\d{1,2})?")
+                _cand_nodes = sorted(
+                    observed_nodes_map.values(),
+                    key=lambda n: (0 if n.in_causal_delta else 1, 0 if n.landmark_role not in ("navigation", "banner", "contentinfo") else 1),
+                )
+                for _vn in _cand_nodes:
+                    _vtxt = (_vn.exact_text or _vn.name or "").strip()
+                    if (
+                        _vtxt
+                        and len(_vtxt) <= 40
+                        and _vn.landmark_role not in ("navigation", "banner", "contentinfo")
+                        and _CURRENCY_VAL_RE.search(_vtxt)
+                    ):
+                        _vp_name = _alloc_unique_prop_name("text", f"amount {_vtxt}", idx)
+                        _v_container = (
+                            ContainerScopeIR(role=_vn.landmark_role, match_mode=MatchMode.NONE)
+                            if _vn.landmark_role in ("main", "dialog", "region")
+                            else None
+                        )
+                        _v_loc = LocatorChainIR(
+                            property_name=_vp_name,
+                            match_mode=MatchMode.REGEX,
+                            value=r"(?:[$€£¥₹]|USD|EUR|GBP)\s*\d[\d,]*(?:\.\d{1,2})?",
+                            regex_flags="i",
+                            container=_v_container,
+                            nth_index=0,
+                        )
+                        locators.append(_v_loc)
+                        loc_lookup[_vp_name] = _v_loc
+                        idx += 1
+                        spec_flow.append(
+                            SpecCallIR(
+                                step_type="assertion",
+                                assertion=AssertionIR(
+                                    obligation_id=_primary_oid,
+                                    provenance=ProvenanceTag.EXPLICIT_INTENT,
+                                    description=f"Verify displayed currency/amount value matches format ({_vtxt})",
+                                    kind=AssertionKind.TO_CONTAIN_TEXT,
+                                    target_property=_vp_name,
+                                    expected_regex_pattern=r"(?:[$€£¥₹]|USD|EUR|GBP)\s*\d[\d,]*(?:\.\d{1,2})?",
+                                    expected_regex_flags="i",
+                                    observed_node_id=_vn.node_id,
+                                ),
+                            )
+                        )
+                        assertion_added = True
+                        break
+        except Exception:
+            pass
+
         # Dynamic Unique Payload Persistence Readback (Issue 6 CRUD Invariant)
         # Suppress readback on auth/login forms (username/password inputs are cleared/navigated away)
         if not _is_auth_trace:
@@ -2821,7 +2918,10 @@ def compile_trace_to_test_plan_ir(
                             target_property=act_step.target_property,
                             was_created_earlier=was_created_earlier,
                         )
-                        _t_loc_val = loc_lookup.get(act_step.target_property)
+                        _t_loc_val = loc_lookup.get(act_step.target_property) or next(
+                            (l for l in locators if l.property_name == act_step.target_property),
+                            None,
+                        )
                         _t_name_low = ((_t_loc_val.value if _t_loc_val else "") or "").strip().lower()
                         _cs_retained = False
                         _cs_cleared = False
@@ -2855,31 +2955,42 @@ def compile_trace_to_test_plan_ir(
                                 if not _t_name_low or _ra_tgt_n == _t_name_low:
                                     _submitted_via_enter = True
                                     break
+                        _editable_roles = ("textbox", "searchbox", "combobox", "spinbutton")
                         if _cs_retained:
                             input_retains_val = True
-                        elif _cs_cleared:
+                        elif _cs_cleared or (isinstance(_last_a_cs, list) and len(_last_a_cs) > 0):
+                            # Final DOM control_states were captured and this input is no longer mounted or no longer retains val
+                            # (e.g. a modal closed or form reset after Submit) -> never emit toHaveValue().
                             input_retains_val = False
-                        elif _submitted_via_enter:
+                        elif final_snap_lower:
+                            # Fail-closed when after_control_states is absent: only treat input as retaining val
+                            # if an actual editable control line in the final settled snapshot matches both the
+                            # control label (when known) and the value (never infer from table headers/cells).
                             input_retains_val = any(
-                                val_low in ln and any(r in ln for r in ("textbox", "searchbox", "combobox", "spinbutton"))
+                                any(r in ln for r in _editable_roles)
+                                and (not _t_name_low or _t_name_low in ln)
+                                and val_low in ln
                                 for ln in final_snap_lower.splitlines()
-                            ) if final_snap_lower else False
+                            )
                         else:
-                            input_retains_val = True
+                            # Never assume input retention when neither after_control_states nor final_snapshot is present.
+                            input_retains_val = False
                         _final_rn = compact_trace.get("final_role_names") if isinstance(compact_trace, dict) else None
-                        _input_visible_in_final = True
-                        if _final_rn:
+                        _input_visible_in_final = False
+                        if _cs_retained:
+                            _input_visible_in_final = True
+                        elif _final_rn and _t_name_low:
                             _input_visible_in_final = any(
                                 isinstance(rn, (list, tuple))
                                 and len(rn) >= 2
-                                and str(rn[0] or "").lower() in ("textbox", "searchbox", "combobox", "spinbutton")
-                                and (not _t_name_low or _t_name_low == str(rn[1] or "").strip().lower())
+                                and str(rn[0] or "").lower() in _editable_roles
+                                and _t_name_low == str(rn[1] or "").strip().lower()
                                 for rn in _final_rn
                             )
-                        elif final_snap_lower:
+                        elif final_snap_lower and _t_name_low:
                             _input_visible_in_final = any(
-                                any(r in ln for r in ("textbox", "searchbox", "combobox", "spinbutton"))
-                                and (not _t_name_low or _t_name_low in ln)
+                                any(r in ln for r in _editable_roles)
+                                and _t_name_low in ln
                                 for ln in final_snap_lower.splitlines()
                             )
                         if use_value_check and in_final and input_retains_val and _input_visible_in_final:
@@ -3307,12 +3418,33 @@ def compile_trace_to_test_plan_ir(
         if c.assertion and c.assertion.kind in (AssertionKind.NOT_TO_BE_VISIBLE, AssertionKind.TO_BE_HIDDEN, AssertionKind.NOT_TO_CONTAIN_TEXT)
     }
     _neg_total_emitted = 0
+    _goal_requests_removal = bool(
+        re.search(
+            r"\b(?:not\s+(?:visible|shown|present|displayed|listed)|disappear|removed?|deleted?|hidden|no\s+longer|empty|cleared?|filter(?:ed)?)\b",
+            f"{test_title or ''} " + " ".join(
+                str(o.get("requested") or o.get("description") or "")
+                for o in (workflow_outcomes or [])
+                if isinstance(o, dict)
+            ),
+            re.I,
+        )
+    )
     for _r_idx, _raw_act in enumerate(actions):
         if _neg_total_emitted >= 6 or not isinstance(_raw_act, dict):
             break
         _ra_obj = _raw_act.get("action")
         _ra_kind = (_ra_obj.get("action") if isinstance(_ra_obj, dict) else str(_ra_obj or "")).strip().lower()
         if _ra_kind not in ("fill", "type", "select", "select_option", "click", "check", "press", "press_key"):
+            continue
+        _ra_b_url = str(_raw_act.get("before_url") or "")
+        _ra_a_url = str(_raw_act.get("after_url") or "")
+        if (
+            _ra_b_url
+            and _ra_a_url
+            and urlparse(_ra_b_url).path.rstrip("/") != urlparse(_ra_a_url).path.rstrip("/")
+            and not _goal_requests_removal
+        ):
+            # Suppress noisy cross-URL .not.toBeVisible() assertions for previous-page items
             continue
         _b_sn = str(_raw_act.get("before_snapshot") or (snaps_list[_r_idx] if _r_idx < len(snaps_list) else "") or "")
         _a_sn = str(_raw_act.get("after_snapshot") or (snaps_list[_r_idx + 1] if (_r_idx + 1) < len(snaps_list) else "") or "")
@@ -4897,6 +5029,65 @@ def compile_trace_to_test_plan_ir(
                                     expected_value=_ltxt,
                                     category=CheckpointCategory.STATE_TRANSITION,
                                     evidence=f"Live-region delta {_ltxt!r} overwritten/cleared before test end",
+                                ),
+                            ),
+                        ))
+                        _has_overwritten_intermediate = True
+                        break
+
+                # 0c2. Transient intermediate goal-literal checkpoint overwritten before final snapshot
+                _b_snap_low = (_b_snap or "").lower()
+                _a_snap_low = (_a_snap or "").lower()
+                _goal_src = f"{test_title or ''} {str(compact_trace.get('intent') or compact_trace.get('workflow') or '')}"
+                _quoted_goal_lits = [
+                    (m.group(1) or m.group(2) or "").strip()
+                    for m in re.finditer(
+                        r"""(?<![A-Za-z0-9])(?:"([^"\n]{2,80})"|'((?:[^'\n]|(?<=[A-Za-z])'(?=[A-Za-z])){2,80})'(?![A-Za-z0-9]))""",
+                        _goal_src,
+                    )
+                ]
+                for _qlit in dict.fromkeys(x for x in _quoted_goal_lits if x):
+                    _qlit_low = _qlit.lower()
+                    if (
+                        _qlit_low in _a_snap_low
+                        and _qlit_low not in _b_snap_low
+                        and final_snap_lower
+                        and _qlit_low not in final_snap_lower
+                        and _qlit_low not in action_labels
+                        and _qlit_low not in _GENERIC_CHROME_OUTCOME_LABELS
+                        and _is_valid_text_assertion_candidate(_qlit)
+                        and not is_volatile_assertion_text(_qlit)
+                    ):
+                        _mid_prop = _alloc_unique_prop_name("text", _qlit, idx)
+                        _mid_loc = LocatorChainIR(
+                            property_name=_mid_prop,
+                            match_mode=MatchMode.TEXT_EXACT,
+                            value=_qlit,
+                            nth_index=0,
+                        )
+                        locators.append(_mid_loc)
+                        loc_by_prop[_mid_prop] = _mid_loc
+                        idx += 1
+                        _step_wait_ms = int(_raw_act.get("observed_wait_ms") or 0)
+                        _mid_timeout_ms = 15000 if _step_wait_ms > 0 else None
+                        _interleaved_points.append((
+                            _step_end,
+                            AssertionIR(
+                                obligation_id="O1",
+                                provenance=ProvenanceTag.EXPLICIT_INTENT,
+                                description=f"Verify intermediate state {_qlit!r} is visible",
+                                kind=AssertionKind.TO_BE_VISIBLE,
+                                target_property=_mid_prop,
+                                timeout_ms=_mid_timeout_ms,
+                                checkpoint=AssertionCheckpoint(
+                                    step_id=f"step_{_r_idx + 1}",
+                                    requirement_id="O1",
+                                    expected_state=f"Verify {_qlit!r} is visible after step {_r_idx + 1}",
+                                    target_node_or_container=_mid_prop,
+                                    assertion_type=AssertionKind.TO_BE_VISIBLE,
+                                    expected_value=_qlit,
+                                    category=CheckpointCategory.WORKFLOW_OUTCOME,
+                                    evidence=f"Goal literal {_qlit!r} observed after step {_r_idx + 1} and overwritten before final snapshot",
                                 ),
                             ),
                         ))

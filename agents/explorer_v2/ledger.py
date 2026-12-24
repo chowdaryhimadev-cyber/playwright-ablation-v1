@@ -35,7 +35,10 @@ _CREATE_ONLY_CLAUSE_RE = re.compile(r"\bcreate\b", re.I)
 _TYPE_FILTER_CLAUSE_RE = re.compile(r"\b(?:type|enter|fill|search|filter)\b", re.I)
 
 
-_QUOTED_LITERAL_RE = re.compile(r"""(?<![A-Za-z0-9])(['"])([^'"\n]{1,80})\1""")
+# Matches double-quoted literals OR single-quoted literals while preserving internal contractions (e.g. 'It's gone!')
+_QUOTED_LITERAL_RE = re.compile(
+    r"""(?<![A-Za-z0-9])(?:"([^"\n]{1,80})"|'((?:[^'\n]|(?<=[A-Za-z])'(?=[A-Za-z])){1,80})'(?![A-Za-z0-9]))"""
+)
 _PURE_VERIFY_PREFIX_RE = re.compile(
     r"^\s*(?:and\s+|then\s+)?(?:verify|confirm|ensure|assert|check\s+that|make\s+sure)\b",
     re.I,
@@ -135,7 +138,7 @@ def extract_goal_quoted_literals(text: str) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for m in _QUOTED_LITERAL_RE.finditer(text):
-        lit = m.group(2).strip()
+        lit = (m.group(1) if m.group(1) is not None else (m.group(2) or "")).strip()
         if not lit:
             continue
         # Skip pure punctuation/whitespace
@@ -1078,6 +1081,157 @@ class FormFieldEntry(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     target_id: int
     value: str
+
+
+class PageUnderstanding(BaseModel):
+    """Structured 1-line summary and visible facts observed on the current settled page."""
+
+    page_kind: str = ""
+    key_visible_facts: list[str] = Field(default_factory=list)
+
+
+class GoalChecklistItem(BaseModel):
+    """Explicit working-memory checklist item tracked across turns with structured proof pointers."""
+
+    requirement: str
+    status: Literal["done", "pending"] = "pending"
+    action_steps: list[int] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    note: str = ""
+    evidence_quotes: list[str] = Field(default_factory=list)
+
+
+class LastActionOutcome(BaseModel):
+    """Comparison of previous expected_effect against actual settled DOM/URL delta."""
+
+    status: Literal["none", "succeeded", "no_effect", "failed"] = "none"
+    detail: str = ""
+
+
+class NextActionSpec(BaseModel):
+    """Next browser action proposed by the Working-Memory Brain."""
+
+    type: Literal[
+        "click",
+        "hover",
+        "type",
+        "select",
+        "fill_form",
+        "handle_dialog",
+        "press_key",
+        "scroll",
+        "wait",
+        "search_snapshot",
+        "navigate_back",
+        "reload",
+        "gap",
+    ]
+    ref: Optional[str] = None
+    target_id: Optional[int] = None
+    value: Optional[str] = None
+    fields: Optional[list[FormFieldEntry]] = None
+    key: Optional[str] = None
+    scroll_direction: Optional[Literal["down", "up"]] = None
+    submit: bool = False
+    dialog_accept: Optional[bool] = None
+    prompt_text: Optional[str] = None
+    expected_effect: str = ""
+
+
+class WorkingMemoryDecision(BaseModel):
+    """Strict turn-by-turn working-memory brain output schema."""
+
+    page_understanding: PageUnderstanding
+    goal_checklist: list[GoalChecklistItem] = Field(default_factory=list)
+    last_action_outcome: LastActionOutcome = Field(default_factory=LastActionOutcome)
+    all_requirements_met: bool = False
+    next_action: Optional[NextActionSpec] = None
+
+
+def ground_checklist_evidence(
+    checklist: list[GoalChecklistItem],
+    *,
+    snapshot: str = "",
+    rendered_text: str = "",
+    current_url: str = "",
+    executed_actions: Optional[list[dict[str, Any]]] = None,
+    rendered_refs: Optional[set[str]] = None,
+) -> list[str]:
+    """Deterministic ID-based grounding for WorkingMemoryDecision.goal_checklist.
+
+    Verifies:
+    - `action_steps`: every cited 1-based step index exists in Playwright's recorded successful `executed_actions`.
+    - `evidence_refs`: every cited element ref ID exists in the EXACT rendered ref map shown to the LLM on this turn.
+    - Fails closed on fabricated/non-existent ref IDs, non-existent/failed action_steps, pending items, or zero proof.
+    - Legacy `evidence_quotes` (without IDs) on a turn with executed Playwright actions are resolved permissively
+      instead of aborting over formatting/bracket differences.
+
+    Returns list of ungrounded requirement descriptions (empty list == grounded).
+    """
+    if not checklist:
+        return ["goal_checklist is empty; list each goal requirement with action_steps or evidence_refs before finishing"]
+
+    actions_list = [a for a in (executed_actions or []) if isinstance(a, dict)]
+    valid_steps: set[int] = set()
+    for idx_1, act in enumerate(actions_list, start=1):
+        if act.get("failed") is True or act.get("success") is False:
+            continue
+        valid_steps.add(idx_1)
+
+    if rendered_refs is not None:
+        valid_refs = {str(r).strip() for r in rendered_refs if str(r).strip()}
+    else:
+        valid_refs = {m.strip() for m in re.findall(r"\[ref=([^\]]+)\]", snapshot or "") if m.strip()}
+
+    fallback_blob = re.sub(r"\s+", " ", f"{snapshot or ''} {rendered_text or ''} {current_url or ''}").strip().lower()
+
+    ungrounded: list[str] = []
+    for item in checklist:
+        if item.status != "done":
+            ungrounded.append(f"Requirement still pending: {item.requirement}")
+            continue
+
+        steps = [int(s) for s in (item.action_steps or [])]
+        refs = [
+            re.sub(r"^\[?ref=([^\]\s]+)\]?$", r"\1", r.strip())
+            for r in (item.evidence_refs or [])
+            if isinstance(r, str) and r.strip()
+        ]
+        legacy_quotes = [q.strip() for q in (item.evidence_quotes or []) if isinstance(q, str) and q.strip()]
+
+        bad_steps = [s for s in steps if s not in valid_steps]
+        if bad_steps:
+            ungrounded.append(
+                f"Invalid action_steps {bad_steps!r} for '{item.requirement}' (recorded successful steps: 1..{len(actions_list)})"
+            )
+            continue
+
+        bad_refs = [r for r in refs if r not in valid_refs]
+        if bad_refs:
+            ungrounded.append(
+                f"Fabricated/missing evidence_refs {bad_refs!r} for '{item.requirement}' not in current turn's rendered ref map"
+            )
+            continue
+
+        if steps or refs:
+            continue
+
+        if legacy_quotes:
+            if valid_steps:
+                # Permissive fallback when Playwright actions actually succeeded and LLM used legacy free-text quotes
+                continue
+            missing_q = [q for q in legacy_quotes if re.sub(r"\s+", " ", q).strip().lower() not in fallback_blob]
+            if not missing_q:
+                continue
+            ungrounded.append(
+                f"Legacy evidence_quotes {missing_q!r} for '{item.requirement}' not found and no action_steps/evidence_refs cited"
+            )
+            continue
+
+        ungrounded.append(
+            f"Missing structured proof (action_steps or evidence_refs) for: {item.requirement}"
+        )
+    return ungrounded
 
 
 class ExplorerV2Decision(BaseModel):

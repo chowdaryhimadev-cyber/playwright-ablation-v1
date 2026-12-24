@@ -189,29 +189,9 @@ def inspect_outcome_assertion_coverage(
         # Rename-invariant semantic validation: never inspect Page Object property names.
         # Reject pure shape/count checks (toHaveCount / .length / .count()) and bare
         # visibility/URL checks; require an awaited value/state-verifying matcher.
-        _VALUE_CHECKING_MATCHERS = frozenset({
-            "toHaveText",
-            "toContainText",
-            "toHaveValue",
-            "toHaveValues",
-            "toHaveAttribute",
-            "toEqual",
-            "toStrictEqual",
-            "toBe",
-            "toBeCloseTo",
-            "toBeGreaterThan",
-            "toBeGreaterThanOrEqual",
-            "toBeLessThan",
-            "toBeLessThanOrEqual",
-            "toContain",
-            "toMatchObject",
-        })
+        _VALUE_CHECKING_MATCHERS = VALUE_CHECKING_MATCHERS
         requested_text = str(requested[identifier].get("requested", "")).lower()
-        dimensions = {
-            "identity": r"\b(identity|identities|name|names|record|records|user|users)\b|\b(?:same|correct|remaining)\s+(?:line\s+)?items?\b",
-            "quantity": r"\b(quantit(?:y|ies)|qty)\b",
-            "price_or_amount": r"\b(price|prices|cost|costs|amount|amounts|total|totals|line total)\b",
-        }
+        dimensions = VALUE_VERIFICATION_DIMENSIONS
         for dimension, request_pattern in dimensions.items():
             if not re.search(request_pattern, requested_text):
                 continue
@@ -237,6 +217,37 @@ def inspect_outcome_assertion_coverage(
                     "but its tagged assertions only prove presence/count or do not check that value"
                 )
     return {"passed": not errors and bool(requested), "errors": errors}
+
+
+VALUE_CHECKING_MATCHERS = frozenset({
+    "toHaveText",
+    "toContainText",
+    "toHaveValue",
+    "toHaveValues",
+    "toHaveAttribute",
+    "toEqual",
+    "toStrictEqual",
+    "toBe",
+    "toBeCloseTo",
+    "toBeGreaterThan",
+    "toBeGreaterThanOrEqual",
+    "toBeLessThan",
+    "toBeLessThanOrEqual",
+    "toContain",
+    "toMatchObject",
+})
+
+VALUE_VERIFICATION_DIMENSIONS: dict[str, str] = {
+    "identity": r"\b(identity|identities|name|names|record|records|user|users)\b|\b(?:same|correct|remaining)\s+(?:line\s+)?items?\b",
+    "quantity": r"\b(quantit(?:y|ies)|qty)\b",
+    "price_or_amount": r"\b(price|prices|cost|costs|amount|amounts|total|totals|line total)\b",
+}
+
+
+def required_value_dimensions(text: str) -> list[str]:
+    """Return the value-verification dimensions requested by an outcome/goal string (shared by Compiler & Verdict)."""
+    low = str(text or "").lower()
+    return [dim for dim, pat in VALUE_VERIFICATION_DIMENSIONS.items() if re.search(pat, low)]
 
 
 _GENERIC_CHROME_TARGETS = frozenset({

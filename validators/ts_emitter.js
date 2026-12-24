@@ -460,6 +460,9 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
             }
             return a.expected_var_name;
         }
+        if (a.expected_regex_pattern && a.expected_regex_pattern.trim()) {
+            return toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "i");
+        }
         const val = a.expected_value || "";
         if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val)) {
             return `process.env.TEST_EMAIL || ${JSON.stringify(val)}`;
@@ -564,6 +567,12 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                     break;
                 case "to_have_text": {
                     const prefix = a.negated ? "not." : "";
+                    const hasNonEmptyExpectation = Boolean(a.expected_var_name ||
+                        (a.expected_regex_pattern && a.expected_regex_pattern.trim()) ||
+                        (a.expected_value && a.expected_value.trim().length > 0));
+                    if (!a.negated && !hasNonEmptyExpectation) {
+                        throw new Error(`Refusing to emit empty toHaveText("") assertion on ${targetExpr}`);
+                    }
                     if (a.expected_regex_pattern && !a.expected_var_name) {
                         specLines.push(`await expect(${targetExpr}).${prefix}toHaveText(${toRegexLiteral(a.expected_regex_pattern, a.expected_regex_flags || "i")}${timeoutArg});`);
                     }
@@ -581,6 +590,12 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                     }
                     break;
                 case "to_contain_text": {
+                    const hasNonEmptyExpectation = Boolean(a.expected_var_name ||
+                        (a.expected_regex_pattern && a.expected_regex_pattern.trim()) ||
+                        (a.expected_value && a.expected_value.trim().length > 0));
+                    if (!hasNonEmptyExpectation) {
+                        throw new Error(`Refusing to emit empty toContainText("") assertion on ${targetExpr}`);
+                    }
                     specLines.push(`await expect(${targetExpr}).toContainText(${formatExpectedTextExpr(a)}${timeoutArg});`);
                     break;
                 }

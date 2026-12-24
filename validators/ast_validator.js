@@ -1236,6 +1236,33 @@ class AstValidator {
           );
         }
       }
+
+      // Rule 16a: Reject vacuous empty-string text assertions like toContainText("") or positive toHaveText("")
+      for (const call of sf.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+        const expr = call.getExpression();
+        if (!expr.isKind(SyntaxKind.PropertyAccessExpression)) continue;
+        const matcher = expr.getName();
+        if (matcher !== 'toContainText' && matcher !== 'toHaveText') continue;
+        const firstArg = call.getArguments()[0];
+        if (!firstArg) continue;
+        let isEmptyLit = false;
+        if (firstArg.isKind(SyntaxKind.StringLiteral) || firstArg.isKind(SyntaxKind.NoSubstitutionTemplateLiteral)) {
+          isEmptyLit = firstArg.getLiteralValue().trim().length === 0;
+        }
+        if (!isEmptyLit) continue;
+        // Allow expect(loc).not.toHaveText("") (explicit non-empty check), reject toContainText("") and positive toHaveText("")
+        const recv = expr.getExpression();
+        const isNegated = recv.isKind(SyntaxKind.PropertyAccessExpression) && recv.getName() === 'not';
+        if (matcher === 'toHaveText' && isNegated) continue;
+        this.addViolation(
+          16,
+          'No Empty Text Assertions',
+          sf,
+          call,
+          `Empty text assertion .${matcher}("") is vacuous and can pass without verifying real UI text.`,
+          `Provide a non-empty expected string or RegExp literal for .${matcher}(...).`
+        );
+      }
     }
 
     // Rule 16b: Reject expect(<collection>).toBeVisible() on 0x0 / hidden collection containers
