@@ -9,6 +9,11 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 ScreenZone = Literal["modal", "header", "sidebar", "footer", "main"]
+NameSource = Literal["aria", "text", "label", "placeholder", "svg_title", "tooltip", "icon_class", "attr", "none"]
+_ARIA_ACCESSIBLE_NAME_SOURCES: frozenset[str] = frozenset({"aria", "text", "label", "svg_title"})
+_INTERACTIVE_PRIORITY_ROLES: frozenset[str] = frozenset(
+    {"textbox", "searchbox", "combobox", "listbox", "checkbox", "radio", "switch", "button", "menuitem", "tab"}
+)
 
 _STATIC_ASSET_EXTENSIONS: tuple[str, ...] = (
     ".css",
@@ -43,6 +48,12 @@ class XRayElement:
     stable_key: str = ""
     locator_hint: str = ""
     dom_path: str = ""
+    name_source: NameSource = "text"
+    css_fallback: str = ""
+    test_id: str = ""
+    test_id_attr: str = ""
+    tooltip_attr: str = ""
+    tooltip_val: str = ""
 
 
 @dataclass(frozen=True)
@@ -282,7 +293,7 @@ _XRAY_CAPTURE_JS = r"""
     return cleanText(parts.join(' '));
   }
 
-  function extractIconClassLabel(el) {
+  function extractIconClassToken(el) {
     const nodes = [el, ...el.querySelectorAll('svg, i, span')];
     for (const node of nodes) {
       const clsAttr = typeof node.className === 'string'
@@ -297,11 +308,11 @@ _XRAY_CAPTURE_JS = r"""
           .map(s => s.toLowerCase())
           .filter(s => s && !ICON_NOISE_TOKENS.has(s) && !/^\d+$/.test(s));
         if (subTokens.length > 0) {
-          return subTokens.join(' ');
+          return { label: subTokens.join(' '), rawClass: rawTok, onSelf: node === el };
         }
       }
     }
-    return '';
+    return { label: '', rawClass: '', onSelf: false };
   }
 
   function extractAssociatedLabel(el) {
@@ -325,7 +336,7 @@ _XRAY_CAPTURE_JS = r"""
   function resolveNameAndSource(el, role) {
     const tag = el.tagName.toLowerCase();
     const ariaLabel = cleanText(el.getAttribute('aria-label'));
-    if (ariaLabel) return { name: ariaLabel, source: 'aria-label' };
+    if (ariaLabel) return { name: ariaLabel, source: 'aria', iconClass: '', tooltipAttr: '', tooltipVal: '' };
 
     const labelledBy = cleanText(el.getAttribute('aria-labelledby'));
     if (labelledBy) {
@@ -336,59 +347,69 @@ _XRAY_CAPTURE_JS = r"""
         .map(n => cleanText(n.textContent))
         .filter(Boolean)
         .join(' ');
-      if (joined) return { name: joined, source: 'aria-labelledby' };
+      if (joined) return { name: joined, source: 'aria', iconClass: '', tooltipAttr: '', tooltipVal: '' };
     }
 
     if (tag === 'input' || tag === 'textarea' || tag === 'select') {
       const assoc = extractAssociatedLabel(el);
-      if (assoc) return { name: assoc, source: 'label' };
+      if (assoc) return { name: assoc, source: 'label', iconClass: '', tooltipAttr: '', tooltipVal: '' };
       const itype = (el.getAttribute('type') || 'text').toLowerCase();
       if ((itype === 'submit' || itype === 'button' || itype === 'reset') && cleanText(el.value)) {
-        return { name: cleanText(el.value), source: 'value' };
+        return { name: cleanText(el.value), source: 'text', iconClass: '', tooltipAttr: '', tooltipVal: '' };
       }
     } else {
       const visText = visibleTextExcludingSvg(el);
-      if (visText) return { name: visText.slice(0, 140), source: 'text' };
+      if (visText) return { name: visText.slice(0, 140), source: 'text', iconClass: '', tooltipAttr: '', tooltipVal: '' };
     }
 
     const titleAttr = cleanText(el.getAttribute('title'));
-    if (titleAttr) return { name: titleAttr, source: 'title' };
+    if (titleAttr) return { name: titleAttr, source: 'tooltip', iconClass: '', tooltipAttr: 'title', tooltipVal: titleAttr };
 
-    const tooltip = cleanText(
-      el.getAttribute('data-tooltip') || el.getAttribute('data-original-title')
-    );
-    if (tooltip) return { name: tooltip, source: 'tooltip' };
+    const dataTooltip = cleanText(el.getAttribute('data-tooltip'));
+    if (dataTooltip) return { name: dataTooltip, source: 'tooltip', iconClass: '', tooltipAttr: 'data-tooltip', tooltipVal: dataTooltip };
+
+    const origTitle = cleanText(el.getAttribute('data-original-title'));
+    if (origTitle) return { name: origTitle, source: 'tooltip', iconClass: '', tooltipAttr: 'data-original-title', tooltipVal: origTitle };
 
     const svgTitleNode = el.querySelector('svg title');
     if (svgTitleNode && cleanText(svgTitleNode.textContent)) {
-      return { name: cleanText(svgTitleNode.textContent), source: 'svg-title' };
+      return { name: cleanText(svgTitleNode.textContent), source: 'svg_title', iconClass: '', tooltipAttr: '', tooltipVal: '' };
     }
     const svgAria = el.querySelector('svg[aria-label]');
     if (svgAria && cleanText(svgAria.getAttribute('aria-label'))) {
-      return { name: cleanText(svgAria.getAttribute('aria-label')), source: 'svg-aria' };
+      return { name: cleanText(svgAria.getAttribute('aria-label')), source: 'svg_title', iconClass: '', tooltipAttr: '', tooltipVal: '' };
     }
 
     const imgAlt = el.querySelector('img[alt]');
     if (imgAlt && cleanText(imgAlt.getAttribute('alt'))) {
-      return { name: cleanText(imgAlt.getAttribute('alt')), source: 'img-alt' };
+      return { name: cleanText(imgAlt.getAttribute('alt')), source: 'aria', iconClass: '', tooltipAttr: '', tooltipVal: '' };
     }
 
-    const iconClass = extractIconClassLabel(el);
-    if (iconClass) return { name: iconClass, source: 'icon-class' };
+    const iconInfo = extractIconClassToken(el);
+    if (iconInfo.label) {
+      return {
+        name: iconInfo.label,
+        source: 'icon_class',
+        iconClass: iconInfo.rawClass,
+        iconOnSelf: iconInfo.onSelf,
+        tooltipAttr: '',
+        tooltipVal: '',
+      };
+    }
 
     if (tag === 'input' || tag === 'textarea') {
       const ph = cleanText(el.getAttribute('placeholder'));
-      if (ph) return { name: ph, source: 'placeholder' };
+      if (ph) return { name: ph, source: 'placeholder', iconClass: '', tooltipAttr: '', tooltipVal: '' };
     }
 
     const nameAttr = cleanText(el.getAttribute('name'));
-    if (nameAttr) return { name: nameAttr, source: 'name-attr' };
+    if (nameAttr) return { name: nameAttr, source: 'attr', iconClass: '', tooltipAttr: '', tooltipVal: '' };
 
     if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'password') {
-      return { name: 'password', source: 'type' };
+      return { name: 'password', source: 'attr', iconClass: '', tooltipAttr: '', tooltipVal: '' };
     }
 
-    return { name: '', source: 'none' };
+    return { name: '', source: 'none', iconClass: '', tooltipAttr: '', tooltipVal: '' };
   }
 
   function extractStates(el, role) {
@@ -486,18 +507,61 @@ _XRAY_CAPTURE_JS = r"""
     return segs.reverse().join('>');
   }
 
-  function buildLocatorHintAndBaseKey(el, role, name, source, zone) {
-    const testId = cleanText(
-      el.getAttribute('data-testid') ||
-      el.getAttribute('data-test') ||
-      el.getAttribute('data-cy') ||
-      el.getAttribute('data-qa')
-    );
-    if (testId) {
-      return {
-        locatorHint: `testid=${JSON.stringify(testId)}`,
-        baseKey: `${zone}|testid:${testId}`,
-      };
+  function computeUniqueCssFallback(el, tag, iconClass, iconOnSelf, tooltipAttr, tooltipVal, domPath) {
+    const testAttrs = ['data-testid', 'data-test', 'data-cy', 'data-qa'];
+    for (const ta of testAttrs) {
+      const tv = cleanText(el.getAttribute(ta));
+      if (tv) {
+        const sel = `[${ta}=${JSON.stringify(tv)}]`;
+        try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
+      }
+    }
+    const elId = cleanText(el.getAttribute('id'));
+    if (elId && !/\d{5,}/.test(elId)) {
+      const sel = `#${CSS.escape(elId)}`;
+      try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
+    }
+    if (tooltipAttr && tooltipVal) {
+      const sel = `${tag}[${tooltipAttr}=${JSON.stringify(tooltipVal)}]`;
+      try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
+    }
+    if (iconClass) {
+      const sel = iconOnSelf
+        ? `${tag}.${CSS.escape(iconClass)}`
+        : `${tag}:has(.${CSS.escape(iconClass)})`;
+      try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
+    }
+    const nameAttr = cleanText(el.getAttribute('name'));
+    if (nameAttr) {
+      const sel = `${tag}[name=${JSON.stringify(nameAttr)}]`;
+      try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
+    }
+    if (domPath) {
+      const cssFromPath = domPath
+        .split('>')
+        .map(seg => {
+          if (seg === 'body') return 'body';
+          const parts = seg.split(':');
+          return parts.length === 2 ? `${parts[0]}:nth-of-type(${parts[1]})` : seg;
+        })
+        .join(' > ');
+      try { if (document.querySelectorAll(cssFromPath).length === 1) return cssFromPath; } catch (_) {}
+    }
+    return '';
+  }
+
+  function buildLocatorHintAndBaseKey(el, role, name, source, zone, cssFallback, tooltipAttr, tooltipVal) {
+    const testAttrs = ['data-testid', 'data-test', 'data-cy', 'data-qa'];
+    for (const ta of testAttrs) {
+      const tv = cleanText(el.getAttribute(ta));
+      if (tv) {
+        return {
+          locatorHint: `testid=${JSON.stringify(tv)}`,
+          baseKey: `${zone}|testid:${tv}`,
+          testId: tv,
+          testIdAttr: ta,
+        };
+      }
     }
     const elId = cleanText(el.getAttribute('id'));
     const stableId = elId && !/\d{5,}/.test(elId) ? elId : '';
@@ -505,29 +569,56 @@ _XRAY_CAPTURE_JS = r"""
       return {
         locatorHint: `label=${JSON.stringify(name)}`,
         baseKey: `${zone}|label:${role}:${name}`,
+        testId: '',
+        testIdAttr: '',
       };
     }
     if (source === 'placeholder' && name) {
       return {
         locatorHint: `placeholder=${JSON.stringify(name)}`,
         baseKey: `${zone}|placeholder:${role}:${name}`,
+        testId: '',
+        testIdAttr: '',
       };
     }
-    if (name) {
+    if (source === 'tooltip' && tooltipAttr === 'title' && tooltipVal) {
+      return {
+        locatorHint: `title=${JSON.stringify(tooltipVal)}`,
+        baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|title:${role}:${tooltipVal}`,
+        testId: '',
+        testIdAttr: '',
+      };
+    }
+    if (source === 'icon_class' || source === 'tooltip' || source === 'attr') {
+      const execHint = cssFallback ? `css=${cssFallback}` : (stableId ? `css=#${stableId}` : `role=${role}`);
+      return {
+        locatorHint: execHint,
+        baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|css:${cssFallback || (role + ':' + name)}`,
+        testId: '',
+        testIdAttr: '',
+      };
+    }
+    if (name && (source === 'aria' || source === 'text' || source === 'svg_title')) {
       return {
         locatorHint: `role=${role}[name=${JSON.stringify(name)}]`,
         baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|role:${role}:${name}`,
+        testId: '',
+        testIdAttr: '',
       };
     }
-    if (stableId) {
+    if (cssFallback) {
       return {
-        locatorHint: `#${stableId}`,
-        baseKey: `${zone}|id:${stableId}`,
+        locatorHint: `css=${cssFallback}`,
+        baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|css:${cssFallback}`,
+        testId: '',
+        testIdAttr: '',
       };
     }
     return {
       locatorHint: `role=${role}`,
       baseKey: `${zone}|role:${role}`,
+      testId: '',
+      testIdAttr: '',
     };
   }
 
@@ -557,7 +648,8 @@ _XRAY_CAPTURE_JS = r"""
 
     const zone = resolveZone(el);
     const role = resolveRole(el);
-    const { name, source } = resolveNameAndSource(el, role);
+    const nameInfo = resolveNameAndSource(el, role);
+    const { name, source } = nameInfo;
     const states = extractStates(el, role);
     const bbox = [
       Math.round(rect.left),
@@ -565,8 +657,27 @@ _XRAY_CAPTURE_JS = r"""
       Math.round(rect.width),
       Math.round(rect.height),
     ];
+    const tag = el.tagName.toLowerCase();
     const domPath = computeDomPath(el);
-    const { locatorHint, baseKey } = buildLocatorHintAndBaseKey(el, role, name, source, zone);
+    const cssFallback = computeUniqueCssFallback(
+      el,
+      tag,
+      nameInfo.iconClass || '',
+      Boolean(nameInfo.iconOnSelf),
+      nameInfo.tooltipAttr || '',
+      nameInfo.tooltipVal || '',
+      domPath
+    );
+    const { locatorHint, baseKey, testId, testIdAttr } = buildLocatorHintAndBaseKey(
+      el,
+      role,
+      name,
+      source,
+      zone,
+      cssFallback,
+      nameInfo.tooltipAttr || '',
+      nameInfo.tooltipVal || ''
+    );
     const seen = (keyCounts.get(baseKey) || 0) + 1;
     keyCounts.set(baseKey, seen);
     const stableKey = seen === 1 ? baseKey : `${baseKey}#${seen}`;
@@ -574,13 +685,19 @@ _XRAY_CAPTURE_JS = r"""
     rawVisible.push({
       role,
       name,
-      tag: el.tagName.toLowerCase(),
+      tag,
       zone,
       bbox,
       states,
       stable_key: stableKey,
       locator_hint: locatorHint,
       dom_path: domPath,
+      name_source: source,
+      css_fallback: cssFallback,
+      test_id: testId,
+      test_id_attr: testIdAttr,
+      tooltip_attr: nameInfo.tooltipAttr || '',
+      tooltip_val: nameInfo.tooltipVal || '',
     });
   }
 
@@ -621,6 +738,12 @@ async def capture_xray_snapshot(page: Any) -> XRaySnapshot:
             stable_key=str(item.get("stable_key") or ""),
             locator_hint=str(item.get("locator_hint") or ""),
             dom_path=str(item.get("dom_path") or ""),
+            name_source=item.get("name_source") or "text",
+            css_fallback=str(item.get("css_fallback") or ""),
+            test_id=str(item.get("test_id") or ""),
+            test_id_attr=str(item.get("test_id_attr") or ""),
+            tooltip_attr=str(item.get("tooltip_attr") or ""),
+            tooltip_val=str(item.get("tooltip_val") or ""),
         )
         for item in (raw.get("elements") or [])
     ]
@@ -632,6 +755,64 @@ async def capture_xray_snapshot(page: Any) -> XRaySnapshot:
         elements=elements,
         excluded_hidden_count=int(raw.get("excluded_hidden_count") or 0),
         excluded_occluded_count=int(raw.get("excluded_occluded_count") or 0),
+    )
+
+
+async def resolve_xray_locator(page: Any, element: XRayElement) -> tuple[Any, str]:
+    """Resolve an XRayElement to a live-verified Playwright Locator with count() == 1.
+
+    Non-ARIA fallback labels (e.g. `icon_class`, `data-tooltip`) never fall back to fake
+    `getByRole(role, { name })` calls; they resolve via executable testid/title/CSS locators.
+    """
+    candidates: list[tuple[Any, str]] = []
+
+    if element.test_id:
+        if (element.test_id_attr or "data-testid") == "data-testid":
+            candidates.append((page.get_by_test_id(element.test_id), f'testid="{element.test_id}"'))
+        else:
+            sel = f'[{element.test_id_attr}="{element.test_id}"]'
+            candidates.append((page.locator(sel), f"css={sel}"))
+
+    if element.name_source in _ARIA_ACCESSIBLE_NAME_SOURCES and element.name:
+        if element.name_source == "label":
+            candidates.append((page.get_by_label(element.name, exact=True), f'label="{element.name}"'))
+        candidates.append(
+            (
+                page.get_by_role(element.role, name=element.name, exact=True),
+                f'role={element.role}[name="{element.name}"]',
+            )
+        )
+        zone_role_map = {"modal": "dialog", "header": "banner", "sidebar": "complementary", "footer": "contentinfo"}
+        z_role = zone_role_map.get(element.zone)
+        if z_role:
+            candidates.append(
+                (
+                    page.get_by_role(z_role).get_by_role(element.role, name=element.name, exact=True),
+                    f'zone={z_role}>>role={element.role}[name="{element.name}"]',
+                )
+            )
+    elif element.name_source == "placeholder" and element.name:
+        candidates.append((page.get_by_placeholder(element.name, exact=True), f'placeholder="{element.name}"'))
+    elif element.name_source == "tooltip":
+        if element.tooltip_attr == "title" and element.tooltip_val:
+            candidates.append((page.get_by_title(element.tooltip_val, exact=True), f'title="{element.tooltip_val}"'))
+        elif element.tooltip_attr and element.tooltip_val:
+            sel = f'{element.tag}[{element.tooltip_attr}="{element.tooltip_val}"]'
+            candidates.append((page.locator(sel), f"css={sel}"))
+
+    if element.css_fallback:
+        candidates.append((page.locator(element.css_fallback), f"css={element.css_fallback}"))
+
+    for loc, spec in candidates:
+        try:
+            if await loc.count() == 1:
+                return loc, spec
+        except Exception:
+            continue
+
+    raise ValueError(
+        f"Failed to resolve unique live locator (count()==1) for node {element.node_id} "
+        f"(role={element.role!r}, name={element.name!r}, source={element.name_source!r}, hint={element.locator_hint!r})"
     )
 
 
@@ -964,6 +1145,8 @@ def format_for_llm(
     snapshot: XRaySnapshot,
     diff: XRayDiff | None = None,
     telemetry: StepTelemetry | None = None,
+    *,
+    max_elements: int = 80,
 ) -> str:
     """Render XRaySnapshot, mutation diff, and network/console telemetry into a token-efficient text prompt."""
     lines: list[str] = [
@@ -1008,14 +1191,48 @@ def format_for_llm(
         for r in diff.removed:
             lines.append(f'  - [{r.role}] "{r.name}" (zone={r.zone})')
 
+    diff_node_ids: set[str] = set()
+    if diff is not None:
+        diff_node_ids.update(a.node_id for a in diff.added)
+        diff_node_ids.update(m.node_id for m in diff.changed)
+
+    eff_cap = max(1, int(max_elements))
+    omitted_by_zone: dict[ScreenZone, int] = {z: 0 for z in _ZONE_DISPLAY_ORDER}
+    if len(snapshot.elements) <= eff_cap:
+        selected_elements = list(snapshot.elements)
+    else:
+        def _priority_key(pair: tuple[int, XRayElement]) -> tuple[int, int]:
+            idx, el = pair
+            if el.zone == "modal":
+                tier = 0
+            elif el.role in ("alert", "status"):
+                tier = 1
+            elif el.node_id in diff_node_ids:
+                tier = 2
+            elif el.role in _INTERACTIVE_PRIORITY_ROLES:
+                tier = 3
+            else:
+                tier = 4
+            return (tier, idx)
+
+        ranked = sorted(enumerate(snapshot.elements), key=_priority_key)
+        keep_indices = {idx for idx, _ in ranked[:eff_cap]}
+        selected_elements = []
+        for idx, el in enumerate(snapshot.elements):
+            if idx in keep_indices:
+                selected_elements.append(el)
+            else:
+                omitted_by_zone[el.zone] = omitted_by_zone.get(el.zone, 0) + 1
+
     by_zone: dict[ScreenZone, list[XRayElement]] = {z: [] for z in _ZONE_DISPLAY_ORDER}
-    for el in snapshot.elements:
+    for el in selected_elements:
         by_zone.setdefault(el.zone, []).append(el)
 
     lines.append("[ZONES]")
     for zone in _ZONE_DISPLAY_ORDER:
         z_items = by_zone.get(zone) or []
-        if not z_items:
+        omitted = omitted_by_zone.get(zone, 0)
+        if not z_items and not omitted:
             continue
         lines.append(f"  [{zone.upper()}]")
         for el in z_items:
@@ -1025,5 +1242,7 @@ def format_for_llm(
                 f'    {el.node_id} [{el.role}] "{el.name}"{state_str} '
                 f"[{x},{y},{w},{h}] {el.locator_hint}"
             )
+        if omitted > 0:
+            lines.append(f"    ... (+{omitted} omitted in {zone})")
 
     return "\n".join(lines)

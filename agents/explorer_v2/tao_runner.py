@@ -1,0 +1,719 @@
+"""Scoped Think-Act-Observe (TAO) Runner driven purely by XRayObserver text telemetry."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import os
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Literal
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from agents.explorer_v2.xray_observer import (
+    NetworkResponseEvent,
+    PageTelemetryTracker,
+    StepTelemetry,
+    XRayDiff,
+    XRayElement,
+    XRaySnapshot,
+    capture_xray_snapshot,
+    compute_xray_diff,
+    format_for_llm,
+    resolve_xray_locator,
+)
+from schemas.execution_plan import Postcondition, SubGoal, TestContract
+
+TAOActionType = Literal[
+    "click",
+    "fill",
+    "select",
+    "press",
+    "reload",
+    "go_back",
+    "navigate",
+    "subgoal_done",
+    "subgoal_blocked",
+]
+
+_ENV_TOKEN_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
+_UNIQUE_SLUG_TOKEN = "{{unique_slug}}"
+_EDITABLE_ROLES: frozenset[str] = frozenset({"textbox", "searchbox", "spinbutton", "combobox"})
+
+
+class TAOAction(BaseModel):
+    """Typed action returned by a TAODecider on each TAO turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: TAOActionType
+    node_id: str | None = None
+    value: str | None = None
+    key: str | None = None
+    url: str | None = None
+    evidence_node_ids: list[str] = Field(default_factory=list)
+    reasoning: str = ""
+    reason: str = ""
+
+
+@dataclass
+class TAODeciderContext:
+    """Scoped context passed to a TAODecider for one turn inside one SubGoal."""
+
+    subgoal: SubGoal
+    snapshot: XRaySnapshot
+    last_diff: XRayDiff | None
+    last_telemetry: StepTelemetry | None
+    formatted_observation: str
+    completed_subgoals: list[str] = field(default_factory=list)
+    subgoal_actions_taken: list[str] = field(default_factory=list)
+    step_in_subgoal: int = 0
+    remaining_actions: int = 5
+    recoverable_feedback: str = ""
+
+
+TAODecider = Callable[[TAODeciderContext], TAOAction | Awaitable[TAOAction]]
+
+
+class ExecutedTAOStep(BaseModel):
+    """1:1 record of a live-verified UI or browser action executed during TAO."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    step_index: int = Field(ge=1)
+    subgoal_id: str
+    action: Literal["click", "fill", "select", "press", "reload", "go_back", "navigate"]
+    locator_spec: str | None = None
+    element_role: str | None = None
+    element_name: str | None = None
+    element_zone: str | None = None
+    element_name_source: str | None = None
+    element_test_id: str | None = None
+    element_test_id_attr: str | None = None
+    element_css_fallback: str | None = None
+    input_template: str | None = None
+    secret_env_var: str | None = None
+    runtime_var_name: str | None = None
+    key: str | None = None
+    url: str | None = None
+    before_url: str = ""
+    after_url: str = ""
+    has_meaningful_delta: bool = True
+    telemetry_statuses: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class TAOExecutionTrace(BaseModel):
+    """Complete typed execution trace handed off from TAORunner to v4 Contract Compiler."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    contract: TestContract
+    steps: list[ExecutedTAOStep] = Field(default_factory=list)
+    runtime_vars: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    subgoal_statuses: dict[str, str] = Field(default_factory=dict)
+    all_passed: bool = False
+    failure_reason: str | None = None
+    loop_breaker_triggered: bool = False
+    recoverable_errors: list[str] = Field(default_factory=list)
+
+
+class LLMTAODecider:
+    """Production text-first LLM decider operating strictly on XRayObserver telemetry (zero screenshots)."""
+
+    def __init__(self, llm_callable: Callable[[str], str] | None = None) -> None:
+        self._llm_callable = llm_callable
+
+    def __call__(self, ctx: TAODeciderContext) -> TAOAction:
+        pcs_json = json.dumps(
+            [
+                {
+                    "id": pc.id,
+                    "kind": pc.kind,
+                    "description": pc.description,
+                    "expected_signals": pc.expected_signals,
+                    "required": pc.required,
+                }
+                for pc in ctx.subgoal.postconditions
+            ],
+            ensure_ascii=False,
+        )
+        prompt = (
+            "You are a deterministic QA execution agent completing ONE focused SubGoal using text telemetry ONLY.\n"
+            f"CURRENT SUBGOAL: {ctx.subgoal.id} ({ctx.subgoal.kind}) — {ctx.subgoal.intent}\n"
+            f"INPUTS: {json.dumps(ctx.subgoal.inputs, ensure_ascii=False)}\n"
+            f"POSTCONDITIONS: {pcs_json}\n"
+            f"REMAINING ACTION BUDGET: {ctx.remaining_actions}\n"
+            f"COMPLETED PRIOR SUBGOALS: {json.dumps(ctx.completed_subgoals, ensure_ascii=False)}\n"
+            f"ACTIONS TAKEN IN THIS SUBGOAL: {json.dumps(ctx.subgoal_actions_taken, ensure_ascii=False)}\n"
+            + (f"CORRECTIVE FEEDBACK: {ctx.recoverable_feedback}\n" if ctx.recoverable_feedback else "")
+            + "\nCURRENT X-RAY OBSERVATION:\n"
+            + ctx.formatted_observation
+            + "\n\nRespond with ONLY a valid JSON object matching one of:\n"
+            '{"action":"click","node_id":"x1"}\n'
+            '{"action":"fill","node_id":"x2","value":"..."}\n'
+            '{"action":"select","node_id":"x3","value":"..."}\n'
+            '{"action":"press","key":"Enter"}\n'
+            '{"action":"reload"}\n'
+            '{"action":"go_back"}\n'
+            '{"action":"navigate","url":"/path"}\n'
+            '{"action":"subgoal_done","evidence_node_ids":["x4"],"reasoning":"..."}\n'
+            '{"action":"subgoal_blocked","reason":"..."}\n'
+            "Use exact template tokens like ${ENV:TEST_PASSWORD} or {{unique_slug}} from INPUTS when filling secrets or unique names."
+        )
+        if self._llm_callable is None:
+            from utils.llm_client import call_llm
+
+            raw = call_llm(prompt)
+        else:
+            raw = self._llm_callable(prompt)
+        text = (raw or "").strip()
+        if text.startswith("```"):
+            parts = text.split("```")
+            if len(parts) >= 2:
+                text = parts[1].strip()
+                if text.lower().startswith("json"):
+                    text = text[4:].strip()
+        start = text.find("{")
+        end = text.rfind("}")
+        if start >= 0 and end > start:
+            text = text[start : end + 1]
+        return TAOAction.model_validate(json.loads(text))
+
+
+def _derive_slug_prefix(template: str) -> str:
+    head = template.split(_UNIQUE_SLUG_TOKEN, 1)[0]
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "-", head).strip("-_")
+    return cleaned or "qa"
+
+
+def _resolve_input_value(
+    raw_value: str,
+    *,
+    env_values: dict[str, str],
+    run_slug: str,
+    runtime_vars: dict[str, dict[str, Any]],
+) -> tuple[str, str, str | None, str | None]:
+    """Resolve runtime value for Chromium while preserving safe templates for codegen.
+
+    Returns `(resolved_live_value, sanitized_template, secret_env_var, runtime_var_name)`.
+    """
+    m_env = _ENV_TOKEN_RE.match(raw_value.strip())
+    if m_env:
+        var_name = m_env.group(1)
+        live_val = env_values.get(var_name)
+        if live_val is None:
+            live_val = os.environ.get(var_name, "")
+        return live_val, f"${{ENV:{var_name}}}", var_name, None
+
+    if _UNIQUE_SLUG_TOKEN in raw_value:
+        prefix = _derive_slug_prefix(raw_value)
+        observed = raw_value.replace(_UNIQUE_SLUG_TOKEN, run_slug)
+        var_key = "uniqueSlugVal"
+        runtime_vars["unique_slug"] = {
+            "var_name": var_key,
+            "prefix": prefix,
+            "template": raw_value,
+            "observed_value": observed,
+            "run_slug": run_slug,
+        }
+        return observed, raw_value, None, var_key
+
+    return raw_value, raw_value, None, None
+
+
+def _match_signal_score(text: str, signals: list[str], runtime_vars: dict[str, dict[str, Any]]) -> int:
+    if not text:
+        return 0
+    low = text.lower()
+    score = 0
+    for sig in signals:
+        expanded = sig
+        if _UNIQUE_SLUG_TOKEN in expanded and "unique_slug" in runtime_vars:
+            expanded = expanded.replace(_UNIQUE_SLUG_TOKEN, str(runtime_vars["unique_slug"]["run_slug"]))
+        if expanded.lower() in low:
+            score += 2
+    if "unique_slug" in runtime_vars:
+        obs = str(runtime_vars["unique_slug"].get("observed_value") or "").lower()
+        if obs and obs in low:
+            score += 3
+    return score
+
+
+async def _bind_postcondition_evidence(
+    page: Any,
+    pc: Postcondition,
+    snapshot: XRaySnapshot,
+    evidence_node_ids: list[str],
+    subgoal_responses: list[NetworkResponseEvent],
+    runtime_vars: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Verify and bind live DOM/URL/network evidence for a single Postcondition."""
+    by_id: dict[str, XRayElement] = {el.node_id: el for el in snapshot.elements}
+
+    if pc.kind == "url_matches":
+        url_path = urlsplit(snapshot.url).path or "/"
+        if pc.expected_signals:
+            ok = False
+            for sig in pc.expected_signals:
+                exp = sig
+                if _UNIQUE_SLUG_TOKEN in exp and "unique_slug" in runtime_vars:
+                    exp = exp.replace(_UNIQUE_SLUG_TOKEN, str(runtime_vars["unique_slug"]["run_slug"]))
+                if exp == "/" and url_path == "/":
+                    ok = True
+                    break
+                if exp != "/" and exp.lower() in snapshot.url.lower():
+                    ok = True
+                    break
+            if not ok:
+                return None
+        return {
+            "kind": "url_matches",
+            "url": snapshot.url,
+            "url_path": url_path,
+            "expected_signals": list(pc.expected_signals),
+        }
+
+    if pc.kind == "network_status":
+        matched_resp: NetworkResponseEvent | None = None
+        for r in reversed(subgoal_responses):
+            if not pc.expected_signals:
+                if r.ok:
+                    matched_resp = r
+                    break
+            else:
+                sig_blob = f"{r.method} {r.path} {r.status}".lower()
+                if all(s.lower() in sig_blob for s in pc.expected_signals):
+                    matched_resp = r
+                    break
+        if matched_resp is None:
+            return None
+        ev: dict[str, Any] = {
+            "kind": "network_status",
+            "method": matched_resp.method,
+            "path": matched_resp.path,
+            "status": matched_resp.status,
+            "url": snapshot.url,
+            "url_path": urlsplit(snapshot.url).path or "/",
+        }
+        # Also attach a live DOM node if cited so compiled specs can assert visible state too.
+        for nid in evidence_node_ids:
+            el = by_id.get(nid)
+            if el is not None:
+                try:
+                    _, loc_spec = await resolve_xray_locator(page, el)
+                    ev["locator_spec"] = loc_spec
+                    ev["role"] = el.role
+                    ev["name"] = el.name
+                    ev["observed_text"] = el.name
+                    ev["zone"] = el.zone
+                    if "unique_slug" in runtime_vars:
+                        obs_slug_val = str(runtime_vars["unique_slug"].get("observed_value") or "")
+                        if obs_slug_val and obs_slug_val.lower() in el.name.lower():
+                            ev["uses_runtime_var"] = True
+                            ev["runtime_var_name"] = str(runtime_vars["unique_slug"]["var_name"])
+                    break
+                except Exception:
+                    continue
+        return ev
+
+    # DOM-backed postconditions: text_visible, error_displayed, entity_persisted, element_state, dialog_handled
+    cited_elements = [by_id[nid] for nid in evidence_node_ids if nid in by_id]
+    candidate_pool = cited_elements + [el for el in snapshot.elements if el.node_id not in set(evidence_node_ids)]
+
+    best_el: XRayElement | None = None
+    best_score = -1
+    for idx, el in enumerate(candidate_pool):
+        score = _match_signal_score(el.name, pc.expected_signals, runtime_vars)
+        if pc.kind == "error_displayed" and el.role in ("alert", "status"):
+            score += 3
+        if idx < len(cited_elements):
+            score += 1
+        if pc.expected_signals and score <= (1 if idx < len(cited_elements) else 0):
+            # Require at least one signal match when expected_signals are specified,
+            # unless the element is an explicit alert for error_displayed.
+            if not (pc.kind == "error_displayed" and el.role == "alert"):
+                continue
+        if score > best_score:
+            best_score = score
+            best_el = el
+
+    if best_el is None:
+        return None
+
+    try:
+        _, loc_spec = await resolve_xray_locator(page, best_el)
+    except Exception:
+        return None
+
+    matched_rv_name: str | None = None
+    if "unique_slug" in runtime_vars:
+        obs_slug_val = str(runtime_vars["unique_slug"].get("observed_value") or "")
+        if obs_slug_val and obs_slug_val.lower() in best_el.name.lower():
+            matched_rv_name = str(runtime_vars["unique_slug"]["var_name"])
+
+    return {
+        "kind": pc.kind,
+        "node_id": best_el.node_id,
+        "locator_spec": loc_spec,
+        "role": best_el.role,
+        "name": best_el.name,
+        "zone": best_el.zone,
+        "name_source": best_el.name_source,
+        "observed_text": best_el.name,
+        "states": dict(best_el.states),
+        "url": snapshot.url,
+        "test_id": best_el.test_id,
+        "test_id_attr": best_el.test_id_attr,
+        "css_fallback": best_el.css_fallback,
+        "uses_runtime_var": bool(matched_rv_name),
+        "runtime_var_name": matched_rv_name,
+    }
+
+
+async def _invoke_decider(decider: TAODecider, ctx: TAODeciderContext) -> TAOAction:
+    out = decider(ctx)
+    if inspect.isawaitable(out):
+        return await out
+    return out
+
+
+class TAORunner:
+    """Executes a `TestContract` one `SubGoal` at a time via XRayObserver + PageTelemetryTracker."""
+
+    def __init__(
+        self,
+        *,
+        decider: TAODecider | None = None,
+        env_values: dict[str, str] | None = None,
+        quiet_ms: int = 200,
+        settle_timeout_ms: int = 4000,
+        max_elements_for_llm: int = 80,
+    ) -> None:
+        self._decider: TAODecider = decider or LLMTAODecider()
+        self._env_values: dict[str, str] = dict(env_values) if env_values is not None else {}
+        self._quiet_ms = quiet_ms
+        self._settle_timeout_ms = settle_timeout_ms
+        self._max_elements_for_llm = max_elements_for_llm
+
+    async def run(self, page: Any, contract: TestContract) -> TAOExecutionTrace:
+        """Run all SubGoals in order, binding live postcondition evidence and failing closed on stall/error."""
+        working = TestContract.from_dict(contract.to_yaml_dict(), validate=True)
+        tracker = PageTelemetryTracker(page)
+        run_slug = f"{int(time.time() * 1000):x}"[-6:] + uuid.uuid4().hex[:4]
+        runtime_vars: dict[str, dict[str, Any]] = {}
+        executed_steps: list[ExecutedTAOStep] = []
+        subgoal_statuses: dict[str, str] = {}
+        completed_summary: list[str] = []
+        recoverable_errors: list[str] = []
+        loop_breaker_triggered = False
+        global_step_idx = 0
+
+        try:
+            await page.goto(working.start_url, wait_until="domcontentloaded")
+            await tracker.wait_for_settle(page, quiet_ms=self._quiet_ms, timeout_ms=self._settle_timeout_ms)
+            tracker.drain_step_telemetry()
+
+            for sg in working.subgoals:
+                sg.status = "in_progress"
+                subgoal_statuses[sg.id] = "in_progress"
+                actions_taken_in_sg: list[str] = []
+                subgoal_responses: list[NetworkResponseEvent] = []
+                zero_delta_counts: dict[tuple[str, str], int] = {}
+                blocked_zero_delta_sigs: set[tuple[str, str]] = set()
+                last_diff: XRayDiff | None = None
+                last_telemetry: StepTelemetry | None = None
+                recoverable_feedback = ""
+                executed_count = 0
+                turn_guard = 0
+                max_turns = sg.max_actions + 4
+
+                while turn_guard < max_turns:
+                    turn_guard += 1
+                    before = await capture_xray_snapshot(page)
+                    formatted = format_for_llm(
+                        before,
+                        last_diff,
+                        last_telemetry,
+                        max_elements=self._max_elements_for_llm,
+                    )
+                    ctx = TAODeciderContext(
+                        subgoal=sg,
+                        snapshot=before,
+                        last_diff=last_diff,
+                        last_telemetry=last_telemetry,
+                        formatted_observation=formatted,
+                        completed_subgoals=list(completed_summary),
+                        subgoal_actions_taken=list(actions_taken_in_sg),
+                        step_in_subgoal=executed_count,
+                        remaining_actions=max(0, sg.max_actions - executed_count),
+                        recoverable_feedback=recoverable_feedback,
+                    )
+                    recoverable_feedback = ""
+                    decision = await _invoke_decider(self._decider, ctx)
+
+                    if decision.action == "subgoal_blocked":
+                        sg.status = "stalled" if loop_breaker_triggered else "failed"
+                        subgoal_statuses[sg.id] = sg.status
+                        return TAOExecutionTrace(
+                            contract=working,
+                            steps=executed_steps,
+                            runtime_vars=runtime_vars,
+                            subgoal_statuses=subgoal_statuses,
+                            all_passed=False,
+                            failure_reason=f"SubGoal {sg.id} blocked: {decision.reason or 'unspecified'}",
+                            loop_breaker_triggered=loop_breaker_triggered,
+                            recoverable_errors=recoverable_errors,
+                        )
+
+                    if decision.action == "subgoal_done":
+                        missing_required: list[str] = []
+                        for pc in sg.postconditions:
+                            ev = await _bind_postcondition_evidence(
+                                page,
+                                pc,
+                                before,
+                                decision.evidence_node_ids,
+                                subgoal_responses,
+                                runtime_vars,
+                            )
+                            if ev is not None:
+                                pc.verified_evidence = ev
+                            elif pc.required:
+                                missing_required.append(pc.id)
+
+                        if not missing_required:
+                            sg.status = "passed"
+                            subgoal_statuses[sg.id] = "passed"
+                            completed_summary.append(f"{sg.id} (passed): {sg.intent}")
+                            break
+
+                        msg = f"Cannot finish {sg.id}: required postconditions lack live evidence: {missing_required}"
+                        recoverable_errors.append(msg)
+                        recoverable_feedback = msg
+                        if executed_count >= sg.max_actions:
+                            sg.status = "failed"
+                            subgoal_statuses[sg.id] = "failed"
+                            return TAOExecutionTrace(
+                                contract=working,
+                                steps=executed_steps,
+                                runtime_vars=runtime_vars,
+                                subgoal_statuses=subgoal_statuses,
+                                all_passed=False,
+                                failure_reason=msg,
+                                loop_breaker_triggered=loop_breaker_triggered,
+                                recoverable_errors=recoverable_errors,
+                            )
+                        continue
+
+                    if executed_count >= sg.max_actions:
+                        sg.status = "stalled" if loop_breaker_triggered else "failed"
+                        subgoal_statuses[sg.id] = sg.status
+                        return TAOExecutionTrace(
+                            contract=working,
+                            steps=executed_steps,
+                            runtime_vars=runtime_vars,
+                            subgoal_statuses=subgoal_statuses,
+                            all_passed=False,
+                            failure_reason=f"SubGoal {sg.id} exceeded max_actions={sg.max_actions}",
+                            loop_breaker_triggered=loop_breaker_triggered,
+                            recoverable_errors=recoverable_errors,
+                        )
+
+                    # Execute browser or DOM action
+                    before_by_id = {el.node_id: el for el in before.elements}
+                    elem: XRayElement | None = None
+                    loc_spec: str | None = None
+                    sanitized_template: str | None = None
+                    secret_env_var: str | None = None
+                    runtime_var_name: str | None = None
+
+                    if decision.action in ("click", "fill", "select"):
+                        if not decision.node_id or decision.node_id not in before_by_id:
+                            msg = f"Node '{decision.node_id}' is not visible/hit-tested in current XRaySnapshot."
+                            recoverable_errors.append(msg)
+                            recoverable_feedback = msg
+                            continue
+                        elem = before_by_id[decision.node_id]
+
+                        # Deterministic non-editable guard before touching the page
+                        if decision.action == "fill":
+                            is_editable = bool(elem.states.get("editable")) or (
+                                elem.role in _EDITABLE_ROLES
+                                and not elem.states.get("disabled")
+                                and not elem.states.get("readonly")
+                            )
+                            if not is_editable:
+                                msg = (
+                                    f"Rejected fill on non-editable element {elem.node_id} "
+                                    f"(role={elem.role!r}, name={elem.name!r})."
+                                )
+                                recoverable_errors.append(msg)
+                                recoverable_feedback = msg
+                                continue
+
+                        action_sig = f"{decision.action}:{elem.stable_key}:{decision.value or ''}"
+                        if (before.url, action_sig) in blocked_zero_delta_sigs:
+                            sg.status = "stalled"
+                            subgoal_statuses[sg.id] = "stalled"
+                            return TAOExecutionTrace(
+                                contract=working,
+                                steps=executed_steps,
+                                runtime_vars=runtime_vars,
+                                subgoal_statuses=subgoal_statuses,
+                                all_passed=False,
+                                failure_reason=(
+                                    f"Loop breaker stalled {sg.id}: repeated zero-delta action '{action_sig}'"
+                                ),
+                                loop_breaker_triggered=True,
+                                recoverable_errors=recoverable_errors,
+                            )
+
+                        try:
+                            loc, loc_spec = await resolve_xray_locator(page, elem)
+                        except ValueError as loc_err:
+                            msg = str(loc_err)
+                            recoverable_errors.append(msg)
+                            recoverable_feedback = msg
+                            continue
+
+                        if decision.action == "click":
+                            await loc.click()
+                        elif decision.action == "fill":
+                            live_val, sanitized_template, secret_env_var, runtime_var_name = _resolve_input_value(
+                                decision.value or "",
+                                env_values=self._env_values,
+                                run_slug=run_slug,
+                                runtime_vars=runtime_vars,
+                            )
+                            await loc.fill(live_val)
+                        elif decision.action == "select":
+                            live_val, sanitized_template, secret_env_var, runtime_var_name = _resolve_input_value(
+                                decision.value or "",
+                                env_values=self._env_values,
+                                run_slug=run_slug,
+                                runtime_vars=runtime_vars,
+                            )
+                            await loc.select_option(live_val)
+                    else:
+                        action_sig = f"{decision.action}:{decision.key or decision.url or ''}"
+                        if (before.url, action_sig) in blocked_zero_delta_sigs:
+                            sg.status = "stalled"
+                            subgoal_statuses[sg.id] = "stalled"
+                            return TAOExecutionTrace(
+                                contract=working,
+                                steps=executed_steps,
+                                runtime_vars=runtime_vars,
+                                subgoal_statuses=subgoal_statuses,
+                                all_passed=False,
+                                failure_reason=(
+                                    f"Loop breaker stalled {sg.id}: repeated zero-delta action '{action_sig}'"
+                                ),
+                                loop_breaker_triggered=True,
+                                recoverable_errors=recoverable_errors,
+                            )
+                        if decision.action == "press":
+                            await page.keyboard.press(decision.key or "Enter")
+                        elif decision.action == "reload":
+                            await page.reload(wait_until="domcontentloaded")
+                        elif decision.action == "go_back":
+                            await page.go_back(wait_until="domcontentloaded")
+                        elif decision.action == "navigate":
+                            if not decision.url:
+                                msg = "navigate action requires a non-empty url."
+                                recoverable_errors.append(msg)
+                                recoverable_feedback = msg
+                                continue
+                            await page.goto(decision.url, wait_until="domcontentloaded")
+
+                    await tracker.wait_for_settle(
+                        page,
+                        quiet_ms=self._quiet_ms,
+                        timeout_ms=self._settle_timeout_ms,
+                    )
+                    after = await capture_xray_snapshot(page)
+                    step_tel = tracker.drain_step_telemetry()
+                    subgoal_responses.extend(step_tel.responses)
+                    diff = compute_xray_diff(before, after, step_tel)
+                    last_diff = diff
+                    last_telemetry = step_tel
+                    executed_count += 1
+                    global_step_idx += 1
+
+                    # Deterministic loop-breaker accounting
+                    sig_key = (before.url, action_sig)
+                    if not diff.has_meaningful_delta:
+                        zero_delta_counts[sig_key] = zero_delta_counts.get(sig_key, 0) + 1
+                        if zero_delta_counts[sig_key] >= 2:
+                            loop_breaker_triggered = True
+                            blocked_zero_delta_sigs.add(sig_key)
+                            msg = (
+                                f"Loop breaker: action '{action_sig}' produced has_meaningful_delta=False "
+                                "twice consecutively; repeating it is now blocked."
+                            )
+                            recoverable_errors.append(msg)
+                            recoverable_feedback = msg
+                    else:
+                        zero_delta_counts.pop(sig_key, None)
+
+                    executed_steps.append(
+                        ExecutedTAOStep(
+                            step_index=global_step_idx,
+                            subgoal_id=sg.id,
+                            action=decision.action,
+                            locator_spec=loc_spec,
+                            element_role=elem.role if elem else None,
+                            element_name=elem.name if elem else None,
+                            element_zone=elem.zone if elem else None,
+                            element_name_source=elem.name_source if elem else None,
+                            element_test_id=elem.test_id if elem else None,
+                            element_test_id_attr=elem.test_id_attr if elem else None,
+                            element_css_fallback=elem.css_fallback if elem else None,
+                            input_template=sanitized_template,
+                            secret_env_var=secret_env_var,
+                            runtime_var_name=runtime_var_name,
+                            key=decision.key if decision.action == "press" else None,
+                            url=decision.url if decision.action == "navigate" else None,
+                            before_url=before.url,
+                            after_url=after.url,
+                            has_meaningful_delta=diff.has_meaningful_delta,
+                            telemetry_statuses=[
+                                {"method": r.method, "path": r.path, "status": r.status}
+                                for r in step_tel.responses
+                            ],
+                        )
+                    )
+                    actions_taken_in_sg.append(
+                        f"#{executed_count} {decision.action}({loc_spec or decision.key or decision.url or ''}) "
+                        f"delta={diff.has_meaningful_delta}"
+                    )
+
+                if sg.status != "passed":
+                    sg.status = "stalled" if loop_breaker_triggered else "failed"
+                    subgoal_statuses[sg.id] = sg.status
+                    return TAOExecutionTrace(
+                        contract=working,
+                        steps=executed_steps,
+                        runtime_vars=runtime_vars,
+                        subgoal_statuses=subgoal_statuses,
+                        all_passed=False,
+                        failure_reason=f"SubGoal {sg.id} did not reach passed state within turn budget.",
+                        loop_breaker_triggered=loop_breaker_triggered,
+                        recoverable_errors=recoverable_errors,
+                    )
+
+            return TAOExecutionTrace(
+                contract=working,
+                steps=executed_steps,
+                runtime_vars=runtime_vars,
+                subgoal_statuses=subgoal_statuses,
+                all_passed=True,
+                failure_reason=None,
+                loop_breaker_triggered=loop_breaker_triggered,
+                recoverable_errors=recoverable_errors,
+            )
+        finally:
+            tracker.detach()

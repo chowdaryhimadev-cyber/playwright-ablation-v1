@@ -2721,6 +2721,9 @@ def main():
     intent.add_argument("--workflow", help="Plain-language workflow to test (maximum 64KB UTF-8)")
     intent.add_argument("--pr-diff", help="Path to git diff or patch file to catch regressions")
     intent.add_argument("--suite", help="Path to multi-goal suite manifest JSON for parallel execution")
+    intent.add_argument("--contract", help="Path to user-authored YAML/JSON TestContract (implies --engine v4)")
+    parser.add_argument("--engine", choices=["v3", "v4"], default="v3",
+                        help="Execution engine: v3 (default) or v4 (single-source TestContract + Scoped TAO + XRayObserver)")
     parser.add_argument("--suite-workers", type=int, default=None, help="Bounded parallel worker count for --suite runs")
     parser.add_argument("--url", required=False, help="Base URL of application under test")
     parser.add_argument("--run-id", help="Fresh canonical 32-character hex run identity")
@@ -2761,6 +2764,27 @@ def main():
                         help="Select required suites to execute and evaluate (default: core for workflow runs, or all suites)")
     args = parser.parse_args()
     os.environ["QA_COMPILER_VERSION"] = getattr(args, "compiler", "v2") or "v2"
+    if args.engine == "v4" or args.contract:
+        from utils.v4_contract_compiler import run_v4_pipeline
+
+        if not args.contract and not args.url:
+            parser.error("--url is required for --engine v4 unless --contract provides start_url")
+        use_auth_v4 = True if args.use_auth else (not args.no_auth if args.no_auth else False)
+        v4_exit, v4_summary = asyncio.run(
+            run_v4_pipeline(
+                base_url=args.url,
+                workflow=args.workflow,
+                contract_path=args.contract,
+                reset_state_cmd=args.reset_state_cmd,
+                headless=not args.headed,
+                verify_ablation=args.verify_ablation,
+                max_mutations=args.max_mutations,
+                use_auth=use_auth_v4,
+                run_id=args.run_id,
+            )
+        )
+        print(json.dumps(v4_summary, indent=2))
+        sys.exit(v4_exit)
     if args.suite:
         from utils.suite_runner import run_suite
 

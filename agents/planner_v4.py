@@ -1,0 +1,209 @@
+"""Upfront Single-Source Contract Planner for v4 Scoped TAO Engine.
+
+Two entry paths producing the exact same validated `TestContract`:
+  1. `load_contract(path)` — zero-LLM load from user-authored YAML or JSON.
+  2. `plan_contract_from_goal(raw_goal, start_url, ...)` — one structured LLM call decomposing
+     a plain-English ticket upfront into ordered `SubGoal`s and immutable `Postcondition`s.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from schemas.execution_plan import TestContract
+
+_ENV_PLACEHOLDER_RE = re.compile(r"^\$\{ENV:[A-Za-z_][A-Za-z0-9_]*\}$")
+_SECRET_KEY_RE = re.compile(
+    r"(?:^|[_.\-])(?:password|passwd|pwd|secret|token|api_?key|access_?key|private_?key|client_?secret|credential)s?(?:$|[_.\-])",
+    re.IGNORECASE,
+)
+
+_PLANNER_PROMPT_TEMPLATE = """You are a senior QA test architect decomposing a user workflow ONCE upfront into a strict JSON `TestContract`.
+Return ONLY valid JSON (no markdown fences, no commentary) matching this exact schema:
+{{
+  "contract_id": "CT-...",
+  "title": "Short descriptive title",
+  "start_url": "{start_url}",
+  "raw_goal": {raw_goal_json},
+  "auth_profile": {auth_profile_json},
+  "reset_state_cmd": {reset_state_cmd_json},
+  "subgoals": [
+    {{
+      "id": "SG-1",
+      "order": 1,
+      "kind": "auth | navigate | act | assert | reload_verify",
+      "intent": "Single focused sub-goal",
+      "inputs": {{ "key": "value" }},
+      "postconditions": [
+        {{
+          "id": "PC-1",
+          "kind": "url_matches | text_visible | element_state | network_status | entity_persisted | error_displayed | dialog_handled",
+          "description": "Atomic verifiable expectation",
+          "expected_signals": ["short_signal_hint"],
+          "required": true,
+          "immutable": true
+        }}
+      ],
+      "max_actions": 5
+    }}
+  ]
+}}
+
+STRICT RULES:
+1. SubGoal IDs MUST be sequential: "SG-1", "SG-2", ..., "SG-N" with order 1..N.
+2. Postcondition IDs MUST be unique across the contract: "PC-1", "PC-2", ...
+3. Every Postcondition MUST have "immutable": true. Include at least 1 required Postcondition.
+4. NEVER put raw plaintext passwords/tokens/secrets in `inputs`. Map any valid password to "${{ENV:TEST_PASSWORD}}" and any deliberately invalid password to "${{ENV:TEST_INVALID_PASSWORD}}" (or another `${{ENV:...}}` placeholder).
+5. When the workflow creates a new uniquely named entity (project/repo/item/account) that must survive repeat runs without collision, include "{{{{unique_slug}}}}" inside that input value (e.g., "item-{{{{unique_slug}}}}").
+6. Keep each SubGoal focused so it completes in <= 5 UI actions. If the goal requires reloading to verify persistence, emit a dedicated "reload_verify" SubGoal with an "entity_persisted" Postcondition.
+"""
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        parts = text.split("```")
+        if len(parts) >= 2:
+            body = parts[1].strip()
+            if body.lower().startswith("json"):
+                body = body[4:].strip()
+            text = body
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        parsed = json.loads(text[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError("Planner LLM response did not contain a valid JSON object.")
+
+
+def load_contract(path: str | Path) -> TestContract:
+    """Load and validate a user-authored YAML or JSON TestContract with zero LLM calls."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Contract file not found: {file_path}")
+    raw = file_path.read_text(encoding="utf-8")
+    suffix = file_path.suffix.lower()
+    if suffix == ".json":
+        data = json.loads(raw)
+    elif suffix in (".yaml", ".yml"):
+        data = yaml.safe_load(raw)
+    else:
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = yaml.safe_load(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"Contract file '{file_path}' must decode to a JSON/YAML object.")
+    return TestContract.from_dict(data, validate=True)
+
+
+def _sanitize_planned_payload(
+    payload: dict[str, Any],
+    *,
+    raw_goal: str,
+    start_url: str,
+    auth_profile: str | None,
+    reset_state_cmd: str | None,
+) -> dict[str, Any]:
+    """Normalize metadata, enforce immutable postconditions, and sanitize secret inputs before strict validation."""
+    digest = hashlib.sha256(f"{start_url}|{raw_goal}".encode("utf-8")).hexdigest()[:10]
+    cleaned = dict(payload)
+    cleaned["contract_id"] = str(cleaned.get("contract_id") or f"CT-{digest}").strip()
+    cleaned["title"] = str(cleaned.get("title") or raw_goal[:80]).strip()
+    cleaned["start_url"] = start_url
+    cleaned["raw_goal"] = raw_goal
+    cleaned["auth_profile"] = auth_profile
+    cleaned["reset_state_cmd"] = reset_state_cmd
+
+    subgoals = cleaned.get("subgoals")
+    if not isinstance(subgoals, list):
+        raise ValueError("Planned contract payload must include a 'subgoals' list.")
+
+    pc_counter = 1
+    normalized_sgs: list[dict[str, Any]] = []
+    for idx, raw_sg in enumerate(subgoals, start=1):
+        if not isinstance(raw_sg, dict):
+            raise ValueError(f"SubGoal at index {idx} must be an object.")
+        sg = dict(raw_sg)
+        sg["id"] = str(sg.get("id") or f"SG-{idx}").strip()
+        sg["order"] = int(sg.get("order") or idx)
+        sg_inputs = dict(sg.get("inputs") or {})
+        for k, v in list(sg_inputs.items()):
+            if _SECRET_KEY_RE.search(str(k)):
+                v_str = str(v or "").strip()
+                if not _ENV_PLACEHOLDER_RE.match(v_str):
+                    if "invalid" in str(k).lower() or "wrong" in str(k).lower():
+                        sg_inputs[k] = "${ENV:TEST_INVALID_PASSWORD}"
+                    else:
+                        sg_inputs[k] = "${ENV:TEST_PASSWORD}"
+        sg["inputs"] = {str(k): str(v) for k, v in sg_inputs.items()}
+
+        pcs = sg.get("postconditions") or []
+        if not isinstance(pcs, list):
+            raise ValueError(f"SubGoal '{sg['id']}' postconditions must be a list.")
+        norm_pcs: list[dict[str, Any]] = []
+        for raw_pc in pcs:
+            if not isinstance(raw_pc, dict):
+                continue
+            pc = dict(raw_pc)
+            pc["id"] = str(pc.get("id") or f"PC-{pc_counter}").strip()
+            pc["immutable"] = True
+            pc_counter += 1
+            norm_pcs.append(pc)
+        sg["postconditions"] = norm_pcs
+        normalized_sgs.append(sg)
+
+    cleaned["subgoals"] = normalized_sgs
+    return cleaned
+
+
+def plan_contract_from_goal(
+    raw_goal: str,
+    start_url: str,
+    *,
+    auth_profile: str | None = None,
+    reset_state_cmd: str | None = None,
+    llm_callable: Callable[[str], str] | None = None,
+) -> TestContract:
+    """Decompose a plain-English goal ONCE upfront into a validated `TestContract`."""
+    if not raw_goal or not raw_goal.strip():
+        raise ValueError("raw_goal must be non-empty.")
+    if not start_url or not start_url.strip():
+        raise ValueError("start_url must be non-empty.")
+
+    prompt = _PLANNER_PROMPT_TEMPLATE.format(
+        start_url=start_url.strip(),
+        raw_goal_json=json.dumps(raw_goal.strip()),
+        auth_profile_json=json.dumps(auth_profile),
+        reset_state_cmd_json=json.dumps(reset_state_cmd),
+    )
+
+    if llm_callable is None:
+        from utils.llm_client import call_llm
+
+        raw_response = call_llm(prompt)
+    else:
+        raw_response = llm_callable(prompt)
+
+    payload = _extract_json_object(raw_response)
+    sanitized = _sanitize_planned_payload(
+        payload,
+        raw_goal=raw_goal.strip(),
+        start_url=start_url.strip(),
+        auth_profile=auth_profile,
+        reset_state_cmd=reset_state_cmd,
+    )
+    return TestContract.from_dict(sanitized, validate=True)
