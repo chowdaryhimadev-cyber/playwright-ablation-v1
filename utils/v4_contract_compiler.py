@@ -40,6 +40,7 @@ from schemas.test_plan_ir import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
 _QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title)="(.*)"$')
 
@@ -121,6 +122,17 @@ def _locator_ir_from_spec(
             match_mode=MatchMode.EXACT,
             value=name,
             exact=True,
+            locator_source="live_captured",
+        )
+
+    m_br = _BARE_ROLE_SPEC_RE.match(spec)
+    if m_br:
+        role = m_br.group(1)
+        return LocatorChainIR(
+            property_name=prop_name,
+            role=role,
+            observed_role=observed_role or role,
+            match_mode=MatchMode.NONE,
             locator_source="live_captured",
         )
 

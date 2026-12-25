@@ -62,6 +62,7 @@ STRICT RULES:
 4. NEVER put raw plaintext passwords/tokens/secrets in `inputs`. Map any valid password to "${{ENV:TEST_PASSWORD}}" and any deliberately invalid password to "${{ENV:TEST_INVALID_PASSWORD}}" (or another `${{ENV:...}}` placeholder).
 5. When the workflow creates a new uniquely named entity (project/repo/item/account) that must survive repeat runs without collision, include "{{{{unique_slug}}}}" inside that input value (e.g., "item-{{{{unique_slug}}}}").
 6. Keep each SubGoal focused so it completes in <= 5 UI actions. If the goal requires reloading to verify persistence, emit a dedicated "reload_verify" SubGoal with an "entity_persisted" Postcondition.
+7. EPISTEMIC HONESTY: NEVER fabricate unseen URL paths (e.g., "/dashboard", "/home", "/projects") or unseen API endpoint paths in `expected_signals` unless that exact path literally appears in `raw_goal`. When the user asks for a login/navigation transition without naming an exact URL path, emit `kind="url_matches"` with `expected_signals=[]` so the runtime binds the actual observed destination URL live.
 """
 
 
@@ -161,6 +162,19 @@ def _sanitize_planned_payload(
             pc = dict(raw_pc)
             pc["id"] = str(pc.get("id") or f"PC-{pc_counter}").strip()
             pc["immutable"] = True
+            if pc.get("kind") == "url_matches" and isinstance(pc.get("expected_signals"), list):
+                raw_goal_lower = raw_goal.lower()
+                kept_signals: list[str] = []
+                for sig in pc["expected_signals"]:
+                    s = str(sig or "").strip()
+                    if not s:
+                        continue
+                    if s.startswith(("/", "http://", "https://")):
+                        if s.lower() in raw_goal_lower:
+                            kept_signals.append(s)
+                    else:
+                        kept_signals.append(s)
+                pc["expected_signals"] = kept_signals
             pc_counter += 1
             norm_pcs.append(pc)
         sg["postconditions"] = norm_pcs

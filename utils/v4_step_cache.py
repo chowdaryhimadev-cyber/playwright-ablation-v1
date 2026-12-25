@@ -30,6 +30,7 @@ from agents.explorer_v2.xray_observer import (
 from schemas.execution_plan import SubGoal, TestContract
 
 _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
 _QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title)="(.*)"$')
 
@@ -147,6 +148,9 @@ def _locator_from_cached_spec(page: Any, locator_spec: str) -> Any:
     m_r = _ROLE_SPEC_RE.match(spec)
     if m_r:
         return page.get_by_role(m_r.group(1), name=m_r.group(2), exact=True)
+    m_br = _BARE_ROLE_SPEC_RE.match(spec)
+    if m_br:
+        return page.get_by_role(m_br.group(1))
     m_q = _QUOTED_SPEC_RE.match(spec)
     if m_q:
         kind, val = m_q.group(1), m_q.group(2)

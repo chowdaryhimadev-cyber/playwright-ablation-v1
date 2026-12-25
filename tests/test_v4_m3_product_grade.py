@@ -57,6 +57,8 @@ async def test_v4_idiomatic_emitter_and_network_status_assertion(tmp_path: Path)
         assert ".status()).toBe(201)" in spec_code
         # Verify zero duplicate heading assertion (PC-3 uses waitForResponse 201, PC-4 uses heading toContainText)
         assert spec_code.count("toContainText(uniqueSlugVal)") == 1
+        assert 'page.getByRole("alert")' in spec_code
+        assert "nth-of-type" not in spec_code
         assert "ValidPass123!" not in spec_code
         assert "WrongPassword999!" not in spec_code
 
@@ -319,3 +321,93 @@ def test_v4_mcp_server_tool_contracts(tmp_path: Path):
         "run_v4_tao",
         "verify_ablation_gate",
     ]
+
+
+# ======================================================================
+# 4. Epistemic Planner Route Sanitization + url_matches Binding Invariants
+# ======================================================================
+
+
+@pytest.mark.asyncio
+async def test_v4_epistemic_url_matches_binding_and_planner_sanitization():
+    from agents.explorer_v2.tao_runner import _bind_postcondition_evidence
+    from agents.explorer_v2.xray_observer import XRaySnapshot
+    from agents.planner_v4 import plan_contract_from_goal
+    from schemas.execution_plan import Postcondition
+
+    # Planner must strip fabricated unseen paths not mentioned in raw_goal, while preserving explicit ones
+    hallucinated_plan = {
+        "contract_id": "CT-EPISTEMIC-01",
+        "title": "Login transition",
+        "start_url": "http://127.0.0.1:8000/login",
+        "raw_goal": "Sign in and confirm the landing page loads, then visit /checkout.",
+        "subgoals": [
+            {
+                "id": "SG-1",
+                "order": 1,
+                "kind": "auth",
+                "intent": "Sign in",
+                "inputs": {"password": "${ENV:TEST_PASSWORD}"},
+                "postconditions": [
+                    {
+                        "id": "PC-1",
+                        "kind": "url_matches",
+                        "description": "Navigated away from login",
+                        "expected_signals": ["/fabricated-home", "loaded"],
+                        "required": True,
+                        "immutable": True,
+                    },
+                    {
+                        "id": "PC-2",
+                        "kind": "url_matches",
+                        "description": "Reached explicit checkout route",
+                        "expected_signals": ["/checkout"],
+                        "required": True,
+                        "immutable": True,
+                    },
+                ],
+            }
+        ],
+    }
+    planned = plan_contract_from_goal(
+        hallucinated_plan["raw_goal"],
+        hallucinated_plan["start_url"],
+        llm_callable=lambda _p: json.dumps(hallucinated_plan),
+    )
+    assert planned.subgoals[0].postconditions[0].expected_signals == ["loaded"]
+    assert planned.subgoals[0].postconditions[1].expected_signals == ["/checkout"]
+
+    # (a) Empty or semantic expected_signals passes when /login redirects to /
+    pc_semantic = Postcondition(
+        id="PC-1",
+        kind="url_matches",
+        description="Redirected away from login",
+        expected_signals=["loaded"],
+    )
+    snap_root = XRaySnapshot(url="http://127.0.0.1:8000/", title="App", viewport=(1280, 720), elements=[])
+    ev_ok = await _bind_postcondition_evidence(
+        None, pc_semantic, snap_root, [], [], {}, subgoal_start_url="http://127.0.0.1:8000/login"
+    )
+    assert ev_ok is not None
+    assert ev_ok["url_path"] == "/"
+
+    # (b) Fails closed when stuck on /login
+    snap_stuck = XRaySnapshot(url="http://127.0.0.1:8000/login", title="Sign In", viewport=(1280, 720), elements=[])
+    ev_stuck = await _bind_postcondition_evidence(
+        None, pc_semantic, snap_stuck, [], [], {}, subgoal_start_url="http://127.0.0.1:8000/login"
+    )
+    assert ev_stuck is None
+
+    # (c) Explicit path signal ["/checkout"] still fails closed when landing on /cart
+    pc_explicit = Postcondition(
+        id="PC-2",
+        kind="url_matches",
+        description="Reached checkout",
+        expected_signals=["/checkout"],
+    )
+    snap_cart = XRaySnapshot(url="http://127.0.0.1:8000/cart", title="Cart", viewport=(1280, 720), elements=[])
+    ev_wrong = await _bind_postcondition_evidence(
+        None, pc_explicit, snap_cart, [], [], {}, subgoal_start_url="http://127.0.0.1:8000/items"
+    )
+    assert ev_wrong is None
+

@@ -74,6 +74,7 @@ class TAODeciderContext:
     step_in_subgoal: int = 0
     remaining_actions: int = 5
     recoverable_feedback: str = ""
+    raw_goal: str = ""
 
 
 TAODecider = Callable[[TAODeciderContext], TAOAction | Awaitable[TAOAction]]
@@ -143,7 +144,8 @@ class LLMTAODecider:
         )
         prompt = (
             "You are a deterministic QA execution agent completing ONE focused SubGoal using text telemetry ONLY.\n"
-            f"CURRENT SUBGOAL: {ctx.subgoal.id} ({ctx.subgoal.kind}) — {ctx.subgoal.intent}\n"
+            + (f"OVERALL WORKFLOW GOAL: {ctx.raw_goal}\n" if ctx.raw_goal else "")
+            + f"CURRENT SUBGOAL: {ctx.subgoal.id} ({ctx.subgoal.kind}) — {ctx.subgoal.intent}\n"
             f"INPUTS: {json.dumps(ctx.subgoal.inputs, ensure_ascii=False)}\n"
             f"POSTCONDITIONS: {pcs_json}\n"
             f"REMAINING ACTION BUDGET: {ctx.remaining_actions}\n"
@@ -152,7 +154,10 @@ class LLMTAODecider:
             + (f"CORRECTIVE FEEDBACK: {ctx.recoverable_feedback}\n" if ctx.recoverable_feedback else "")
             + "\nCURRENT X-RAY OBSERVATION:\n"
             + ctx.formatted_observation
-            + "\n\nRespond with ONLY a valid JSON object matching one of:\n"
+            + "\n\nRULES:\n"
+            "- Inspect `{required=true}` inputs carefully: if a required textbox has NO `current_value`, it is currently EMPTY and MUST be filled before clicking submit.\n"
+            "- Use exact template tokens like ${ENV:TEST_PASSWORD}, ${ENV:TEST_INVALID_PASSWORD}, or {{unique_slug}} from INPUTS when filling secrets or unique names.\n"
+            "- Respond with ONLY a valid JSON object matching one of:\n"
             '{"action":"click","node_id":"x1"}\n'
             '{"action":"fill","node_id":"x2","value":"..."}\n'
             '{"action":"select","node_id":"x3","value":"..."}\n'
@@ -162,7 +167,6 @@ class LLMTAODecider:
             '{"action":"navigate","url":"/path"}\n'
             '{"action":"subgoal_done","evidence_node_ids":["x4"],"reasoning":"..."}\n'
             '{"action":"subgoal_blocked","reason":"..."}\n'
-            "Use exact template tokens like ${ENV:TEST_PASSWORD} or {{unique_slug}} from INPUTS when filling secrets or unique names."
         )
         if self._llm_callable is None:
             from utils.llm_client import call_llm
@@ -235,11 +239,22 @@ def _match_signal_score(text: str, signals: list[str], runtime_vars: dict[str, d
         if _UNIQUE_SLUG_TOKEN in expanded and "unique_slug" in runtime_vars:
             expanded = expanded.replace(_UNIQUE_SLUG_TOKEN, str(runtime_vars["unique_slug"]["run_slug"]))
         if expanded.lower() in low:
-            score += 2
+            score += 3
+        else:
+            tokens = [t for t in re.split(r"[^a-z0-9]+", expanded.lower()) if len(t) >= 4]
+            if tokens and any(t in low for t in tokens):
+                score += 2
     if "unique_slug" in runtime_vars:
         obs = str(runtime_vars["unique_slug"].get("observed_value") or "").lower()
-        if obs and obs in low:
-            score += 3
+        prefix = str(runtime_vars["unique_slug"].get("prefix") or "").lower()
+        sig_blob = " ".join(signals).lower()
+        wants_entity = (
+            not signals
+            or _UNIQUE_SLUG_TOKEN in sig_blob
+            or (prefix and prefix in sig_blob)
+        )
+        if wants_entity and obs and obs in low:
+            score += 4
     return score
 
 
@@ -250,16 +265,22 @@ async def _bind_postcondition_evidence(
     evidence_node_ids: list[str],
     subgoal_responses: list[NetworkResponseEvent],
     runtime_vars: dict[str, dict[str, Any]],
+    *,
+    subgoal_start_url: str = "",
 ) -> dict[str, Any] | None:
     """Verify and bind live DOM/URL/network evidence for a single Postcondition."""
     by_id: dict[str, XRayElement] = {el.node_id: el for el in snapshot.elements}
 
     if pc.kind == "url_matches":
         url_path = urlsplit(snapshot.url).path or "/"
-        if pc.expected_signals:
+        explicit_path_signals = [
+            s.strip()
+            for s in (pc.expected_signals or [])
+            if isinstance(s, str) and s.strip().startswith(("/", "http://", "https://"))
+        ]
+        if explicit_path_signals:
             ok = False
-            for sig in pc.expected_signals:
-                exp = sig
+            for exp in explicit_path_signals:
                 if _UNIQUE_SLUG_TOKEN in exp and "unique_slug" in runtime_vars:
                     exp = exp.replace(_UNIQUE_SLUG_TOKEN, str(runtime_vars["unique_slug"]["run_slug"]))
                 if exp == "/" and url_path == "/":
@@ -269,6 +290,15 @@ async def _bind_postcondition_evidence(
                     ok = True
                     break
             if not ok:
+                return None
+        elif subgoal_start_url:
+            start_parts = urlsplit(subgoal_start_url)
+            cur_parts = urlsplit(snapshot.url)
+            if (cur_parts.path, cur_parts.query, cur_parts.fragment) == (
+                start_parts.path,
+                start_parts.query,
+                start_parts.fragment,
+            ):
                 return None
         return {
             "kind": "url_matches",
@@ -420,6 +450,7 @@ class TAORunner:
             for sg in working.subgoals:
                 sg.status = "in_progress"
                 subgoal_statuses[sg.id] = "in_progress"
+                subgoal_start_url = page.url
                 actions_taken_in_sg: list[str] = []
                 subgoal_responses: list[NetworkResponseEvent] = []
                 zero_delta_counts: dict[tuple[str, str], int] = {}
@@ -451,6 +482,7 @@ class TAORunner:
                         step_in_subgoal=executed_count,
                         remaining_actions=max(0, sg.max_actions - executed_count),
                         recoverable_feedback=recoverable_feedback,
+                        raw_goal=working.raw_goal,
                     )
                     recoverable_feedback = ""
                     decision = await _invoke_decider(self._decider, ctx)
@@ -479,6 +511,7 @@ class TAORunner:
                                 decision.evidence_node_ids,
                                 subgoal_responses,
                                 runtime_vars,
+                                subgoal_start_url=subgoal_start_url,
                             )
                             if ev is not None:
                                 pc.verified_evidence = ev
@@ -656,6 +689,21 @@ class TAORunner:
                             )
                             recoverable_errors.append(msg)
                             recoverable_feedback = msg
+                        elif decision.action == "click":
+                            empty_req = [
+                                f"{el.node_id} ({el.name or el.role})"
+                                for el in after.elements
+                                if el.states.get("required")
+                                and el.states.get("editable")
+                                and not str(el.states.get("current_value") or "").strip()
+                            ]
+                            if empty_req:
+                                msg = (
+                                    "Click produced no page/network change while required input(s) are empty: "
+                                    f"{empty_req}. Fill all empty required fields before submitting."
+                                )
+                                recoverable_errors.append(msg)
+                                recoverable_feedback = msg
                     else:
                         zero_delta_counts.pop(sig_key, None)
 

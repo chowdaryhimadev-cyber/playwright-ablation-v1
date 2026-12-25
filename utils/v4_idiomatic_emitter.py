@@ -21,6 +21,7 @@ from schemas.execution_plan import Postcondition
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
 _QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title)="(.*)"$')
 
@@ -49,6 +50,10 @@ def _ts_locator_expr(locator_spec: str) -> str:
     if m_r:
         role, name = m_r.group(1), m_r.group(2)
         return f"page.getByRole({_ts_str(role)}, {{ name: {_ts_str(name)}, exact: true }})"
+
+    m_br = _BARE_ROLE_SPEC_RE.match(spec)
+    if m_br:
+        return f"page.getByRole({_ts_str(m_br.group(1))})"
 
     m_q = _QUOTED_SPEC_RE.match(spec)
     if m_q:
@@ -231,7 +236,21 @@ def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
         steps_by_sg.setdefault(st.subgoal_id, []).append(st)
 
     for sg in contract.subgoals:
-        sg_steps = steps_by_sg.get(sg.id) or []
+        raw_sg_steps = steps_by_sg.get(sg.id) or []
+        # Prune failed zero-delta exploration clicks (e.g. blocked submit while required field was empty)
+        # and redundant earlier fills overwritten on the exact same locator before any effective click.
+        sg_steps: list[ExecutedTAOStep] = []
+        for idx_s, st in enumerate(raw_sg_steps):
+            if st.action == "click" and not st.has_meaningful_delta:
+                continue
+            if st.action == "fill" and st.locator_spec:
+                overwritten_later = any(
+                    later.action == "fill" and later.locator_spec == st.locator_spec
+                    for later in raw_sg_steps[idx_s + 1 :]
+                )
+                if overwritten_later:
+                    continue
+            sg_steps.append(st)
         step_title = f"{sg.id}: {sg.intent}"
         lines.append(f"  await test.step({_ts_str(step_title)}, async () => {{")
 

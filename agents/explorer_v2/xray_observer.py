@@ -800,6 +800,11 @@ async def resolve_xray_locator(page: Any, element: XRayElement) -> tuple[Any, st
             sel = f'{element.tag}[{element.tooltip_attr}="{element.tooltip_val}"]'
             candidates.append((page.locator(sel), f"css={sel}"))
 
+    # Live-region / landmark roles (e.g. alert, status, dialog) have nameFrom=author in HTML-AAM,
+    # so getByRole("alert", { name: "..." }) often matches 0 while bare getByRole("alert") uniquely matches 1.
+    if element.role in ("alert", "status", "dialog", "alertdialog"):
+        candidates.append((page.get_by_role(element.role), f"role={element.role}"))
+
     if element.css_fallback:
         candidates.append((page.locator(element.css_fallback), f"css={element.css_fallback}"))
 
