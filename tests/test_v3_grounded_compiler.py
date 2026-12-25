@@ -1187,3 +1187,304 @@ def test_v3_anchored_root_url_and_ast_rejects_tautology_slash_regex():
         assert "Tautology URL Assertion" in (res_ast.stdout + res_ast.stderr)
     finally:
         shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def test_v3_unique_slug_runtime_var_binds_expected_var_name_and_passes_ast():
+    """End-to-end compiler test running real unique-slug RuntimeVarIR binding onto an
+    AssertionIR (`expected_var_name`, zero Pydantic field errors) through `ts_emitter.js` + `ast_validator.js`."""
+    import os
+    import shutil
+
+    trace = {
+        "final_url": "https://app.example.test/acct/sample-audit-proj",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "type", "text": "sample-audit-proj"},
+                "target": {"role": "textbox", "name": "Project Name"},
+                "before_url": "https://app.example.test/new",
+                "after_url": "https://app.example.test/new",
+                "after_snapshot": '- textbox "Project Name": sample-audit-proj',
+                "after_rendered": {"text": "Project Name"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "textbox",
+                    "name": "Project Name",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+            },
+            {
+                "sequence": 1,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Create Project"},
+                "before_url": "https://app.example.test/new",
+                "after_url": "https://app.example.test/acct/sample-audit-proj",
+                "after_snapshot": '- heading "sample-audit-proj"',
+                "after_rendered": {"text": "sample-audit-proj"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "button",
+                    "name": "Create Project",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+                "verified_assertion_anchors": [
+                    {
+                        "verified_locator": {
+                            "strategy": "role",
+                            "role": "heading",
+                            "name": "sample-audit-proj",
+                            "exact": True,
+                            "live_match_count": 1,
+                            "verified_in_dom": True,
+                        },
+                        "observed_text": "sample-audit-proj",
+                        "observed_value": None,
+                        "observed_checked": None,
+                        "tag_name": "h1",
+                        "role": "heading",
+                        "is_form_control": False,
+                        "is_password": False,
+                        "live_match_count": 1,
+                    }
+                ],
+            },
+        ],
+    }
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "projectNameInput", "1": "createProjectButton"},
+            "checkpoints": [
+                {
+                    "after_step": 1,
+                    "anchor_index": 0,
+                    "description": "Created project heading displays slug",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "role", "role": "heading", "name": "sample-audit-proj", "exact": True},
+                    "expected_value": "sample-audit-proj",
+                },
+                {
+                    "after_step": 1,
+                    "description": "Navigated to created project URL",
+                    "kind": "to_have_url",
+                    "locator": {"strategy": "page_url", "value": "/acct/sample-audit-proj"},
+                },
+            ],
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="project_create",
+        class_name="ProjectCreatePage",
+        test_title="Create project sample-audit-proj and confirm it is displayed",
+        compact_trace=trace,
+        base_url="https://app.example.test/new",
+        llm_caller=fake_llm,
+    )
+    assert len(plan.runtime_vars) == 1
+    var_nm = plan.runtime_vars[0].var_name
+    asserts = [s.assertion for s in plan.spec_flow if s.step_type == "assertion" and s.assertion]
+    assert any(a.expected_var_name == var_nm for a in asserts), f"Expected expected_var_name={var_nm}, got {asserts}"
+
+    repo_root = Path(__file__).resolve().parents[1]
+    stage_root = repo_root / "qa-artifacts" / "_tmp_v3_expected_var_name_test"
+    try:
+        out_root = stage_root / "output"
+        pom_out = out_root / "pages" / "project_createPage.ts"
+        spec_out = out_root / "tests" / "project_create.spec.ts"
+        ir_path = stage_root / "project_create.ir.json"
+        pom_out.parent.mkdir(parents=True, exist_ok=True)
+        spec_out.parent.mkdir(parents=True, exist_ok=True)
+        ir_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+        for base_name in ("BasePage.ts", "BaseComponent.ts"):
+            (pom_out.parent / base_name).write_text(
+                (repo_root / "output" / "pages" / base_name).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        res_emit = subprocess.run(
+            ["node", str(repo_root / "validators" / "ts_emitter.js"), str(ir_path), str(pom_out), str(spec_out)],
+            capture_output=True, text=True, cwd=str(repo_root), timeout=30,
+        )
+        assert res_emit.returncode == 0, f"ts_emitter failed: {res_emit.stderr}\n{res_emit.stdout}"
+        spec_code = spec_out.read_text(encoding="utf-8")
+        assert f"toContainText({var_nm})" in spec_code
+
+        full_env = os.environ.copy()
+        full_env["QA_WORKSPACE_OUTPUT"] = str(out_root)
+        res_ast = subprocess.run(
+            ["node", str(repo_root / "validators" / "ast_validator.js"), str(pom_out), str(spec_out)],
+            capture_output=True, text=True, cwd=str(repo_root), env=full_env, timeout=30,
+        )
+        assert res_ast.returncode == 0, f"ast_validator failed: {res_ast.stdout}\n{res_ast.stderr}"
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def test_v3_auth_error_and_dashboard_upgrade_to_contain_text_passing_auditor_policy():
+    """Login-error + authenticated-dashboard trace with live Chrome anchors upgrades bare
+    `to_be_visible` to value-checking `to_contain_text` and passes BOTH `ast_validator.js`
+    and `utils.assertion_policy.validate_spec_assertion_policy` with zero identity errors."""
+    import os
+    import shutil
+    from utils.assertion_policy import inspect_outcome_assertion_coverage
+
+    trace = {
+        "final_url": "https://app.example.test/",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "type", "text": "${ENV:TEST_USERNAME}", "credential_env": "TEST_USERNAME"},
+                "target": {"role": "textbox", "name": "Username"},
+                "before_url": "https://app.example.test/signin",
+                "after_url": "https://app.example.test/signin",
+                "after_snapshot": '- textbox "Username"',
+                "after_rendered": {"text": "Username"},
+                "verified_locator": {"strategy": "role", "role": "textbox", "name": "Username", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+            },
+            {
+                "sequence": 1,
+                "action": {"action": "type", "text": "wrong_pw_001"},
+                "target": {"role": "textbox", "name": "Password"},
+                "before_url": "https://app.example.test/signin",
+                "after_url": "https://app.example.test/signin",
+                "after_snapshot": '- textbox "Password"',
+                "after_rendered": {"text": "Password"},
+                "verified_locator": {"strategy": "role", "role": "textbox", "name": "Password", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+            },
+            {
+                "sequence": 2,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Sign In"},
+                "before_url": "https://app.example.test/signin",
+                "after_url": "https://app.example.test/signin",
+                "after_snapshot": '- alert "Invalid credentials."',
+                "after_rendered": {"text": "Invalid credentials."},
+                "verified_locator": {"strategy": "role", "role": "button", "name": "Sign In", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+                "verified_assertion_anchors": [
+                    {
+                        "verified_locator": {"strategy": "text", "text": "Invalid credentials.", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+                        "observed_text": "Invalid credentials.",
+                        "observed_value": None,
+                        "observed_checked": None,
+                        "tag_name": "div",
+                        "role": "alert",
+                        "is_form_control": False,
+                        "is_password": False,
+                        "live_match_count": 1,
+                    }
+                ],
+            },
+            {
+                "sequence": 3,
+                "action": {"action": "type", "text": "${ENV:TEST_PASSWORD}", "credential_env": "TEST_PASSWORD"},
+                "target": {"role": "textbox", "name": "Password"},
+                "before_url": "https://app.example.test/signin",
+                "after_url": "https://app.example.test/signin",
+                "after_snapshot": '- textbox "Password"',
+                "after_rendered": {"text": "Password"},
+                "verified_locator": {"strategy": "role", "role": "textbox", "name": "Password", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+            },
+            {
+                "sequence": 4,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Sign In"},
+                "before_url": "https://app.example.test/signin",
+                "after_url": "https://app.example.test/",
+                "after_snapshot": '- heading "Workspace Overview"',
+                "after_rendered": {"text": "Workspace Overview"},
+                "verified_locator": {"strategy": "role", "role": "button", "name": "Sign In", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+                "verified_assertion_anchors": [
+                    {
+                        "verified_locator": {"strategy": "role", "role": "heading", "name": "Workspace Overview", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+                        "observed_text": "Workspace Overview",
+                        "observed_value": None,
+                        "observed_checked": None,
+                        "tag_name": "h2",
+                        "role": "heading",
+                        "is_form_control": False,
+                        "is_password": False,
+                        "live_match_count": 1,
+                    }
+                ],
+            },
+        ],
+    }
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "usernameInput", "1": "passwordInput", "2": "signInButton", "3": "passwordInput", "4": "signInButton"},
+            "checkpoints": [
+                {"after_step": 2, "anchor_index": 0, "description": "Auth error visible", "kind": "to_be_visible", "locator": {"strategy": "text", "value": "Invalid credentials."}},
+                {"after_step": 4, "anchor_index": 0, "description": "Dashboard heading visible", "kind": "to_be_visible", "locator": {"strategy": "role", "role": "heading", "name": "Workspace Overview", "exact": True}},
+                {"after_step": 4, "description": "Root dashboard URL", "kind": "to_have_url", "locator": {"strategy": "page_url", "value": "/"}},
+            ],
+        })
+
+    goal = "Attempt to sign in as demo_user with an invalid password, confirm an authentication error is displayed, then sign in with the valid password and confirm the user dashboard loads."
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="auth_recovery",
+        class_name="AuthRecoveryPage",
+        test_title=goal,
+        compact_trace=trace,
+        base_url="https://app.example.test/signin",
+        llm_caller=fake_llm,
+    )
+    asserts = [s.assertion for s in plan.spec_flow if s.step_type == "assertion" and s.assertion]
+    assert sum(1 for a in asserts if a.kind == AssertionKind.TO_CONTAIN_TEXT) == 2
+
+    repo_root = Path(__file__).resolve().parents[1]
+    stage_root = repo_root / "qa-artifacts" / "_tmp_v3_auditor_policy_test"
+    try:
+        out_root = stage_root / "output"
+        pom_out = out_root / "pages" / "auth_recoveryPage.ts"
+        spec_out = out_root / "tests" / "auth_recovery.spec.ts"
+        ir_path = stage_root / "auth_recovery.ir.json"
+        pom_out.parent.mkdir(parents=True, exist_ok=True)
+        spec_out.parent.mkdir(parents=True, exist_ok=True)
+        ir_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+        for base_name in ("BasePage.ts", "BaseComponent.ts"):
+            (pom_out.parent / base_name).write_text(
+                (repo_root / "output" / "pages" / base_name).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        res_emit = subprocess.run(
+            ["node", str(repo_root / "validators" / "ts_emitter.js"), str(ir_path), str(pom_out), str(spec_out)],
+            capture_output=True, text=True, cwd=str(repo_root), timeout=30,
+        )
+        assert res_emit.returncode == 0, f"ts_emitter failed: {res_emit.stderr}\n{res_emit.stdout}"
+        spec_code = spec_out.read_text(encoding="utf-8")
+        assert 'toContainText("Invalid credentials.")' in spec_code
+        assert 'toContainText("Workspace Overview")' in spec_code
+
+        full_env = os.environ.copy()
+        full_env["QA_WORKSPACE_OUTPUT"] = str(out_root)
+        res_ast = subprocess.run(
+            ["node", str(repo_root / "validators" / "ast_validator.js"), str(pom_out), str(spec_out)],
+            capture_output=True, text=True, cwd=str(repo_root), env=full_env, timeout=30,
+        )
+        assert res_ast.returncode == 0, f"ast_validator failed: {res_ast.stdout}\n{res_ast.stderr}"
+
+        spec_lines = spec_code.splitlines()
+        manifest_assertions = []
+        for idx, ln in enumerate(spec_lines, start=1):
+            if "await expect(" in ln and ".toContainText(" in ln:
+                manifest_assertions.append({
+                    "meaningful": True,
+                    "awaited": True,
+                    "provenance": "EXPLICIT_INTENT",
+                    "matcher": "toContainText",
+                    "start": {"line": idx},
+                    "end": {"line": idx},
+                })
+        policy = inspect_outcome_assertion_coverage(
+            spec_code,
+            outcomes=[{"outcome_id": "O1", "requested": goal}],
+            manifest={"tests": [{"assertions": manifest_assertions}]},
+            ablation_verdict="KILLED",
+        )
+        assert policy["passed"] is True, f"Auditor assertion policy failed: {policy}"
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)

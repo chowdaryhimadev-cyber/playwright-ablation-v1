@@ -737,7 +737,7 @@ def _build_planner_prompt(goal: str, actions: list[dict[str, Any]]) -> str:
         "   - For mid-flow requirements (e.g. error banners before recovery, counters before clearing, intermediate text before next click), place the checkpoint at that intermediate `after_step`.\n"
         "   - For final requirements, place checkpoints at the final `after_step`.\n"
         "   - For deleted/removed items, use `not_to_be_visible` at the step after removal.\n"
-        "3. CHROME-VERIFIED ANCHORS: Whenever `verified_assertion_anchors` is present on a step, bind DOM assertions by setting `anchor_index` to the exact matching anchor whose `observed_text` or `observed_value` proves the requirement. Never invent text or match an anchor whose `observed_text` does not match `expected_value`/`expected_regex_pattern`.\n"
+        "3. CHROME-VERIFIED ANCHORS: Whenever `verified_assertion_anchors` is present on a step, bind DOM assertions by setting `anchor_index` to the exact matching anchor whose `observed_text` or `observed_value` proves the requirement. Never invent text or match an anchor whose `observed_text` does not match `expected_value`/`expected_regex_pattern`. Prefer `to_contain_text` (with the anchor's real `observed_text`) over bare `to_be_visible` for error banners, status badges, created entity titles, and authenticated dashboard/account text so assertions verify real values/identity rather than presence alone. When confirming a signed-in dashboard/profile, prioritize persistent account/navigation/page text (or visible username) over transient empty-state placeholders.\n"
         "4. HTML MATCHER LAWS:\n"
         "   - Form text/select controls (`textbox`, `textarea`, `input`, `select`, `combobox`, `spinbutton`): NEVER use `to_contain_text` or `to_have_text`; ALWAYS use `to_have_value` (never assert masked password values).\n"
         "   - Checkboxes / radio buttons (`checkbox`, `radio`): ALWAYS use `to_be_checked` or `not_to_be_checked`.\n"
@@ -937,6 +937,25 @@ def _validate_and_attach_checkpoints(
                     kind = AssertionKind.TO_BE_CHECKED
                     negated = False
                 exp_val = None
+                exp_rx = None
+
+        # 1d. Upgrade bare `to_be_visible` on live Chrome content anchors to value-checking `to_contain_text`
+        # so error messages, status badges, entity titles, and identity/dashboard text verify actual values.
+        if (
+            kind == AssertionKind.TO_BE_VISIBLE
+            and not negated
+            and bound_anchor is not None
+            and not bound_anchor.get("is_form_control")
+            and not bound_anchor.get("is_password")
+        ):
+            _obs_anchor_txt = re.sub(r"\s+", " ", str(bound_anchor.get("observed_text") or "")).strip()
+            if (
+                3 <= len(_obs_anchor_txt) <= 120
+                and _obs_anchor_txt.lower() not in masked_or_overwritten
+                and not _CURRENCY_RE.fullmatch(_obs_anchor_txt)
+            ):
+                kind = AssertionKind.TO_CONTAIN_TEXT
+                exp_val = _obs_anchor_txt
                 exp_rx = None
 
         # 2. Block empty text assertions, masked/overwritten passwords, & multi-cell concatenated getByText regexes
@@ -1543,7 +1562,7 @@ def compile_trace_to_test_plan_ir_v3(
                         flags=re.I,
                     )
                 elif a_ir.kind in (AssertionKind.TO_CONTAIN_TEXT, AssertionKind.TO_HAVE_TEXT, AssertionKind.TO_HAVE_VALUE) and a_ir.expected_value and a_ir.expected_value.strip().lower() == lit_slug.lower():
-                    a_ir.expected_var = var_nm
+                    a_ir.expected_var_name = var_nm
                     a_ir.expected_value = None
 
     # Split action_steps cleanly into executeStep1/2/... around mid-flow checkpoints
