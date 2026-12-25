@@ -1156,12 +1156,14 @@ def ground_checklist_evidence(
     current_url: str = "",
     executed_actions: Optional[list[dict[str, Any]]] = None,
     rendered_refs: Optional[set[str]] = None,
+    seen_refs: Optional[set[str]] = None,
 ) -> list[str]:
     """Deterministic ID-based grounding for WorkingMemoryDecision.goal_checklist.
 
     Verifies:
     - `action_steps`: every cited 1-based step index exists in Playwright's recorded successful `executed_actions`.
-    - `evidence_refs`: every cited element ref ID exists in the EXACT rendered ref map shown to the LLM on this turn.
+    - `evidence_refs`: every cited element ref ID exists in the current turn's rendered ref map OR in `seen_refs`
+      (cumulative session ref history rendered to the LLM on earlier turns).
     - Fails closed on fabricated/non-existent ref IDs, non-existent/failed action_steps, pending items, or zero proof.
     - Legacy `evidence_quotes` (without IDs) on a turn with executed Playwright actions are resolved permissively
       instead of aborting over formatting/bracket differences.
@@ -1182,6 +1184,8 @@ def ground_checklist_evidence(
         valid_refs = {str(r).strip() for r in rendered_refs if str(r).strip()}
     else:
         valid_refs = {m.strip() for m in re.findall(r"\[ref=([^\]]+)\]", snapshot or "") if m.strip()}
+    if seen_refs:
+        valid_refs |= {str(r).strip() for r in seen_refs if str(r).strip()}
 
     fallback_blob = re.sub(r"\s+", " ", f"{snapshot or ''} {rendered_text or ''} {current_url or ''}").strip().lower()
 
@@ -1209,7 +1213,7 @@ def ground_checklist_evidence(
         bad_refs = [r for r in refs if r not in valid_refs]
         if bad_refs:
             ungrounded.append(
-                f"Fabricated/missing evidence_refs {bad_refs!r} for '{item.requirement}' not in current turn's rendered ref map"
+                f"Fabricated/missing evidence_refs {bad_refs!r} for '{item.requirement}' not in rendered ref history"
             )
             continue
 

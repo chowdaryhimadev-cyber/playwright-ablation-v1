@@ -461,8 +461,8 @@ class AstValidator {
             }
 
             if (selectorValue) {
-              // Whitelist :root in BaseComponent / BasePage
-              if (selectorValue === ':root') {
+              // Whitelist :root in BaseComponent / BasePage and explicit test-id attribute selectors (data-testid / data-test / data-cy)
+              if (selectorValue === ':root' || /^\[data-(?:testid|test|cy)=["'][^"']+["']\]$/.test(selectorValue)) {
                 continue;
               }
 

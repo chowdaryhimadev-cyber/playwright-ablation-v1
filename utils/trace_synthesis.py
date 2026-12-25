@@ -581,6 +581,8 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
             step["same_origin_mutations"] = list(record.same_origin_mutations)
         if getattr(record, "portal_containers", None):
             step["portal_containers"] = list(record.portal_containers)
+        if getattr(record, "verified_locator", None):
+            step["verified_locator"] = dict(record.verified_locator)
         result["actions"].append(_normalize_trace_step(step))
     # Preserve changes that appeared after the immediate action observation.
     final_rendered_text = ""

@@ -295,6 +295,7 @@ STRICT RULES (VIOLATION CAUSES IMMEDIATE REJECTION):
 3. NEVER add `force: true`, `waitForTimeout`, `setTimeout`, `test.skip`, `test.fixme`, or hollow assertions like `expect(true).toBe(true)`.
 4. You may add a new read-only Locator property to the POM class if needed (`fixed_pom`), or leave `fixed_pom` null if only `.spec.ts` changes.
 5. Keep all `// [CHECKPOINT: ...]` and `// [PROVENANCE: ...]` comments intact.
+6. STRICT LOCATOR POLICY (AST Rule 3): NEVER use raw CSS or XPath selectors (no `locator('.class')`, `locator('#id')`, `locator('div > span')`, or `:has-text()`). ONLY use Playwright semantic locators (`getByRole`, `getByLabel`, `getByPlaceholder`, `getByText`, `getByTestId`, or `[data-test="..."]`) or existing Page Object properties.
 
 OBSERVED ARIA SNAPSHOT:
 {aria_snapshot[:6000]}

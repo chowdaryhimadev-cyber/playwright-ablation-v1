@@ -84,7 +84,7 @@ def _normalize_deferred_url(url: str | None) -> str:
     return raw.split("#", 1)[0].rstrip("/")
 
 
-TIMEOUT_EXPLORER = 600   # per module; bounded long workflows plus observation/recovery
+TIMEOUT_EXPLORER = 720   # per module; bounded long workflows plus observation/recovery
 TIMEOUT_SURGEON  = 90    # per module
 TIMEOUT_AUDITOR  = 600   # full suite batch
 TIMEOUT_REPORTER = 60    # report generation
@@ -2073,9 +2073,18 @@ class PipelineOrchestratorV5:
                                     orig_pom_text = orig_pom_bytes.decode("utf-8")
                                     orig_spec_text = orig_spec_bytes.decode("utf-8")
                                     prev_rejection = ""
+                                    prev_retest_sig = re.sub(r"\s+", " ", (pw_error_trace or "")[:240]).strip().lower()
+                                    healer_start_t = time.monotonic()
+                                    healer_max_wall_s = float(os.getenv("QA_HEALER_MAX_WALL_S", "180"))
                                     last_status = "exhausted"
                                     last_reason = "ActiveHealer exhausted 2 repair attempts"
                                     for attempt_idx in range(2):
+                                        elapsed_healer_s = time.monotonic() - healer_start_t
+                                        if elapsed_healer_s >= healer_max_wall_s:
+                                            last_status = "budget_exceeded"
+                                            last_reason = f"ActiveHealer wall-clock budget exceeded ({elapsed_healer_s:.1f}s >= {healer_max_wall_s:.0f}s)"
+                                            log.warning("active_healer_budget_exceeded", check_id=check_id, elapsed_s=round(elapsed_healer_s, 1), cap_s=healer_max_wall_s)
+                                            break
                                         telemetry_rec["active_healer_attempts"] = attempt_idx + 1
                                         proposal = await active_healer.propose_pom_patch(
                                             module=check_id,
@@ -2111,6 +2120,7 @@ class PipelineOrchestratorV5:
                                         if cand_spec != orig_spec_text:
                                             spec_path.write_text(cand_spec, encoding="utf-8")
                                         try:
+                                            retest_timeout_s = min(90.0, max(15.0, healer_max_wall_s - (time.monotonic() - healer_start_t)))
                                             retest_map = await execute_suite(
                                                 {check_id: spec_path},
                                                 suite,
@@ -2119,7 +2129,7 @@ class PipelineOrchestratorV5:
                                                 self.base_url,
                                                 self.use_auth,
                                                 self.headless,
-                                                timeout=120,
+                                                timeout=retest_timeout_s,
                                                 storage_state_path=getattr(self, "storage_state_path", None),
                                                 extra_http_headers=getattr(self, "extra_http_headers", None),
                                             )
@@ -2164,6 +2174,12 @@ class PipelineOrchestratorV5:
                                             last_status = "exhausted"
                                             last_reason = str(getattr(retest_res, "runner_error", "") or "Retest failed after ActiveHealer patch")
                                             prev_rejection = f"Retest failed: {last_reason}"
+                                            cur_retest_sig = re.sub(r"\s+", " ", last_reason[:240]).strip().lower()
+                                            if cur_retest_sig and cur_retest_sig == prev_retest_sig:
+                                                log.warning("active_healer_identical_error_bailout", check_id=check_id, attempt=attempt_idx + 1)
+                                                break
+                                            if cur_retest_sig:
+                                                prev_retest_sig = cur_retest_sig
                                     telemetry_rec["active_healer_status"] = last_status
                                     telemetry_rec["final_reason"] = last_reason
 
@@ -2663,6 +2679,8 @@ def main():
     parser.add_argument("--teardown-cmd", help="Optional shell command run after baseline and each ablated run (and in run finally)")
     parser.add_argument("--headed", action="store_true", default=False, help="Run browser in headed mode")
     parser.add_argument("--force-codegen", action="store_true", default=False, help="Force regeneration of specs and journeys")
+    parser.add_argument("--compiler", choices=["v2", "v3"], default="v2",
+                        help="IR compiler version: v2 (default deterministic) or v3 (grounded single-shot LLM + strict validator)")
     parser.add_argument("--verify-ablation", action="store_true", default=False, help="Run action ablation check on passing specs")
     parser.add_argument("--ablation-mode", choices=["coarse", "single_action", "all"], default="coarse",
                         help="Ablation granularity: coarse (default), single_action, or all")
@@ -2684,6 +2702,7 @@ def main():
     parser.add_argument("--suites", nargs="+", choices=["core", "journey", "adversarial", "visual", "cleanup"],
                         help="Select required suites to execute and evaluate (default: core for workflow runs, or all suites)")
     args = parser.parse_args()
+    os.environ["QA_COMPILER_VERSION"] = getattr(args, "compiler", "v2") or "v2"
     if args.suite:
         from utils.suite_runner import run_suite
 
@@ -2692,6 +2711,8 @@ def main():
             fwd.append("--verify-ablation")
         if args.ablation_mode:
             fwd.extend(["--ablation-mode", args.ablation_mode])
+        if getattr(args, "compiler", None):
+            fwd.extend(["--compiler", args.compiler])
         if args.max_mutations is not None:
             fwd.extend(["--max-mutations", str(args.max_mutations)])
         if args.ablation_workers:

@@ -93,17 +93,21 @@ class ContainerScopeIR(BaseModel):
     has_text: Optional[str] = None
     has_text_exact: bool = False
     nth_index: Optional[int] = Field(default=None, ge=0)
+    test_id: Optional[str] = None
+    test_id_attr: Optional[str] = None
 
     @field_validator("role")
     @classmethod
     def validate_container_role(cls, v: str) -> str:
         role = v.strip()
-        if role not in VALID_LANDMARK_ROLES:
+        if role not in VALID_LANDMARK_ROLES and role != "generic":
             raise ValueError(f"Unsupported container role {role!r}; must be in {sorted(VALID_LANDMARK_ROLES)}")
         return role
 
     @model_validator(mode="after")
     def validate_scope_predicate(self) -> ContainerScopeIR:
+        if self.test_id and self.test_id.strip():
+            return self
         if self.match_mode == MatchMode.EXACT and not self.name and not self.has_text and self.role not in SAFE_UNNAMED_LANDMARK_ROLES:
             raise ValueError(
                 f"Container role {self.role!r} requires name or has_text unless role in {sorted(SAFE_UNNAMED_LANDMARK_ROLES)}"
@@ -130,6 +134,7 @@ class LocatorChainIR(BaseModel):
     regex_flags: str = "i"
     has_text: Optional[str] = None
     nth_index: Optional[int] = Field(default=None, ge=0)
+    test_id_attr: Optional[str] = None
     visible_only: bool = False
     is_collection_container: bool = False
     is_zero_box_wrapper: bool = False
@@ -358,6 +363,7 @@ class TraceStep(BaseModel):
     button: Optional[str] = None
     modifiers: Optional[list[str]] = None
     transient_events: Optional[list[Any]] = None
+    verified_locator: Optional[dict[str, Any]] = None
 
 
 class CompactWorkflowTrace(BaseModel):

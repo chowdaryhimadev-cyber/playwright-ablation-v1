@@ -71,9 +71,8 @@ export interface FrameSelectorIR {
 
 
   nth_index?: number | null;
-
-
-
+  test_id?: string | null;
+  test_id_attr?: string | null;
 }
 
 
@@ -111,9 +110,8 @@ export interface ContainerScopeIR {
 
 
   nth_index?: number | null;
-
-
-
+  test_id?: string | null;
+  test_id_attr?: string | null;
 }
 
 
@@ -199,9 +197,7 @@ export interface LocatorChainIR {
 
 
   nth_index?: number | null;
-
-
-
+  test_id_attr?: string | null;
   visible_only?: boolean;
 
 
@@ -622,34 +618,20 @@ function buildContainerExpr(baseExpr: string, container: ContainerScopeIR): stri
 
 
 
-  if (container.match_mode === "regex" && container.regex_pattern) {
-
-
-
+  if (container.test_id && container.test_id.trim()) {
+    const attr = (container.test_id_attr || "data-testid").trim();
+    if (attr === "data-testid") {
+      expr += `.getByTestId(${JSON.stringify(container.test_id.trim())})`;
+    } else {
+      expr += `.locator(${JSON.stringify(`[${attr}="${container.test_id.trim()}"]`)})`;
+    }
+  } else if (container.match_mode === "regex" && container.regex_pattern) {
     const flags = container.regex_flags || "i";
-
-
-
     expr += `.getByRole(${JSON.stringify(container.role)}, { name: ${toRegexLiteral(container.regex_pattern, flags)} })`;
-
-
-
   } else if (container.name) {
-
-
-
     expr += `.getByRole(${JSON.stringify(container.role)}, { name: ${JSON.stringify(container.name)}, exact: true })`;
-
-
-
   } else {
-
-
-
     expr += `.getByRole(${JSON.stringify(container.role)})`;
-
-
-
   }
 
 
@@ -856,15 +838,15 @@ function buildLocatorExpression(loc: LocatorChainIR): string {
 
 
 
-    case "test_id":
-
-
-
-      expr += `.getByTestId(${JSON.stringify(loc.value!)})`;
-
-
-
+    case "test_id": {
+      const attr = (loc.test_id_attr || "data-testid").trim();
+      if (attr === "data-testid") {
+        expr += `.getByTestId(${JSON.stringify(loc.value!)})`;
+      } else {
+        expr += `.locator(${JSON.stringify(`[${attr}="${loc.value!}"]`)})`;
+      }
       break;
+    }
 
 
 
@@ -1384,12 +1366,13 @@ export function emitFromTestPlanIR(
           const envMatch = typeof rawVal === "string" ? rawVal.match(/^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$/) : null;
           const secretEnv = step.value_source === "secret_env" && step.secret_env_var ? step.secret_env_var : null;
           const isPasswordTarget = /(?:password|passwd|passcode|pwd)/i.test(step.target_property || "");
+          const pwEnvVar = step.action_role === "login_setup" ? "TEST_PASSWORD" : "TEST_INVALID_PASSWORD";
           const formattedLit = secretEnv
             ? `process.env.${secretEnv} || ""`
             : envMatch
               ? `process.env.${envMatch[1]} || ""`
               : isPasswordTarget && typeof rawVal === "string" && rawVal.length > 0
-                ? `process.env.TEST_PASSWORD || ${JSON.stringify(rawVal)}`
+                ? `process.env.${pwEnvVar} || ${JSON.stringify(rawVal)}`
                 : (typeof rawVal === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawVal)
                   ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
                   : JSON.stringify(rawVal));
@@ -1405,12 +1388,13 @@ export function emitFromTestPlanIR(
           const envMatch = typeof rawVal === "string" ? rawVal.match(/^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$/) : null;
           const secretEnv = step.value_source === "secret_env" && step.secret_env_var ? step.secret_env_var : null;
           const isPasswordTarget = /(?:password|passwd|passcode|pwd)/i.test(step.target_property || "");
+          const pwEnvVar = step.action_role === "login_setup" ? "TEST_PASSWORD" : "TEST_INVALID_PASSWORD";
           const formattedLit = secretEnv
             ? `process.env.${secretEnv} || ""`
             : envMatch
               ? `process.env.${envMatch[1]} || ""`
               : isPasswordTarget && typeof rawVal === "string" && rawVal.length > 0
-                ? `process.env.TEST_PASSWORD || ${JSON.stringify(rawVal)}`
+                ? `process.env.${pwEnvVar} || ${JSON.stringify(rawVal)}`
                 : (typeof rawVal === "string" && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawVal)
                   ? `process.env.TEST_EMAIL || ${JSON.stringify(rawVal)}`
                   : JSON.stringify(rawVal));

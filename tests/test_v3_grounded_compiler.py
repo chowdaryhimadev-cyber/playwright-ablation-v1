@@ -1,0 +1,567 @@
+"""Site-agnostic unit tests for v3 Grounded Compiler (`utils/v3_grounded_compiler.py`)."""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+from schemas.test_plan_ir import ActionKind, AssertionKind, ValueSourceKind
+from utils.v3_grounded_compiler import compile_trace_to_test_plan_ir_v3
+
+
+def test_two_consecutive_same_named_buttons_stay_distinct_and_never_collapse():
+    """Two consecutive clicks on identically named buttons across different cards MUST produce
+    TWO distinct actions using Chrome's verified_locators (zero collapse)."""
+    trace = {
+        "final_url": "https://shop.example.test/cart",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Add to cart"},
+                "before_url": "https://shop.example.test/catalog",
+                "after_url": "https://shop.example.test/catalog",
+                "after_snapshot": '- button "Cart (1)"',
+                "after_rendered": {"text": "Alpha Pack added Cart (1)"},
+                "verified_locator": {
+                    "strategy": "testid",
+                    "test_id": "add-alpha-pack",
+                    "test_id_attr": "data-test",
+                    "role": "button",
+                    "name": "Add to cart",
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+            },
+            {
+                "sequence": 1,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Add to cart"},
+                "before_url": "https://shop.example.test/catalog",
+                "after_url": "https://shop.example.test/catalog",
+                "after_snapshot": '- button "Cart (2)"\n- text: Alpha Pack\n- text: Beta Pack',
+                "after_rendered": {"text": "Alpha Pack Beta Pack Cart (2)"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "button",
+                    "name": "Add to cart",
+                    "exact": True,
+                    "container": {
+                        "strategy": "locator_has_text",
+                        "test_id": "catalog-card",
+                        "test_id_attr": "data-test",
+                        "has_text": "Beta Pack",
+                    },
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+            },
+        ],
+    }
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "addAlphaButton", "1": "addBetaButton"},
+            "checkpoints": [
+                {
+                    "after_step": 1,
+                    "description": "Verify cart shows 2 items",
+                    "kind": "to_be_visible",
+                    "locator": {"strategy": "text", "value": "Cart (2)"},
+                    "expected_value": "Cart (2)",
+                }
+            ],
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="catalog",
+        class_name="CatalogPage",
+        test_title="Add Alpha Pack and Beta Pack to cart",
+        compact_trace=trace,
+        base_url="https://shop.example.test/catalog",
+        llm_caller=fake_llm,
+    )
+    click_steps = [st for m in plan.methods for st in m.steps if st.kind == ActionKind.CLICK]
+    assert len(click_steps) == 2
+    assert click_steps[0].target_property == "addAlphaButton"
+    assert click_steps[1].target_property == "addBetaButton"
+    loc_map = {l.property_name: l for l in plan.locators}
+    assert loc_map["addAlphaButton"].value == "add-alpha-pack"
+    assert loc_map["addAlphaButton"].test_id_attr == "data-test"
+    assert loc_map["addBetaButton"].container is not None
+    assert loc_map["addBetaButton"].container.has_text == "Beta Pack"
+
+
+def test_hallucinated_and_empty_assertions_strictly_rejected():
+    """Hallucinated DOM text and empty text assertions from LLM are strictly dropped."""
+    trace = {
+        "final_url": "https://app.example.test/done",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Finish"},
+                "before_url": "https://app.example.test/review",
+                "after_url": "https://app.example.test/done",
+                "after_snapshot": '- heading "Order Confirmed"',
+                "after_rendered": {"text": "Order Confirmed"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "button",
+                    "name": "Finish",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+            }
+        ],
+    }
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "finishButton"},
+            "checkpoints": [
+                {
+                    "after_step": 0,
+                    "description": "Hallucinated text not in DOM",
+                    "kind": "to_be_visible",
+                    "locator": {"strategy": "text", "value": "Invented Phantom Banner"},
+                    "expected_value": "Invented Phantom Banner",
+                },
+                {
+                    "after_step": 0,
+                    "description": "Empty text assertion",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "text", "value": "Order Confirmed"},
+                    "expected_value": "",
+                },
+                {
+                    "after_step": 0,
+                    "description": "Real confirmation heading",
+                    "kind": "to_be_visible",
+                    "locator": {"strategy": "role", "role": "heading", "name": "Order Confirmed", "exact": True},
+                    "expected_value": "Order Confirmed",
+                },
+            ],
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="checkout",
+        class_name="CheckoutPage",
+        test_title="Click Finish and verify Order Confirmed",
+        compact_trace=trace,
+        base_url="https://app.example.test/review",
+        llm_caller=fake_llm,
+    )
+    asserts = [s.assertion for s in plan.spec_flow if s.step_type == "assertion" and s.assertion]
+    assert len(asserts) == 1
+    assert asserts[0].description == "Real confirmation heading"
+
+
+def test_mid_flow_checkpoints_and_negative_password_compile_through_ts_emitter_and_ast(tmp_path):
+    """Mid-flow checkpoints split cleanly into executeStep1/executeStep2, negative password
+    stays literal (not TEST_PASSWORD) without visible-text assertion, valid password uses
+    TEST_PASSWORD, and emitted TS passes both ts_emitter.js and ast_validator.js."""
+    repo_root = Path(__file__).resolve().parent.parent
+    trace = {
+        "final_url": "https://auth.example.test/dashboard",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "type", "text": "demo_user", "credential_env": "TEST_USERNAME"},
+                "target": {"role": "textbox", "name": "Username"},
+                "before_url": "https://auth.example.test/login",
+                "after_url": "https://auth.example.test/login",
+                "after_snapshot": '- textbox "Username": demo_user',
+                "after_rendered": {"text": "Login"},
+                "verified_locator": {"strategy": "role", "role": "textbox", "name": "Username", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+            },
+            {
+                "sequence": 1,
+                "action": {"action": "type", "text": "bad_pw_999"},
+                "target": {"role": "textbox", "name": "Password"},
+                "before_url": "https://auth.example.test/login",
+                "after_url": "https://auth.example.test/login",
+                "after_snapshot": '- textbox "Password": bad_pw_999',
+                "after_rendered": {"text": "Login"},
+                "verified_locator": {"strategy": "role", "role": "textbox", "name": "Password", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+            },
+            {
+                "sequence": 2,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Login"},
+                "before_url": "https://auth.example.test/login",
+                "after_url": "https://auth.example.test/login",
+                "after_snapshot": '- alert: Credentials do not match',
+                "after_rendered": {"text": "Credentials do not match"},
+                "verified_locator": {"strategy": "role", "role": "button", "name": "Login", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+            },
+            {
+                "sequence": 3,
+                "action": {"action": "type", "text": "${ENV:TEST_PASSWORD}", "credential_env": "TEST_PASSWORD"},
+                "target": {"role": "textbox", "name": "Password"},
+                "before_url": "https://auth.example.test/login",
+                "after_url": "https://auth.example.test/login",
+                "after_snapshot": '- textbox "Password"',
+                "after_rendered": {"text": "Login"},
+                "verified_locator": {"strategy": "role", "role": "textbox", "name": "Password", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+            },
+            {
+                "sequence": 4,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Login"},
+                "before_url": "https://auth.example.test/login",
+                "after_url": "https://auth.example.test/dashboard",
+                "after_snapshot": '- heading "Welcome Home"',
+                "after_rendered": {"text": "Welcome Home"},
+                "verified_locator": {"strategy": "role", "role": "button", "name": "Login", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+            },
+        ],
+    }
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "usernameInput", "1": "passwordInput", "2": "loginButton"},
+            "checkpoints": [
+                {
+                    "after_step": 1,
+                    "description": "Should be rejected: masked/overwritten password",
+                    "kind": "to_be_visible",
+                    "locator": {"strategy": "text", "value": "bad_pw_999"},
+                    "expected_value": "bad_pw_999",
+                },
+                {
+                    "after_step": 2,
+                    "description": "Verify invalid credentials error is displayed",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "text", "value": "Credentials do not match"},
+                    "expected_value": "Credentials do not match",
+                },
+                {
+                    "after_step": 4,
+                    "description": "Verify Welcome Home heading is visible",
+                    "kind": "to_be_visible",
+                    "locator": {"strategy": "role", "role": "heading", "name": "Welcome Home", "exact": True},
+                    "expected_value": "Welcome Home",
+                },
+            ],
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="auth_flow",
+        class_name="AuthFlowPage",
+        test_title="Attempt login with bad_pw_999, verify error, then recover and verify Welcome Home",
+        compact_trace=trace,
+        base_url="https://auth.example.test/login",
+        llm_caller=fake_llm,
+    )
+    assert [m.method_name for m in plan.methods] == ["executeStep1", "executeStep2"]
+    all_steps = [st for m in plan.methods for st in m.steps]
+    pw_steps = [st for st in all_steps if st.target_property == "passwordInput"]
+    assert len(pw_steps) == 2
+    assert pw_steps[0].value_source == ValueSourceKind.LITERAL and pw_steps[0].secret_env_var is None
+    assert pw_steps[1].value_source == ValueSourceKind.SECRET_ENV and pw_steps[1].secret_env_var == "TEST_PASSWORD"
+
+    # Emit TS under repo_root so tsconfig.json rootDir & @playwright/test resolve cleanly
+    import os
+    import shutil
+    stage_root = repo_root / "qa-artifacts" / "_tmp_v3_ast_test"
+    try:
+        out_root = stage_root / "output"
+        pom_out = out_root / "pages" / "auth_flowPage.ts"
+        spec_out = out_root / "tests" / "auth_flow.spec.ts"
+        ir_path = stage_root / "auth_flow.ir.json"
+        pom_out.parent.mkdir(parents=True, exist_ok=True)
+        spec_out.parent.mkdir(parents=True, exist_ok=True)
+        ir_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+        for base_name in ("BasePage.ts", "BaseComponent.ts"):
+            (pom_out.parent / base_name).write_text(
+                (repo_root / "output" / "pages" / base_name).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+        res_emit = subprocess.run(
+            ["node", str(repo_root / "validators" / "ts_emitter.js"), str(ir_path), str(pom_out), str(spec_out)],
+            capture_output=True, text=True, cwd=str(repo_root), timeout=30,
+        )
+        assert res_emit.returncode == 0, f"ts_emitter failed: {res_emit.stderr}\n{res_emit.stdout}"
+        pom_code = pom_out.read_text(encoding="utf-8")
+        spec_code = spec_out.read_text(encoding="utf-8")
+        assert 'process.env.TEST_INVALID_PASSWORD || "bad_pw_999"' in pom_code
+        assert 'process.env.TEST_PASSWORD || ""' in pom_code
+        assert all("bad_pw_999" not in ln for ln in spec_code.splitlines() if "expect(" in ln)
+        assert "executeStep1()" in spec_code and "executeStep2()" in spec_code
+
+        full_env = os.environ.copy()
+        full_env["QA_WORKSPACE_OUTPUT"] = str(out_root)
+        res_ast = subprocess.run(
+            ["node", str(repo_root / "validators" / "ast_validator.js"), str(pom_out), str(spec_out)],
+            capture_output=True, text=True, cwd=str(repo_root), env=full_env, timeout=30,
+        )
+        assert res_ast.returncode == 0, f"ast_validator failed: {res_ast.stdout}\n{res_ast.stderr}"
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def test_trace_synthesis_preserves_verified_locator_on_trace_step():
+    """trace_synthesis + TraceStep must accept and preserve verified_locator without extra_forbidden."""
+    from schemas.test_plan_ir import TraceStep
+    from utils.trace_synthesis import compact_workflow_trace
+
+    vl = {
+        "strategy": "testid",
+        "test_id": "add-item-1",
+        "test_id_attr": "data-test",
+        "role": "button",
+        "name": "Add to cart",
+        "live_match_count": 1,
+        "verified_in_dom": True,
+    }
+    obs = {
+        "status": "observed",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {
+                    "action": "click",
+                    "observation_mode": "interactive",
+                    "evaluation_previous_goal": "success",
+                    "memory": "m",
+                    "goal_achieved": True,
+                    "target_id": 1,
+                    "intent_quote": "Add item",
+                    "reason": "Add item",
+                    "outcome_ids": ["O1"],
+                },
+                "target": {"role": "button", "name": "Add to cart", "ref": "e1"},
+                "before_snapshot": '- button "Add to cart" [ref=e1]',
+                "after_snapshot": '- button "Remove" [ref=e2]',
+                "before_url": "https://shop.example.test/items",
+                "after_url": "https://shop.example.test/items",
+                "observed_at": "2026-12-24T00:00:00+00:00",
+                "verified_locator": vl,
+            }
+        ],
+    }
+    compact = compact_workflow_trace(obs)
+    assert compact["actions"][0]["verified_locator"] == vl
+    step_model = TraceStep.model_validate(compact["actions"][0])
+    assert step_model.verified_locator == vl
+
+
+def test_v3_compiler_preserves_dom_assertions_with_raw_observations_and_compacted_trace():
+    """Passing raw_observations alongside compact_trace must preserve all grounded DOM
+    assertions (toBeVisible, toContainText, not_to_be_visible, currency regex) without
+    dropping them to toHaveURL-only."""
+    from utils.trace_synthesis import compact_workflow_trace
+
+    raw_obs = {
+        "status": "observed",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {
+                    "action": "click", "observation_mode": "interactive",
+                    "evaluation_previous_goal": "success", "memory": "m",
+                    "goal_achieved": False, "target_id": 1,
+                    "intent_quote": "Add item and check price", "reason": "Add", "outcome_ids": ["O1"],
+                },
+                "target": {"role": "button", "name": "Add", "ref": "e1"},
+                "before_snapshot": '- button "Add" [ref=e1]',
+                "after_snapshot": '- cell "Nadia"\n- text: $45.17\n- text: Draft Item',
+                "after_rendered": json.dumps({"text": "Nadia $45.17 Draft Item"}),
+                "before_url": "https://app.example.test/items",
+                "after_url": "https://app.example.test/items",
+                "observed_at": "2026-12-24T00:00:00+00:00",
+                "verified_locator": {"strategy": "role", "role": "button", "name": "Add", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+            },
+            {
+                "sequence": 1,
+                "action": {
+                    "action": "click", "observation_mode": "interactive",
+                    "evaluation_previous_goal": "success", "memory": "m",
+                    "goal_achieved": True, "target_id": 2,
+                    "intent_quote": "Remove draft", "reason": "Remove", "outcome_ids": ["O1"],
+                },
+                "target": {"role": "button", "name": "Clear draft", "ref": "e2"},
+                "before_snapshot": '- button "Clear draft" [ref=e2]\n- cell "Nadia"\n- text: $45.17\n- text: Draft Item',
+                "after_snapshot": '- cell "Nadia"\n- text: $45.17\n- text: In stock',
+                "after_rendered": json.dumps({"text": "Nadia $45.17 In stock"}),
+                "before_url": "https://app.example.test/items",
+                "after_url": "https://app.example.test/items",
+                "observed_at": "2026-12-24T00:00:01+00:00",
+                "verified_locator": {"strategy": "role", "role": "button", "name": "Clear draft", "exact": True, "live_match_count": 1, "verified_in_dom": True},
+            },
+        ],
+    }
+    compact = compact_workflow_trace(raw_obs)
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "addButton", "1": "clearDraftButton"},
+            "checkpoints": [
+                {"after_step": 1, "description": "Verify Nadia visible", "kind": "to_be_visible", "locator": {"strategy": "text", "value": "Nadia"}, "expected_value": "Nadia"},
+                {"after_step": 1, "description": "Verify price format", "kind": "to_contain_text", "locator": {"strategy": "text", "value": "$45.17"}, "expected_value": "$45.17"},
+                {"after_step": 1, "description": "Verify In stock", "kind": "to_contain_text", "locator": {"strategy": "text", "value": "In stock"}, "expected_value": "In stock"},
+                {"after_step": 1, "description": "Verify Draft Item removed", "kind": "not_to_be_visible", "locator": {"strategy": "text", "value": "Draft Item"}, "expected_value": "Draft Item"},
+            ],
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="items",
+        class_name="ItemsPage",
+        test_title="Add item, clear draft, verify Nadia, price, In stock, and Draft Item gone",
+        compact_trace=compact,
+        raw_observations=raw_obs,
+        base_url="https://app.example.test/items",
+        llm_caller=fake_llm,
+    )
+    asserts = [s.assertion for s in plan.spec_flow if s.step_type == "assertion" and s.assertion]
+    assert len(asserts) == 4, f"Expected all 4 DOM assertions preserved, got {[a.description for a in asserts]}"
+    assert any(a.kind == AssertionKind.NOT_TO_BE_VISIBLE for a in asserts)
+    assert any(a.expected_regex_pattern and r"\d" in a.expected_regex_pattern for a in asserts)
+
+
+def test_v3_validator_rejects_multi_cell_concat_regex_and_binds_select_to_have_value():
+    """1) Multi-cell concatenated getByText regexes spanning separate table cells are rejected
+       while individual cell assertions pass.
+    2) Combobox select_option actions bind cleanly to .toHaveValue(...) on the verified combobox."""
+    trace = {
+        "final_url": "https://app.example.test/table",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "select", "option_value": "Price (low to high)"},
+                "target": {"role": "combobox", "name": "Sort order", "ref": "c1"},
+                "before_url": "https://app.example.test/table",
+                "after_url": "https://app.example.test/table",
+                "after_snapshot": '- combobox "Sort order"\n- cell "Nadia"\n- cell "Patel"\n- cell "29"\n- cell "Platform"',
+                "after_rendered": {"text": "Nadia Patel 29 Platform"},
+                "after_control_states": [
+                    {"role": "combobox", "accessible_name": "Sort order", "dom_value": "price_asc", "visible": True}
+                ],
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "combobox",
+                    "name": "Sort order",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+            }
+        ],
+    }
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "sortOrderDropdown"},
+            "checkpoints": [
+                {
+                    "after_step": 0,
+                    "description": "Bad multi-cell concatenated regex",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "text", "value": None},
+                    "expected_value": None,
+                    "expected_regex_pattern": r"Nadia\s+Patel\s+29\s+Platform",
+                },
+                {
+                    "after_step": 0,
+                    "description": "Good individual cell check",
+                    "kind": "to_be_visible",
+                    "locator": {"strategy": "role", "role": "cell", "name": "Nadia", "exact": True},
+                    "expected_value": "Nadia",
+                },
+            ],
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="records",
+        class_name="RecordsPage",
+        test_title="Sort by Price (low to high) and verify Nadia in table",
+        compact_trace=trace,
+        base_url="https://app.example.test/table",
+        llm_caller=fake_llm,
+    )
+    asserts = [s.assertion for s in plan.spec_flow if s.step_type == "assertion" and s.assertion]
+    assert not any(a.expected_regex_pattern and "Patel" in a.expected_regex_pattern for a in asserts)
+    assert any(a.kind == AssertionKind.TO_BE_VISIBLE and a.expected_value == "Nadia" for a in asserts)
+    sel_asserts = [a for a in asserts if a.kind == AssertionKind.TO_HAVE_VALUE]
+    assert len(sel_asserts) == 1
+    assert sel_asserts[0].target_property == "sortOrderDropdown"
+    assert sel_asserts[0].expected_value == "price_asc"
+
+
+def test_v3_security_guard_drops_to_have_value_on_password_input():
+    """Never emit literal `.toHaveValue(...)` assertions on masked/password inputs."""
+    trace = {
+        "final_url": "https://auth.example.test/home",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "type", "text": "${ENV:TEST_PASSWORD}", "credential_env": "TEST_PASSWORD"},
+                "target": {"role": "textbox", "name": "Password"},
+                "before_url": "https://auth.example.test/login",
+                "after_url": "https://auth.example.test/login",
+                "after_snapshot": '- textbox "Password": top_secret_val',
+                "after_rendered": {"text": "Login"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "textbox",
+                    "name": "Password",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+            },
+            {
+                "sequence": 1,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Sign In"},
+                "before_url": "https://auth.example.test/login",
+                "after_url": "https://auth.example.test/home",
+                "after_snapshot": '- heading "Dashboard"',
+                "after_rendered": {"text": "Dashboard"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "button",
+                    "name": "Sign In",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+            },
+        ],
+    }
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "passwordInput", "1": "signInButton"},
+            "checkpoints": [
+                {
+                    "after_step": 0,
+                    "description": "Password field retains secret",
+                    "kind": "to_have_value",
+                    "locator": {"strategy": "role", "role": "textbox", "name": "Password", "exact": True},
+                    "expected_value": "top_secret_val",
+                },
+                {
+                    "after_step": 1,
+                    "description": "Dashboard heading visible",
+                    "kind": "to_be_visible",
+                    "locator": {"strategy": "role", "role": "heading", "name": "Dashboard", "exact": True},
+                    "expected_value": "Dashboard",
+                },
+            ],
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="auth_guard",
+        class_name="AuthGuardPage",
+        test_title="Log in and verify Dashboard",
+        compact_trace=trace,
+        base_url="https://auth.example.test/login",
+        llm_caller=fake_llm,
+    )
+    asserts = [s.assertion for s in plan.spec_flow if s.step_type == "assertion" and s.assertion]
+    assert not any(a.kind == AssertionKind.TO_HAVE_VALUE for a in asserts), f"Password toHaveValue leaked: {asserts}"
+    assert any(a.kind == AssertionKind.TO_BE_VISIBLE and a.expected_value == "Dashboard" for a in asserts)

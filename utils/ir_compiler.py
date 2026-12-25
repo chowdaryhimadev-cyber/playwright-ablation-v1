@@ -1303,6 +1303,40 @@ def _extract_live_region_texts(snapshot_yaml: str, transient_mutations: list | N
     return out
 
 
+_UUID_SEG_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I
+)
+_NUMERIC_SEG_RE = re.compile(r"^\d+$")
+_OPAQUE_ID_SEG_RE = re.compile(r"^(?=[A-Za-z0-9_-]{16,}$)(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9_-]+$")
+
+
+def _parameterize_url_route_regex(route_target: str) -> str:
+    """Convert a relative URL path (+ optional query) into a regex that generalizes dynamic entity ID segments."""
+    if not route_target:
+        return r"\/"
+    if "?" in route_target:
+        path_part, query_part = route_target.split("?", 1)
+    else:
+        path_part, query_part = route_target, ""
+    segs = path_part.split("/")
+    out_segs: list[str] = []
+    for seg in segs:
+        if not seg:
+            out_segs.append("")
+        elif _NUMERIC_SEG_RE.match(seg):
+            out_segs.append(r"\d+")
+        elif _UUID_SEG_RE.match(seg):
+            out_segs.append(r"[0-9a-f-]+")
+        elif _OPAQUE_ID_SEG_RE.match(seg):
+            out_segs.append(r"[A-Za-z0-9_-]+")
+        else:
+            out_segs.append(re.escape(seg))
+    pat = r"\/".join(out_segs)
+    if query_part:
+        pat = f"{pat}\\?{re.escape(query_part)}"
+    return pat
+
+
 def compile_trace_to_test_plan_ir(
     module_name: str,
     class_name: str,
@@ -2108,8 +2142,9 @@ def compile_trace_to_test_plan_ir(
                     provenance=ProvenanceTag.STATE_TRANSITION,
                     description=f"Verify navigated to {route_target}",
                     kind=AssertionKind.TO_HAVE_URL,
-                    expected_regex_pattern=re.escape(route_target),
+                    expected_regex_pattern=_parameterize_url_route_regex(route_target),
                     expected_regex_flags="i",
+                    timeout_ms=15000,
                 ),
             )
         )
@@ -3221,7 +3256,7 @@ def compile_trace_to_test_plan_ir(
                     clean_rel = wp.path or "/"
                     if wp.query and len(wp.query) <= 80 and not re.search(r"(?:token|session|csrf|auth|sig)=", wp.query, re.I):
                         clean_rel = f"{clean_rel}?{wp.query}"
-                    w_regex = re.escape(clean_rel)
+                    w_regex = _parameterize_url_route_regex(clean_rel)
                     if not any(
                         c.assertion
                         and c.assertion.kind == AssertionKind.TO_HAVE_URL
@@ -3238,6 +3273,7 @@ def compile_trace_to_test_plan_ir(
                                     kind=AssertionKind.TO_HAVE_URL,
                                     expected_regex_pattern=w_regex,
                                     expected_regex_flags="i",
+                                    timeout_ms=15000,
                                 ),
                             )
                         )
@@ -3888,8 +3924,6 @@ def compile_trace_to_test_plan_ir(
                         return ContainerScopeIR(role=_cr, match_mode=MatchMode.EXACT, name=_cn)
                     if _cr == "main":
                         return ContainerScopeIR(role="main", match_mode=MatchMode.NONE)
-                if has_main_lm_cs:
-                    return ContainerScopeIR(role="main", match_mode=MatchMode.NONE)
                 return None
 
             def _reuse_or_alloc_cs_locator(c_obj: dict) -> Optional[str]:
@@ -4276,7 +4310,7 @@ def compile_trace_to_test_plan_ir(
                                 role=_fb_role,
                                 match_mode=MatchMode.EXACT,
                                 value=_fb_name,
-                                container=ContainerScopeIR(role="main", match_mode=MatchMode.NONE) if has_main_landmark else None,
+                                container=None,
                             )
                         )
                     else:
@@ -4612,11 +4646,13 @@ def compile_trace_to_test_plan_ir(
 
                     kind=AssertionKind.TO_HAVE_URL,
 
-                    expected_regex_pattern=re.escape(target_path) if target_url.startswith(("http://", "https://")) else None,
+                    expected_regex_pattern=_parameterize_url_route_regex(target_path) if target_url.startswith(("http://", "https://")) else None,
 
                     expected_regex_flags="i",
 
                     expected_value=None if target_url.startswith(("http://", "https://")) else target_url,
+
+                    timeout_ms=15000,
 
                 ),
 
@@ -5036,8 +5072,17 @@ def compile_trace_to_test_plan_ir(
                         break
 
                 # 0c2. Transient intermediate goal-literal checkpoint overwritten before final snapshot
-                _b_snap_low = (_b_snap or "").lower()
-                _a_snap_low = (_a_snap or "").lower()
+                # Only promote literals that actually rendered as visible NON-INPUT DOM text
+                # (never match values typed into masked/password or overwritten textbox/input fields).
+                _input_role_tokens = ("textbox", "searchbox", "combobox", "spinbutton")
+                _a_non_input_low = "\n".join(
+                    ln for ln in (_a_snap or "").lower().splitlines()
+                    if not any(rt in ln for rt in _input_role_tokens)
+                )
+                _b_non_input_low = "\n".join(
+                    ln for ln in (_b_snap or "").lower().splitlines()
+                    if not any(rt in ln for rt in _input_role_tokens)
+                )
                 _goal_src = f"{test_title or ''} {str(compact_trace.get('intent') or compact_trace.get('workflow') or '')}"
                 _quoted_goal_lits = [
                     (m.group(1) or m.group(2) or "").strip()
@@ -5049,8 +5094,8 @@ def compile_trace_to_test_plan_ir(
                 for _qlit in dict.fromkeys(x for x in _quoted_goal_lits if x):
                     _qlit_low = _qlit.lower()
                     if (
-                        _qlit_low in _a_snap_low
-                        and _qlit_low not in _b_snap_low
+                        _qlit_low in _a_non_input_low
+                        and _qlit_low not in _b_non_input_low
                         and final_snap_lower
                         and _qlit_low not in final_snap_lower
                         and _qlit_low not in action_labels
@@ -5363,8 +5408,9 @@ def compile_trace_to_test_plan_ir(
                             provenance=ProvenanceTag.STATE_TRANSITION,
                             description=f"Verify navigated to {_r_target}",
                             kind=AssertionKind.TO_HAVE_URL,
-                            expected_regex_pattern=re.escape(_r_target),
+                            expected_regex_pattern=_parameterize_url_route_regex(_r_target),
                             expected_regex_flags="i",
+                            timeout_ms=15000,
                             checkpoint=AssertionCheckpoint(
                                 step_id=f"step_{_r_idx + 1}",
                                 requirement_id="O2",

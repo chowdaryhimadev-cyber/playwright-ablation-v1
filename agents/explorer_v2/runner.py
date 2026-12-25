@@ -21,6 +21,7 @@ from agents.explorer_v2.ledger import (
     ground_checklist_evidence,
     verify_finish_evidence,
 )
+from agents.explorer_v2.live_locator import capture_live_verified_locator
 from agents.explorer_v2.perception import (
     LosslessPerception,
     MissingSecretEnvError,
@@ -40,6 +41,24 @@ from schemas import ControlSnapshot, DialogState, WorkflowActionObservation, Wor
 from utils.outcome_tracker import OutcomeTracker
 
 log = structlog.get_logger(__name__)
+
+
+def compute_effective_explore_timeout(
+    base_timeout_s: float,
+    intent: str = "",
+    actions_executed: int = 0,
+) -> tuple[float, float]:
+    """Scale exploration soft timeout for complex/multi-step workflows within a hard safety ceiling."""
+    base = float(base_timeout_s)
+    if base < 60.0:
+        return base, base
+    clauses = len(re.findall(r"(?:,|\bthen\b|\band\b)", intent or "", re.I))
+    hard_ceiling = 660.0 if (clauses >= 8 or actions_executed >= 10) else min(600.0, max(base, 540.0))
+    complexity_bonus = 120.0 if clauses >= 8 else (60.0 if clauses >= 5 else 0.0)
+    finalization_grace = 150.0 if actions_executed >= 10 else 0.0
+    soft_timeout = min(hard_ceiling, base + complexity_bonus + finalization_grace)
+    return soft_timeout, hard_ceiling
+
 
 _AUTH_WORKFLOW_RE = re.compile(
     r"\b(?:log\s*in|login|sign\s*in|signin|sign\s*up|signup|register|registration|"
@@ -253,6 +272,7 @@ class FlowExplorerV2Runner:
         previous_goal_checklist: list[dict[str, Any]] = []
         previous_expected_effect: str = ""
         total_prompt_chars: int = 0
+        seen_turn_refs: set[str] = set()
         wait_when_done_steers = 0
         milestone_tracker = MilestoneTracker.from_workflow(intent)
         max_llm_turns = max_actions * 2
@@ -273,7 +293,9 @@ class FlowExplorerV2Runner:
         loop_clock = asyncio.get_running_loop()
         loop_start_t = loop_clock.time()
         last_progress_t = loop_start_t
-        max_timeout_ceiling = max(float(timeout_s), 540.0) if float(timeout_s) >= 60.0 else float(timeout_s)
+        effective_timeout_s, max_timeout_ceiling = compute_effective_explore_timeout(
+            float(timeout_s), intent, actions_executed=0
+        )
 
         effective_storage_state = storage_state_path or self.storage_state_path
         effective_headers = extra_http_headers if extra_http_headers is not None else self.extra_http_headers
@@ -376,7 +398,11 @@ class FlowExplorerV2Runner:
                 while llm_turns < max_llm_turns:
                     now_t = loop_clock.time()
                     elapsed_t = now_t - loop_start_t
-                    if elapsed_t >= float(timeout_s) and (now_t - last_progress_t > 45.0 or ledger.n_stalls > 0):
+                    cur_soft_timeout_s, _ = compute_effective_explore_timeout(
+                        float(timeout_s), intent, actions_executed=actions_executed
+                    )
+                    effective_timeout_s = max(effective_timeout_s, cur_soft_timeout_s)
+                    if elapsed_t >= effective_timeout_s and (now_t - last_progress_t > 45.0 or ledger.n_stalls > 0):
                         raise TimeoutError()
                     llm_turns += 1
                     cur_fp = compute_state_fingerprint(
@@ -439,6 +465,7 @@ class FlowExplorerV2Runner:
                     for _ctrl in state.controls[:180]:
                         if _ctrl.get("ref"):
                             rendered_turn_refs.add(str(_ctrl["ref"]).strip())
+                    seen_turn_refs.update(rendered_turn_refs)
 
                     payload = {
                         "workflow_goal": intent,
@@ -510,6 +537,7 @@ class FlowExplorerV2Runner:
                                 current_url=state.url,
                                 executed_actions=actions,
                                 rendered_refs=rendered_turn_refs,
+                                seen_refs=seen_turn_refs,
                             )
                             if not ungrounded:
                                 decision_requests.append({"turn": llm_turns, "url": state.url, "action": "finish"})
@@ -752,10 +780,16 @@ class FlowExplorerV2Runner:
                             f_name = str(ftgt.get("name") or "")
                             if is_auth_workflow and frole in ("textbox", "searchbox", "spinbutton"):
                                 if re.search(r"\bpass(?:word|code)?\b", f_name, re.I):
-                                    f_cred = "TEST_PASSWORD"
-                                    f_plan_val = "${ENV:TEST_PASSWORD}"
-                                    if raw_val and not _ENV_PLACEHOLDER_RE.search(raw_val) and not os.environ.get("TEST_PASSWORD"):
-                                        os.environ["TEST_PASSWORD"] = raw_val
+                                    configured_pw = os.environ.get("TEST_PASSWORD") or ""
+                                    if not configured_pw or raw_val == configured_pw or _ENV_PLACEHOLDER_RE.search(raw_val):
+                                        f_cred = "TEST_PASSWORD"
+                                        f_plan_val = "${ENV:TEST_PASSWORD}"
+                                        if raw_val and not _ENV_PLACEHOLDER_RE.search(raw_val) and not configured_pw:
+                                            os.environ["TEST_PASSWORD"] = raw_val
+                                    else:
+                                        # Explicit different/negative password literal -> preserve for negative-auth replay
+                                        f_cred = None
+                                        f_plan_val = raw_val
                                 elif re.search(r"\buser(?:name)?\b|\bemail\b|\blogin\b", f_name, re.I):
                                     f_cred = "TEST_USERNAME"
                                     f_plan_val = "${ENV:TEST_USERNAME}"
@@ -786,6 +820,8 @@ class FlowExplorerV2Runner:
                         before_url = state.url
                         before_inputs = dict(state.input_values)
                         before_ctrl_states = list(getattr(state, "control_states", None) or [])
+                        for be in batch_entries:
+                            be["verified_locator"] = await capture_live_verified_locator(self.mcp, be["target"])
                         try:
                             after_state, delta_non_empty = await perception.execute_fill_form(
                                 batch_entries,
@@ -884,6 +920,7 @@ class FlowExplorerV2Runner:
                                 before_control_states=_before_cs_models if bi == 0 else [],
                                 after_control_states=_after_cs_models if bi == len(batch_entries) - 1 else [],
                                 portal_containers=list(getattr(after_state, "portal_containers", None) or []) if bi == len(batch_entries) - 1 else [],
+                                verified_locator=be.get("verified_locator"),
                             )
                             actions.append(rec.model_dump())
                             snapshots[f"step_{actions_executed} {after_state.url}"] = after_state.snapshot
@@ -1090,10 +1127,16 @@ class FlowExplorerV2Runner:
                     if decision.action == "type" and is_auth_workflow:
                         t_name = str(target.get("name") or "")
                         if re.search(r"\bpass(?:word|code)?\b", t_name, re.I):
-                            cred_env = "TEST_PASSWORD"
-                            plan_text = "${ENV:TEST_PASSWORD}"
-                            if raw_text and not _ENV_PLACEHOLDER_RE.search(raw_text) and not os.environ.get("TEST_PASSWORD"):
-                                os.environ["TEST_PASSWORD"] = raw_text
+                            configured_pw = os.environ.get("TEST_PASSWORD") or ""
+                            if not configured_pw or raw_text == configured_pw or _ENV_PLACEHOLDER_RE.search(raw_text):
+                                cred_env = "TEST_PASSWORD"
+                                plan_text = "${ENV:TEST_PASSWORD}"
+                                if raw_text and not _ENV_PLACEHOLDER_RE.search(raw_text) and not configured_pw:
+                                    os.environ["TEST_PASSWORD"] = raw_text
+                            else:
+                                # Explicit different/negative password literal -> preserve for negative-auth replay
+                                cred_env = None
+                                plan_text = raw_text
                         elif re.search(r"\buser(?:name)?\b|\bemail\b|\blogin\b", t_name, re.I):
                             cred_env = "TEST_USERNAME"
                             plan_text = "${ENV:TEST_USERNAME}"
@@ -1107,6 +1150,12 @@ class FlowExplorerV2Runner:
                     before_ctrl_states = list(getattr(state, "control_states", None) or [])
                     before_controls = list(state.controls or [])
                     before_validation_messages = dict(state.validation_messages or {})
+                    live_verified_loc = (
+                        await capture_live_verified_locator(self.mcp, target)
+                        if decision.action in ("click", "dblclick", "hover", "type", "select", "press_key")
+                        and target.get("ref")
+                        else None
+                    )
 
                     try:
                         after_state, delta_non_empty = await perception.execute_action(
@@ -1345,6 +1394,7 @@ class FlowExplorerV2Runner:
                         network_warnings=net_warnings,
                         same_origin_mutations=same_origin_muts,
                         portal_containers=list(getattr(after_state, "portal_containers", None) or []),
+                        verified_locator=live_verified_loc,
                     )
                     rec_dict = record.model_dump()
                     _act_ref = str(target.get("ref") or "").strip()
@@ -1532,10 +1582,11 @@ class FlowExplorerV2Runner:
                         stall_hint = await perception.diagnose_stall(target)
                         feedback = f"{step_msg} {stall_hint}".strip() if stall_hint else step_msg
         except TimeoutError:
+            _actual_elapsed = round(loop_clock.time() - loop_start_t, 1)
             ledger.mark_terminal(
                 "timeout",
                 goal_achieved=False,
-                reason=f"Exploration timed out after {timeout_s}s.",
+                reason=f"Exploration timed out after {_actual_elapsed}s (ceiling={max_timeout_ceiling:.0f}s).",
                 is_request_satisfied=False,
             )
         except Exception as exc:

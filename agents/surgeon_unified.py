@@ -2502,15 +2502,29 @@ Return ONLY valid JSON matching SurgeonOutput.
                             compact_trace["snapshots"] = destination_snapshots
                         if raw_snapshot and not compact_trace.get("initial_snapshot"):
                             compact_trace["initial_snapshot"] = raw_snapshot
-                        plan = compile_trace_to_test_plan_ir(
-                            module_name=module,
-                            class_name=class_name,
-                            test_title=test_title,
-                            compact_trace=compact_trace,
-                            workflow_outcomes=effective_outcomes,
-                            base_url=target_url,
-                            storage_state_path=scenario.get("storage_state_path"),
-                        )
+                        compiler_version = (os.getenv("QA_COMPILER_VERSION") or "v2").strip().lower()
+                        if compiler_version == "v3":
+                            from utils.v3_grounded_compiler import compile_trace_to_test_plan_ir_v3
+                            plan = compile_trace_to_test_plan_ir_v3(
+                                module_name=module,
+                                class_name=class_name,
+                                test_title=test_title,
+                                compact_trace=compact_trace,
+                                raw_observations=workflow_observations if isinstance(workflow_observations, dict) else None,
+                                workflow_outcomes=effective_outcomes,
+                                base_url=target_url,
+                                storage_state_path=scenario.get("storage_state_path"),
+                            )
+                        else:
+                            plan = compile_trace_to_test_plan_ir(
+                                module_name=module,
+                                class_name=class_name,
+                                test_title=test_title,
+                                compact_trace=compact_trace,
+                                workflow_outcomes=effective_outcomes,
+                                base_url=target_url,
+                                storage_state_path=scenario.get("storage_state_path"),
+                            )
                         emit_test_plan_to_files(plan, str(temp_pom), str(temp_spec))
                         ir_pom = temp_pom.read_text(encoding="utf-8")
                         ir_spec = temp_spec.read_text(encoding="utf-8")

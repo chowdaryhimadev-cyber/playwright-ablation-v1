@@ -572,3 +572,226 @@ def test_closed_modal_with_matching_table_headers_emits_zero_to_have_value():
         and "nadia" in f"{a.description} {a.expected_value or ''} {a.target_property or ''}".lower()
         for a in assertions
     ), f"Expected created cell assertion for 'Nadia', got: {[a.description for a in assertions]}"
+
+
+# ── L2 Fix 1: Session-wide ref history for multi-page grounding ─────────────
+def test_ground_checklist_evidence_accepts_earlier_turn_ref_and_rejects_fabricated():
+    from agents.explorer_v2.ledger import GoalChecklistItem, ground_checklist_evidence
+
+    checklist_valid = [
+        GoalChecklistItem(
+            requirement="Submit form on previous page",
+            status="done",
+            action_steps=[],
+            evidence_refs=["r_turn2_submit"],
+        ),
+        GoalChecklistItem(
+            requirement="Verify confirmation heading on current page",
+            status="done",
+            action_steps=[],
+            evidence_refs=["r_turn5_confirm"],
+        ),
+    ]
+    ungrounded = ground_checklist_evidence(
+        checklist_valid,
+        snapshot='- heading "Confirmed" [ref=r_turn5_confirm]',
+        current_url="https://app.example.test/confirmed",
+        executed_actions=[{"sequence": 1, "action": "click"}],
+        rendered_refs={"r_turn5_confirm"},
+        seen_refs={"r_turn2_submit", "r_turn5_confirm"},
+    )
+    assert ungrounded == [], f"Valid ref from Turn 2 should pass via seen_refs: {ungrounded}"
+
+    checklist_fake = [
+        GoalChecklistItem(
+            requirement="Submit form on previous page",
+            status="done",
+            action_steps=[],
+            evidence_refs=["r_never_rendered_999"],
+        ),
+    ]
+    ungrounded_fake = ground_checklist_evidence(
+        checklist_fake,
+        snapshot='- heading "Confirmed" [ref=r_turn5_confirm]',
+        current_url="https://app.example.test/confirmed",
+        executed_actions=[{"sequence": 1, "action": "click"}],
+        rendered_refs={"r_turn5_confirm"},
+        seen_refs={"r_turn2_submit", "r_turn5_confirm"},
+    )
+    assert len(ungrounded_fake) == 1
+    assert "r_never_rendered_999" in ungrounded_fake[0]
+
+
+# ── L2 Fix 2: Masked/overwritten input values never emit visible-text assert ─
+def test_overwritten_masked_input_literal_not_emitted_as_visible_text_assertion():
+    from schemas.test_plan_ir import AssertionKind
+    from utils.ir_compiler import compile_trace_to_test_plan_ir
+
+    snap_initial = (
+        '- main:\n'
+        '  - textbox "User" [ref=e1]\n'
+        '  - textbox "Secret" [ref=e2]\n'
+        '  - button "Sign In" [ref=e3]\n'
+    )
+    snap_bad_pass = (
+        '- main:\n'
+        '  - textbox "User" [ref=e1]: demo_acct\n'
+        '  - textbox "Secret" [ref=e2]: bad_token_xyz\n'
+        '  - button "Sign In" [ref=e3]\n'
+        '  - alert: Invalid credentials\n'
+    )
+    snap_final = (
+        '- main:\n'
+        '  - heading "Order Complete" [ref=e9]\n'
+    )
+    trace = {
+        "final_url": "https://app.example.test/complete",
+        "actions": [
+            {
+                "sequence": 1,
+                "action": {"action": "type", "text": "bad_token_xyz"},
+                "target": {"role": "textbox", "name": "Secret", "ref": "e2"},
+                "before_url": "https://app.example.test/login",
+                "after_url": "https://app.example.test/login",
+                "before_snapshot": snap_initial,
+                "after_snapshot": snap_bad_pass,
+            },
+            {
+                "sequence": 2,
+                "action": {"action": "type", "text": "good_token_abc"},
+                "target": {"role": "textbox", "name": "Secret", "ref": "e2"},
+                "before_url": "https://app.example.test/login",
+                "after_url": "https://app.example.test/login",
+                "before_snapshot": snap_bad_pass,
+                "after_snapshot": snap_initial,
+            },
+            {
+                "sequence": 3,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Sign In", "ref": "e3"},
+                "before_url": "https://app.example.test/login",
+                "after_url": "https://app.example.test/complete",
+                "before_snapshot": snap_initial,
+                "after_snapshot": snap_final,
+            },
+        ],
+    }
+    plan = compile_trace_to_test_plan_ir(
+        module_name="auth_recovery",
+        class_name="AuthRecoveryPage",
+        test_title="Try Secret 'bad_token_xyz', then replace with 'good_token_abc', click Sign In, and verify 'Order Complete'.",
+        compact_trace=trace,
+        workflow_outcomes=[{"outcome_id": "O1", "requested": "Verify 'Order Complete'", "assertion_required": True}],
+        base_url="https://app.example.test/login",
+    )
+    bad_asserts = [
+        s.assertion
+        for s in plan.spec_flow
+        if s.step_type == "assertion"
+        and s.assertion
+        and "bad_token_xyz" in f"{s.assertion.description} {s.assertion.expected_value or ''} {s.assertion.target_property or ''}".lower()
+    ]
+    assert bad_asserts == [], f"Typed/overwritten input value must not become a visible-text assertion: {[a.description for a in bad_asserts]}"
+
+
+# ── L2 Fix 3: Dynamic exploration timeout scaling with hard ceiling ─────────
+def test_compute_effective_explore_timeout_scales_with_ceiling():
+    from agents.explorer_v2.runner import compute_effective_explore_timeout
+
+    # Short unit-test timeout stays untouched
+    assert compute_effective_explore_timeout(20.0, "a, b, c", actions_executed=12) == (20.0, 20.0)
+
+    # Simple short workflow uses base 360s soft timeout with 540s hard ceiling
+    soft_simple, hard_simple = compute_effective_explore_timeout(360.0, "Open page and verify heading", actions_executed=2)
+    assert soft_simple == 360.0
+    assert hard_simple == 540.0
+
+    # Complex multi-step (10+ action) workflow gets grace headroom but stays <= hard ceiling
+    long_goal = "step 1, step 2, step 3, step 4, step 5, step 6, step 7, step 8, then verify final"
+    soft_long, hard_long = compute_effective_explore_timeout(360.0, long_goal, actions_executed=12)
+    assert soft_long > 360.0
+    assert soft_long <= hard_long <= 660.0
+
+
+# ── Replay Fix 1: Controls outside <main> never get wrapped in getByRole('main')
+def test_controls_outside_main_landmark_do_not_emit_main_container_scope():
+    from utils.ir_compiler import compile_trace_to_test_plan_ir
+
+    snap_before = (
+        '- banner [ref=b1]:\n'
+        '  - combobox "Sort order" [ref=c1]:\n'
+        '    - option "Alpha" [selected]\n'
+        '    - option "Price"\n'
+        '- main [ref=m1]:\n'
+        '  - heading "Catalog" [ref=h1]\n'
+    )
+    snap_after = (
+        '- banner [ref=b1]:\n'
+        '  - combobox "Sort order" [ref=c1]:\n'
+        '    - option "Alpha"\n'
+        '    - option "Price" [selected]\n'
+        '- main [ref=m1]:\n'
+        '  - heading "Catalog" [ref=h1]\n'
+    )
+    trace = {
+        "final_url": "https://app.example.test/catalog",
+        "actions": [
+            {
+                "sequence": 1,
+                "action": {"action": "select", "option_value": "Price"},
+                "target": {"role": "combobox", "name": "Sort order", "ref": "c1"},
+                "before_url": "https://app.example.test/catalog",
+                "after_url": "https://app.example.test/catalog",
+                "before_snapshot": snap_before,
+                "after_snapshot": snap_after,
+                "before_control_states": [
+                    {"role": "combobox", "accessible_name": "Sort order", "dom_value": "alpha", "visible": True}
+                ],
+                "after_control_states": [
+                    {"role": "combobox", "accessible_name": "Sort order", "dom_value": "price", "visible": True}
+                ],
+            }
+        ],
+    }
+    plan = compile_trace_to_test_plan_ir(
+        module_name="catalog",
+        class_name="CatalogPage",
+        test_title="Select 'Price' in Sort order",
+        compact_trace=trace,
+        workflow_outcomes=[{"outcome_id": "O1", "requested": "Sort by Price", "assertion_required": True}],
+        base_url="https://app.example.test/catalog",
+    )
+    sort_locs = [l for l in plan.locators if l.value and "sort order" in l.value.lower()]
+    assert sort_locs, "Expected a locator for 'Sort order'"
+    for loc in sort_locs:
+        assert not (loc.container and loc.container.role == "main"), (
+            f"Control inside <banner> must never be scoped under getByRole('main'): {loc}"
+        )
+
+
+# ── Replay Fix 2: Parameterize dynamic numeric & UUID entity IDs in toHaveURL ─
+def test_parameterize_url_route_regex_generalizes_numeric_and_uuid_ids():
+    import re
+    from utils.ir_compiler import _parameterize_url_route_regex
+
+    num_pat = _parameterize_url_route_regex("/api/records/detail/267")
+    assert re.search(num_pat, "/api/records/detail/268", re.I)
+    assert re.search(num_pat, "/api/records/detail/99999", re.I)
+    assert not re.search(num_pat, "/api/other/detail/268", re.I)
+
+    uuid_pat = _parameterize_url_route_regex("/orders/550e8400-e29b-41d4-a716-446655440000/summary")
+    assert re.search(uuid_pat, "/orders/123e4567-e89b-12d3-a456-426614174000/summary", re.I)
+    assert not re.search(uuid_pat, "/orders/123e4567-e89b-12d3-a456-426614174000/delete", re.I)
+
+    static_pat = _parameterize_url_route_regex("/checkout-complete.html")
+    assert re.search(static_pat, "/checkout-complete.html", re.I)
+    assert not re.search(static_pat, "/checkout-step-one.html", re.I)
+
+
+# ── Replay Fix 4: ActiveHealer hard wall-clock budget cap ───────────────────
+def test_active_healer_wall_clock_budget_cap_present():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "main_v5.py").read_text(encoding="utf-8")
+    assert "QA_HEALER_MAX_WALL_S" in src
+    assert "active_healer_budget_exceeded" in src
+    assert "active_healer_identical_error_bailout" in src
