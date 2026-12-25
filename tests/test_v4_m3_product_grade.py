@@ -1,0 +1,321 @@
+"""Milestone 3A verification suite: Idiomatic Playwright emitter + network_status, Step Cache, and MCP Server."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from agents.explorer_v2.tao_runner import TAOAction, TAODeciderContext, TAORunner
+from mcp_server import handle_jsonrpc_message
+from tests.test_v4_tao_e2e import (
+    REPO_ROOT,
+    _StatefulSQLiteApp,
+    _build_e2e_contract,
+    _chromium_page,
+    _scripted_e2e_decider,
+)
+from utils.v4_contract_compiler import audit_v4_contract_coverage
+from utils.v4_idiomatic_emitter import emit_and_validate_v4_idiomatic
+from utils.v4_step_cache import load_step_cache, replay_cached_contract
+from validators.standalone_ablation_gate import run_standalone_ablation_gate
+
+
+# ======================================================================
+# 1. Idiomatic Playwright Emitter + Real `waitForResponse` (201) + Ablation
+# ======================================================================
+
+
+@pytest.mark.asyncio
+async def test_v4_idiomatic_emitter_and_network_status_assertion(tmp_path: Path):
+    app = _StatefulSQLiteApp(tmp_path / "idiomatic_e2e.db")
+    try:
+        contract = _build_e2e_contract(f"{app.base_url}/login")
+        env_vals = {
+            "TEST_PASSWORD": "ValidPass123!",
+            "TEST_INVALID_PASSWORD": "WrongPassword999!",
+        }
+
+        runner = TAORunner(decider=_scripted_e2e_decider, env_values=env_vals, quiet_ms=150)
+        async with _chromium_page() as page:
+            trace = await runner.run(page, contract)
+        assert trace.all_passed is True, f"TAO failed: {trace.failure_reason}"
+
+        out_dir = REPO_ROOT / "qa-artifacts" / f"_pytest_v4_m3_idiomatic_{app.port}" / "output"
+        spec_path, ast_report = emit_and_validate_v4_idiomatic(trace, out_dir)
+        assert ast_report["passed"] is True, f"Idiomatic AST validation failed: {ast_report}"
+
+        spec_code = spec_path.read_text(encoding="utf-8")
+        # Verify idiomatic test.step structure and ZERO opaque executeSubGoal boilerplate
+        assert "await test.step(" in spec_code
+        assert "executeSubGoal" not in spec_code
+        assert "page.waitForResponse(" in spec_code
+        assert ".status()).toBe(201)" in spec_code
+        # Verify zero duplicate heading assertion (PC-3 uses waitForResponse 201, PC-4 uses heading toContainText)
+        assert spec_code.count("toContainText(uniqueSlugVal)") == 1
+        assert "ValidPass123!" not in spec_code
+        assert "WrongPassword999!" not in spec_code
+
+        audit = audit_v4_contract_coverage(trace.contract, None, spec_code, baseline_contract=contract)
+        assert audit["passed"] is True, f"Contract audit failed: {audit}"
+        assert audit["required_total"] == 6
+        assert len(audit["covered_ids"]) == 6
+
+        # Reset DB once post-TAO, then run Live Playwright Run 1 & Run 2 back-to-back WITHOUT DB wipe
+        app.reset_db()
+        pw_env = os.environ.copy()
+        pw_env.pop("ABLATION_RUN_ID", None)
+        pw_env.update(env_vals)
+        pw_env["PLAYWRIGHT_BASE_URL"] = app.base_url
+        pw_env["BASE_URL"] = app.base_url
+        pw_env["QA_WORKSPACE_OUTPUT"] = str(out_dir)
+        pw_env["NO_AUTH"] = "1"
+        pw_env["USE_AUTH"] = "0"
+        npx_bin = "npx.cmd" if os.name == "nt" else "npx"
+
+        run1 = subprocess.run(
+            [npx_bin, "playwright", "test", spec_path.name, "--reporter=line"],
+            cwd=str(REPO_ROOT),
+            env=pw_env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        assert run1.returncode == 0, f"Idiomatic Run 1 failed:\n{run1.stdout}\n{run1.stderr}"
+
+        run2 = subprocess.run(
+            [npx_bin, "playwright", "test", spec_path.name, "--reporter=line"],
+            cwd=str(REPO_ROOT),
+            env=pw_env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        assert run2.returncode == 0, f"Idiomatic Run 2 failed:\n{run2.stdout}\n{run2.stderr}"
+
+        rows = app.query_projects()
+        assert len(rows) == 2
+        assert len({r[1] for r in rows}) == 2
+        assert all(r[2] == "Closed" for r in rows)
+
+        # Verify idiomatic spec against real frozen playwright-ablation-gate --per-action
+        ablation = run_standalone_ablation_gate(
+            spec_path,
+            per_action=True,
+            max_mutations=12,
+            env_extra=env_vals,
+            base_url=app.base_url,
+            use_auth=False,
+            timeout_seconds=240,
+        )
+        assert ablation["ast_passed"] is True
+        assert ablation["ast_violations"] == []
+        assert ablation["verdict"] == "KILLED", f"Expected KILLED, got {ablation}"
+        assert ablation["post_hardening_score"] == 1.0
+        assert ablation["survived_count"] == 0
+        assert ablation["infra_count"] == 0
+    finally:
+        app.close()
+
+
+# ======================================================================
+# 2. Intent Step Cache: Zero-LLM Replay + Targeted Single-SubGoal UI-Refactor Heal
+# ======================================================================
+
+
+@pytest.mark.asyncio
+async def test_v4_step_cache_zero_llm_replay_and_targeted_cache_miss_heal(tmp_path: Path):
+    app = _StatefulSQLiteApp(tmp_path / "cache_test.db")
+    try:
+        contract = _build_e2e_contract(f"{app.base_url}/login")
+        cache_path = tmp_path / ".qa-cache" / f"{contract.contract_id}.cache.json"
+        env_vals = {
+            "TEST_PASSWORD": "ValidPass123!",
+            "TEST_INVALID_PASSWORD": "WrongPassword999!",
+        }
+
+        # Run 1 (Cold): populates .qa-cache/<contract_id>.cache.json
+        async with _chromium_page() as page:
+            res1 = await replay_cached_contract(
+                page,
+                contract,
+                cache_path,
+                _scripted_e2e_decider,
+                env_values=env_vals,
+                quiet_ms=120,
+            )
+        assert res1.trace.all_passed is True
+        assert cache_path.is_file()
+        assert res1.cache_hits == 0
+        assert res1.llm_calls > 0
+        total_steps = len(res1.trace.steps)
+        assert total_steps == 12
+
+        # Run 2 (Warm Hit): fallback_decider MUST NOT be called (0 LLM calls!)
+        def _forbidden_decider(_ctx: TAODeciderContext) -> TAOAction:
+            raise AssertionError("Fallback decider must not be invoked on a clean cache hit!")
+
+        async with _chromium_page() as page:
+            res2 = await replay_cached_contract(
+                page,
+                contract,
+                cache_path,
+                _forbidden_decider,
+                env_values=env_vals,
+                quiet_ms=120,
+            )
+        assert res2.trace.all_passed is True
+        assert res2.cache_hits == total_steps
+        assert res2.cache_misses == 0
+        assert res2.llm_calls == 0
+        assert res2.healed_steps == 0
+
+        # Run 3 (Simulated UI Refactor): rename "Close item" -> "Archive & Close" ONLY in SG-4!
+        def _refactor_heal_decider(ctx: TAODeciderContext) -> TAOAction:
+            assert ctx.subgoal.id == "SG-4", f"Only SG-4 should miss cache; got {ctx.subgoal.id}"
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            if ctx.step_in_subgoal == 0:
+                return TAOAction(action="click", node_id=by_name["Archive & Close"].node_id)
+            status_el = next(el for el in ctx.snapshot.elements if el.role == "status" and "Closed" in el.name)
+            return TAOAction(action="subgoal_done", evidence_node_ids=[status_el.node_id], reasoning="Healed close button")
+
+        async with _chromium_page() as page:
+            # Intercept project detail HTML to simulate renamed button ("Close item" -> "Archive & Close")
+            async def _rewrite_close_label(route):
+                resp = await route.fetch()
+                body = (await resp.text()).replace(">Close item<", ">Archive & Close<")
+                await route.fulfill(response=resp, body=body)
+
+            await page.route("**/projects/*", _rewrite_close_label)
+            res3 = await replay_cached_contract(
+                page,
+                contract,
+                cache_path,
+                _refactor_heal_decider,
+                env_values=env_vals,
+                quiet_ms=120,
+            )
+
+        assert res3.trace.all_passed is True, f"Targeted cache-miss heal failed: {res3.trace.failure_reason}"
+        assert res3.cache_misses == 1
+        assert res3.healed_steps == 1
+        assert res3.cache_hits == total_steps - 1
+        assert res3.llm_calls == 2  # 1 click + 1 subgoal_done strictly inside SG-4!
+
+        # Verify cache file was updated with the new locator AND immutable postconditions stayed intact
+        updated_cache = load_step_cache(cache_path)
+        assert updated_cache is not None
+        sg4_entries = [e for e in updated_cache.steps if e.subgoal_id == "SG-4"]
+        assert len(sg4_entries) == 1
+        assert "Archive & Close" in (sg4_entries[0].resolved_locator or "")
+        contract.enforce_immutable_postconditions(res3.trace.contract)
+    finally:
+        app.close()
+
+
+# ======================================================================
+# 3. MCP Server Tool Contracts (Initialize, List, Plan, Ablation Gate, Stdio)
+# ======================================================================
+
+
+def test_v4_mcp_server_tool_contracts(tmp_path: Path):
+    # 1. Protocol initialize + tools/list
+    init_resp = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert init_resp is not None
+    assert init_resp["result"]["serverInfo"]["name"] == "playwright-ablation-v4"
+
+    list_resp = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    assert list_resp is not None
+    tool_names = [t["name"] for t in list_resp["result"]["tools"]]
+    assert tool_names == ["plan_contract", "run_v4_tao", "verify_ablation_gate"]
+
+    # 2. tools/call -> plan_contract
+    sample = _build_e2e_contract("http://127.0.0.1:9999/login")
+    plan_resp = handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "plan_contract",
+                "arguments": {
+                    "raw_goal": sample.raw_goal,
+                    "start_url": sample.start_url,
+                },
+            },
+        },
+        planner_llm=lambda _p: json.dumps(sample.to_yaml_dict()),
+    )
+    assert plan_resp is not None
+    assert plan_resp["result"]["isError"] is False
+    plan_payload = json.loads(plan_resp["result"]["content"][0]["text"])
+    assert plan_payload["contract_id"] == sample.contract_id
+    assert "SG-1" in plan_payload["contract_yaml"]
+
+    # 3. tools/call -> verify_ablation_gate (fast real AST + runtime gate on a tiny synthetic spec)
+    tiny_out = REPO_ROOT / "qa-artifacts" / "_pytest_v4_mcp_gate" / "output"
+    tiny_tests = tiny_out / "tests"
+    tiny_tests.mkdir(parents=True, exist_ok=True)
+    tiny_spec = tiny_tests / "mcp_smoke.spec.ts"
+    tiny_spec.write_text(
+        "import { test, expect } from '@playwright/test';\n"
+        "test('mcp smoke', async ({ page }) => {\n"
+        "  await page.setContent('<button onclick=\"this.textContent=\\'Done\\'\">Go</button>');\n"
+        "  await page.getByRole('button', { name: 'Go', exact: true }).click();\n"
+        "  await expect(page.getByRole('button', { name: 'Done', exact: true })).toContainText('Done');\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    gate_resp = handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "verify_ablation_gate",
+                "arguments": {
+                    "spec_path": str(tiny_spec),
+                    "base_url": "http://127.0.0.1:1",
+                    "max_mutations": 2,
+                },
+            },
+        }
+    )
+    assert gate_resp is not None
+    assert gate_resp["result"]["isError"] is False
+    gate_payload = json.loads(gate_resp["result"]["content"][0]["text"])
+    assert gate_payload["ast_passed"] is True
+    assert gate_payload["verdict"] == "KILLED"
+    assert gate_payload["mutation_score"] == 1.0
+
+    # 4. Real stdio subprocess framing check (`python mcp_server.py`)
+    stdio_in = (
+        json.dumps({"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {}})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}})
+        + "\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "mcp_server.py")],
+        cwd=str(REPO_ROOT),
+        input=stdio_in,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"mcp_server.py stdio failed: {proc.stderr}"
+    resp_lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+    assert len(resp_lines) == 2
+    assert resp_lines[0]["id"] == 10
+    assert [t["name"] for t in resp_lines[1]["result"]["tools"]] == [
+        "plan_contract",
+        "run_v4_tao",
+        "verify_ablation_gate",
+    ]

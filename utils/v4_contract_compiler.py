@@ -215,6 +215,27 @@ def _build_assertion_for_postcondition(
             ),
         )
 
+    # For network_status postconditions, anchor on the observed route URL (idiomatic emitter uses
+    # native Promise.all([page.waitForResponse(...), trigger]) + status check). Never duplicate a DOM
+    # heading assertion from a sibling text_visible postcondition in the same SubGoal.
+    if pc.kind == "network_status":
+        pattern = _build_anchored_url_regex(str(ev.get("url") or "/"), runtime_vars)
+        return AssertionIR(
+            obligation_id="O1",
+            provenance=ProvenanceTag.STATE_TRANSITION,
+            description=desc,
+            kind=AssertionKind.TO_HAVE_URL,
+            expected_regex_pattern=pattern,
+            expected_regex_flags="i",
+            checkpoint=AssertionCheckpoint(
+                target_node_or_container="page.url",
+                assertion_type=AssertionKind.TO_HAVE_URL,
+                expected_value=f"{ev.get('method', 'POST')} {ev.get('path', '')} -> {ev.get('status', 200)}",
+                evidence=str(ev.get("status") or ""),
+                **ckpt_base,
+            ),
+        )
+
     loc_spec = str(ev.get("locator_spec") or "").strip()
     if not loc_spec:
         # Fallback for network_status without an explicit DOM node: anchor on settled URL.
@@ -543,6 +564,7 @@ def compile_tao_trace_to_ir(trace: TAOExecutionTrace) -> TestPlanIR:
                 )
             )
 
+        seen_sg_assertions: dict[tuple[str, str, str], AssertionIR] = {}
         for pc in sg.postconditions:
             if not pc.verified_evidence and not pc.required:
                 continue
@@ -554,6 +576,22 @@ def compile_tao_trace_to_ir(trace: TAOExecutionTrace) -> TestPlanIR:
                 locators=locators,
                 used_props=used_props,
             )
+            dedup_key = (
+                assertion_ir.kind.value,
+                str(assertion_ir.target_property or ""),
+                str(
+                    assertion_ir.expected_var_name
+                    or assertion_ir.expected_value
+                    or assertion_ir.expected_regex_pattern
+                    or ""
+                ),
+            )
+            if dedup_key in seen_sg_assertions:
+                existing = seen_sg_assertions[dedup_key]
+                if f"[{pc.id}]" not in existing.description:
+                    existing.description = f"[{pc.id}] {existing.description}"
+                continue
+            seen_sg_assertions[dedup_key] = assertion_ir
             if assertion_ir.checkpoint is not None:
                 checkpoints.append(assertion_ir.checkpoint)
             spec_flow.append(SpecCallIR(step_type="assertion", assertion=assertion_ir))
@@ -574,7 +612,7 @@ def compile_tao_trace_to_ir(trace: TAOExecutionTrace) -> TestPlanIR:
 
 def audit_v4_contract_coverage(
     contract: TestContract,
-    test_plan_ir: TestPlanIR,
+    test_plan_ir: TestPlanIR | None,
     spec_code: str,
     *,
     baseline_contract: TestContract | None = None,
@@ -588,21 +626,23 @@ def audit_v4_contract_coverage(
             errors.append(str(imm_err))
 
     required_pcs = [pc for sg in contract.subgoals for pc in sg.postconditions if pc.required]
-    ir_assertions = [c.assertion for c in test_plan_ir.spec_flow if c.step_type == "assertion" and c.assertion is not None]
     ir_covered_ids: set[str] = set()
-    for a in ir_assertions:
-        if a.checkpoint and a.checkpoint.requirement_id:
-            ir_covered_ids.add(a.checkpoint.requirement_id)
-        m = re.match(r"^\[([A-Za-z]+-\d+)\]", a.description or "")
-        if m:
-            ir_covered_ids.add(m.group(1))
+    if test_plan_ir is not None:
+        ir_assertions = [
+            c.assertion for c in test_plan_ir.spec_flow if c.step_type == "assertion" and c.assertion is not None
+        ]
+        for a in ir_assertions:
+            if a.checkpoint and a.checkpoint.requirement_id:
+                ir_covered_ids.add(a.checkpoint.requirement_id)
+            for tag_id in re.findall(r"\[([A-Za-z]+-\d+)\]", a.description or ""):
+                ir_covered_ids.add(tag_id)
 
     expect_count = len(re.findall(r"\bexpect\s*\(", spec_code or ""))
     covered_ids: list[str] = []
     missing_ids: list[str] = []
 
     for pc in required_pcs:
-        in_ir = pc.id in ir_covered_ids
+        in_ir = True if test_plan_ir is None else (pc.id in ir_covered_ids)
         in_spec = f"[{pc.id}]" in (spec_code or "")
         has_evidence = bool(pc.verified_evidence)
         if in_ir and in_spec and has_evidence and expect_count >= 1:
@@ -714,12 +754,17 @@ async def run_v4_pipeline(
     output_root: Path | None = None,
     decider: Any | None = None,
     env_values: dict[str, str] | None = None,
+    emit_style: str = "idiomatic",
+    use_cache: bool = False,
+    cache_dir: Path | str = Path(".qa-cache"),
 ) -> tuple[int, dict[str, Any]]:
-    """End-to-end `--engine v4` pipeline: Contract -> TAORunner -> Reset -> Compile -> AST -> Replay -> Ablation -> Audit."""
+    """End-to-end `--engine v4` pipeline: Contract -> TAO/Cache -> Reset -> Emit -> AST -> Replay -> Ablation -> Audit."""
     import uuid
     from playwright.async_api import async_playwright
-    from agents.explorer_v2.tao_runner import TAORunner
+    from agents.explorer_v2.tao_runner import LLMTAODecider, TAORunner
     from agents.planner_v4 import load_contract, plan_contract_from_goal
+    from utils.v4_idiomatic_emitter import emit_and_validate_v4_idiomatic
+    from utils.v4_step_cache import default_cache_path, replay_cached_contract
     from validators.standalone_ablation_gate import run_standalone_ablation_gate
 
     eff_run_id = run_id or uuid.uuid4().hex
@@ -744,25 +789,47 @@ async def run_v4_pipeline(
     parsed = urlsplit(baseline_contract.start_url)
     origin_url = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else baseline_contract.start_url
 
-    runner = TAORunner(decider=decider, env_values=env_values)
+    cache_metrics: dict[str, Any] | None = None
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=headless)
         context = await browser.new_context(viewport={"width": 1280, "height": 720})
         page = await context.new_page()
         try:
-            trace = await runner.run(page, baseline_contract)
+            if use_cache:
+                cpath = default_cache_path(baseline_contract.contract_id, cache_dir=cache_dir)
+                cache_res = await replay_cached_contract(
+                    page,
+                    baseline_contract,
+                    cpath,
+                    decider or LLMTAODecider(),
+                    env_values=env_values,
+                )
+                trace = cache_res.trace
+                cache_metrics = {
+                    "cache_hits": cache_res.cache_hits,
+                    "cache_misses": cache_res.cache_misses,
+                    "llm_calls": cache_res.llm_calls,
+                    "healed_steps": cache_res.healed_steps,
+                    "cache_path": cache_res.cache_path,
+                }
+            else:
+                runner = TAORunner(decider=decider, env_values=env_values)
+                trace = await runner.run(page, baseline_contract)
         finally:
             await context.close()
             await browser.close()
 
     summary: dict[str, Any] = {
         "engine": "v4",
+        "emit_style": emit_style,
         "run_id": eff_run_id,
         "contract_id": baseline_contract.contract_id,
         "tao_all_passed": trace.all_passed,
         "tao_failure_reason": trace.failure_reason,
         "steps_executed": len(trace.steps),
     }
+    if cache_metrics is not None:
+        summary["cache_metrics"] = cache_metrics
 
     if not trace.all_passed:
         (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -776,12 +843,17 @@ async def run_v4_pipeline(
             (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
             return 2, summary
 
-    ir = compile_tao_trace_to_ir(trace)
-    pom_path, spec_path, ast_report = emit_and_validate_v4_ir(ir, out_dir)
-    spec_code = spec_path.read_text(encoding="utf-8")
-    audit = audit_v4_contract_coverage(trace.contract, ir, spec_code, baseline_contract=baseline_contract)
+    if emit_style == "pom":
+        ir = compile_tao_trace_to_ir(trace)
+        pom_path, spec_path, ast_report = emit_and_validate_v4_ir(ir, out_dir)
+        spec_code = spec_path.read_text(encoding="utf-8")
+        audit = audit_v4_contract_coverage(trace.contract, ir, spec_code, baseline_contract=baseline_contract)
+        summary["pom_path"] = str(pom_path)
+    else:
+        spec_path, ast_report = emit_and_validate_v4_idiomatic(trace, out_dir)
+        spec_code = spec_path.read_text(encoding="utf-8")
+        audit = audit_v4_contract_coverage(trace.contract, None, spec_code, baseline_contract=baseline_contract)
 
-    summary["pom_path"] = str(pom_path)
     summary["spec_path"] = str(spec_path)
     summary["ast"] = ast_report
     summary["contract_audit"] = audit

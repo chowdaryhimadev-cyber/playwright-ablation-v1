@@ -1,0 +1,341 @@
+"""Idiomatic standalone Playwright TypeScript emitter for v4 TAOExecutionTrace.
+
+Emits clean, human-readable `test.step(...)` Playwright specs directly from live-verified
+`TAOExecutionTrace` (zero opaque Page Object boilerplate), with genuine `page.waitForResponse(...)`
+assertions for `network_status` postconditions and per-SubGoal assertion deduplication.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from agents.explorer_v2.tao_runner import ExecutedTAOStep, TAOExecutionTrace
+from schemas.execution_plan import Postcondition
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title)="(.*)"$')
+
+
+def _sanitize_module_name(raw: str) -> str:
+    s = re.sub(r"[^a-zA-Z0-9]+", "_", (raw or "").strip().lower()).strip("_")
+    if not s or not s[0].isalpha():
+        s = "mod_" + (s or "workflow")
+    return s[:48]
+
+
+def _ts_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _ts_locator_expr(locator_spec: str) -> str:
+    """Convert a live-verified `locator_spec` into a clean native Playwright TypeScript expression."""
+    spec = (locator_spec or "").strip()
+
+    m_z = _ZONE_ROLE_SPEC_RE.match(spec)
+    if m_z:
+        z_role, role, name = m_z.group(1), m_z.group(2), m_z.group(3)
+        return f"page.getByRole({_ts_str(z_role)}).getByRole({_ts_str(role)}, {{ name: {_ts_str(name)}, exact: true }})"
+
+    m_r = _ROLE_SPEC_RE.match(spec)
+    if m_r:
+        role, name = m_r.group(1), m_r.group(2)
+        return f"page.getByRole({_ts_str(role)}, {{ name: {_ts_str(name)}, exact: true }})"
+
+    m_q = _QUOTED_SPEC_RE.match(spec)
+    if m_q:
+        kind, val = m_q.group(1), m_q.group(2)
+        if kind == "testid":
+            return f"page.getByTestId({_ts_str(val)})"
+        if kind == "label":
+            return f"page.getByLabel({_ts_str(val)}, {{ exact: true }})"
+        if kind == "placeholder":
+            return f"page.getByPlaceholder({_ts_str(val)}, {{ exact: true }})"
+        if kind == "title":
+            return f"page.getByTitle({_ts_str(val)}, {{ exact: true }})"
+
+    if spec.startswith("css="):
+        css_sel = spec[4:].strip()
+        return f"page.locator({_ts_str(css_sel)})"
+
+    raise ValueError(f"Unsupported live locator_spec format: {locator_spec!r}")
+
+
+def _build_anchored_url_regex_literal(url: str, runtime_vars: dict[str, dict[str, Any]]) -> str:
+    parsed = urlsplit(url)
+    path = parsed.path or "/"
+    if path == "/":
+        return r"/^https?:\/\/[^\/]+\/?$/i"
+    obs_slug = str((runtime_vars.get("unique_slug") or {}).get("observed_value") or "")
+    prefix = str((runtime_vars.get("unique_slug") or {}).get("prefix") or "")
+    escaped_segs: list[str] = []
+    for seg in path.strip("/").split("/"):
+        if obs_slug and seg.lower() == obs_slug.lower() and prefix:
+            escaped_segs.append(re.escape(prefix).replace("/", r"\/") + r"[a-z0-9_-]+")
+        elif seg.isdigit():
+            escaped_segs.append(r"\d+")
+        else:
+            escaped_segs.append(re.escape(seg).replace("/", r"\/"))
+    joined = r"\/".join(escaped_segs)
+    return rf"/\/{joined}(?:\/|\?|#|$)/i"
+
+
+def _step_action_expr(step: ExecutedTAOStep) -> str:
+    """Return the Playwright Promise expression (without leading `await`) for a single step."""
+    if step.action == "reload":
+        return "page.reload({ waitUntil: 'domcontentloaded' })"
+    if step.action == "go_back":
+        return "page.goBack({ waitUntil: 'domcontentloaded' })"
+    if step.action == "press":
+        return f"page.keyboard.press({_ts_str(step.key or 'Enter')})"
+    if step.action == "navigate":
+        return f"page.goto({_ts_str(step.url or '/')}, {{ waitUntil: 'domcontentloaded' }})"
+
+    loc_expr = _ts_locator_expr(step.locator_spec or "")
+    if step.action == "click":
+        return f"{loc_expr}.click()"
+    if step.action == "fill":
+        if step.secret_env_var:
+            val_expr = f"process.env.{step.secret_env_var} || ''"
+        elif step.runtime_var_name:
+            val_expr = step.runtime_var_name
+        else:
+            val_expr = _ts_str(step.input_template or "")
+        return f"{loc_expr}.fill({val_expr})"
+    if step.action == "select":
+        val_expr = step.runtime_var_name if step.runtime_var_name else _ts_str(step.input_template or "")
+        return f"{loc_expr}.selectOption({val_expr})"
+    raise ValueError(f"Unsupported step action: {step.action!r}")
+
+
+def _find_network_trigger_index(sg_steps: list[ExecutedTAOStep], pc: Postcondition) -> int | None:
+    """Identify which step in a SubGoal triggered the observed `network_status` response."""
+    ev = pc.verified_evidence or {}
+    method = str(ev.get("method") or "").upper()
+    path = str(ev.get("path") or "")
+    status = ev.get("status")
+    for idx in range(len(sg_steps) - 1, -1, -1):
+        for tel in sg_steps[idx].telemetry_statuses:
+            if (
+                str(tel.get("method") or "").upper() == method
+                and str(tel.get("path") or "") == path
+                and (status is None or int(tel.get("status") or 0) == int(status))
+            ):
+                return idx
+    for idx in range(len(sg_steps) - 1, -1, -1):
+        if sg_steps[idx].action in ("click", "press"):
+            return idx
+    return len(sg_steps) - 1 if sg_steps else None
+
+
+def _build_dom_assertion_spec(
+    pc: Postcondition,
+    runtime_vars: dict[str, dict[str, Any]],
+) -> tuple[tuple[str, str, str], str]:
+    """Return `(dedup_key, ts_expect_statement)` for a non-network postcondition."""
+    ev = pc.verified_evidence or {}
+    if pc.kind == "url_matches":
+        rx = _build_anchored_url_regex_literal(str(ev.get("url") or "/"), runtime_vars)
+        return ("toHaveURL", "page", rx), f"await expect(page).toHaveURL({rx});"
+
+    loc_spec = str(ev.get("locator_spec") or "").strip()
+    if not loc_spec:
+        rx = _build_anchored_url_regex_literal(str(ev.get("url") or "/"), runtime_vars)
+        return ("toHaveURL", "page", rx), f"await expect(page).toHaveURL({rx});"
+
+    matched_rv = next(
+        (
+            rv
+            for rv in runtime_vars.values()
+            if str(rv.get("observed_value") or "").strip()
+            and (
+                str(rv.get("observed_value")).lower() in loc_spec.lower()
+                or str(rv.get("observed_value")).lower() in str(ev.get("observed_text") or "").lower()
+            )
+        ),
+        None,
+    )
+    if matched_rv is not None:
+        prefix = str(matched_rv.get("prefix") or "").strip()
+        obs_slug = str(matched_rv.get("observed_value") or "").strip()
+        var_nm = str(matched_rv.get("var_name") or "uniqueSlugVal")
+        if obs_slug and obs_slug.lower() in loc_spec.lower() and prefix:
+            role_for_dyn = str(ev.get("role") or "heading")
+            rx_prefix = re.escape(prefix).replace("/", r"\/")
+            loc_expr = f"page.getByRole({_ts_str(role_for_dyn)}, {{ name: /^{rx_prefix}/i }})"
+        else:
+            loc_expr = _ts_locator_expr(loc_spec)
+        return ("toContainText", loc_expr, var_nm), f"await expect({loc_expr}).toContainText({var_nm});"
+
+    loc_expr = _ts_locator_expr(loc_spec)
+    states = ev.get("states") or {}
+    if pc.kind == "element_state" and isinstance(states.get("checked"), bool):
+        matcher = "toBeChecked" if states["checked"] else "not.toBeChecked"
+        return (matcher, loc_expr, ""), f"await expect({loc_expr}).{matcher}();"
+
+    obs_text = str(ev.get("observed_text") or "").strip()
+    if obs_text:
+        return ("toContainText", loc_expr, obs_text), f"await expect({loc_expr}).toContainText({_ts_str(obs_text)});"
+
+    return ("toBeVisible", loc_expr, ""), f"await expect({loc_expr}).toBeVisible();"
+
+
+def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
+    """Emit standalone, human-readable Playwright TypeScript using `test.step(...)` blocks."""
+    if not trace.all_passed:
+        raise ValueError(f"Cannot emit idiomatic spec from failed trace: {trace.failure_reason}")
+    contract = trace.contract.validate_contract()
+
+    parsed_start = urlsplit(contract.start_url)
+    route_path = parsed_start.path or "/"
+    if parsed_start.query:
+        route_path = f"{route_path}?{parsed_start.query}"
+
+    lines: list[str] = [
+        "import { test, expect } from '@playwright/test';",
+        "",
+        f"test({_ts_str(f'{contract.contract_id}: {contract.title}')}, async ({{ page }}) => {{",
+    ]
+
+    if trace.runtime_vars:
+        lines.append(
+            "  const runId = process.env.ABLATION_RUN_ID || `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;"
+        )
+        for rv in trace.runtime_vars.values():
+            var_nm = str(rv["var_name"])
+            prefix = str(rv.get("prefix") or "qa")
+            lines.append(f"  const {var_nm} = `{prefix}-${{runId}}`;")
+
+    lines.extend(
+        [
+            "  // Pre-run ephemeral clean-state reset (zero cross-run pollution)",
+            "  if (!process.env.PLAYWRIGHT_STORAGE_STATE && !process.env.AUTH_STATE_PATH) {",
+            "    await page.addInitScript(() => { try { window.localStorage.clear(); window.sessionStorage.clear(); } catch (_) {} });",
+            "    await page.context().clearCookies();",
+            "  }",
+            f"  await page.goto({_ts_str(route_path)});",
+            "",
+        ]
+    )
+
+    steps_by_sg: dict[str, list[ExecutedTAOStep]] = {}
+    for st in trace.steps:
+        steps_by_sg.setdefault(st.subgoal_id, []).append(st)
+
+    for sg in contract.subgoals:
+        sg_steps = steps_by_sg.get(sg.id) or []
+        step_title = f"{sg.id}: {sg.intent}"
+        lines.append(f"  await test.step({_ts_str(step_title)}, async () => {{")
+
+        # Map any network_status postcondition with observed method/path/status to its triggering step.
+        net_pcs_by_step: dict[int, list[Postcondition]] = {}
+        handled_net_pc_ids: set[str] = set()
+        for pc in sg.postconditions:
+            ev = pc.verified_evidence or {}
+            if pc.kind == "network_status" and ev.get("method") and ev.get("path") and ev.get("status") is not None:
+                trig_idx = _find_network_trigger_index(sg_steps, pc)
+                if trig_idx is not None:
+                    net_pcs_by_step.setdefault(trig_idx, []).append(pc)
+                    handled_net_pc_ids.add(pc.id)
+
+        for idx, st in enumerate(sg_steps):
+            action_expr = _step_action_expr(st)
+            if st.action == "click" and st.locator_spec:
+                lines.append(f"    await expect({_ts_locator_expr(st.locator_spec)}).toBeVisible();")
+            attached_net_pcs = net_pcs_by_step.get(idx) or []
+            if attached_net_pcs:
+                # Wrap the triggering action in Promise.all([page.waitForResponse(...), trigger])
+                resp_vars: list[str] = []
+                wait_exprs: list[str] = []
+                for npc in attached_net_pcs:
+                    ev = npc.verified_evidence or {}
+                    var_suffix = re.sub(r"[^a-zA-Z0-9]", "", npc.id)
+                    rvar = f"apiResponse{var_suffix}"
+                    resp_vars.append(rvar)
+                    method_str = _ts_str(str(ev["method"]).upper())
+                    path_str = _ts_str(str(ev["path"]))
+                    wait_exprs.append(
+                        f"page.waitForResponse((res) => res.request().method() === {method_str} && res.url().includes({path_str}))"
+                    )
+                destruct = ", ".join(resp_vars)
+                lines.append(f"    const [{destruct}] = await Promise.all([")
+                for wexpr in wait_exprs:
+                    lines.append(f"      {wexpr},")
+                lines.append(f"      {action_expr},")
+                lines.append("    ]);")
+                for npc, rvar in zip(attached_net_pcs, resp_vars):
+                    status_code = int((npc.verified_evidence or {})["status"])
+                    lines.append(f"    // [{npc.id}] {npc.description}")
+                    lines.append(f"    expect({rvar}.status()).toBe({status_code});")
+            else:
+                lines.append(f"    await {action_expr};")
+
+        # Emit remaining (non-network) postconditions with per-SubGoal deduplication while preserving all [PC-x] tags.
+        emitted_dom: list[tuple[tuple[str, str, str], list[str], str]] = []
+        dedup_index: dict[tuple[str, str, str], int] = {}
+        for pc in sg.postconditions:
+            if pc.id in handled_net_pc_ids:
+                continue
+            if not pc.verified_evidence and not pc.required:
+                continue
+            dedup_key, expect_line = _build_dom_assertion_spec(pc, trace.runtime_vars)
+            comment = f"// [{pc.id}] {pc.description}"
+            if dedup_key in dedup_index:
+                emitted_dom[dedup_index[dedup_key]][1].append(comment)
+            else:
+                dedup_index[dedup_key] = len(emitted_dom)
+                emitted_dom.append((dedup_key, [comment], expect_line))
+
+        for _, comments, expect_line in emitted_dom:
+            for c in comments:
+                lines.append(f"    {c}")
+            lines.append(f"    {expect_line}")
+
+        lines.append("  });")
+
+    lines.append("});")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def emit_and_validate_v4_idiomatic(
+    trace: TAOExecutionTrace,
+    output_dir: Path,
+) -> tuple[Path, dict[str, Any]]:
+    """Write standalone idiomatic `.spec.ts` and validate via `validators/ast_validator.js --idiomatic`."""
+    output_dir = Path(output_dir).resolve()
+    tests_dir = output_dir / "tests"
+    tests_dir.mkdir(parents=True, exist_ok=True)
+
+    module_name = _sanitize_module_name(trace.contract.contract_id or "workflow")
+    spec_path = tests_dir / f"{module_name}.spec.ts"
+    spec_code = emit_idiomatic_spec(trace)
+    spec_path.write_text(spec_code, encoding="utf-8")
+
+    ast_env = os.environ.copy()
+    ast_env["QA_WORKSPACE_OUTPUT"] = str(output_dir)
+    ast_env["QA_EMIT_STYLE"] = "idiomatic"
+    ast_proc = subprocess.run(
+        ["node", str(REPO_ROOT / "validators" / "ast_validator.js"), "--idiomatic", str(spec_path)],
+        cwd=str(REPO_ROOT),
+        env=ast_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    ast_report: dict[str, Any] = {
+        "passed": ast_proc.returncode == 0,
+        "returncode": ast_proc.returncode,
+        "stdout": ast_proc.stdout.strip(),
+        "stderr": ast_proc.stderr.strip(),
+    }
+    return spec_path, ast_report

@@ -2724,6 +2724,8 @@ def main():
     intent.add_argument("--contract", help="Path to user-authored YAML/JSON TestContract (implies --engine v4)")
     parser.add_argument("--engine", choices=["v3", "v4"], default="v3",
                         help="Execution engine: v3 (default) or v4 (single-source TestContract + Scoped TAO + XRayObserver)")
+    parser.add_argument("--emit-style", choices=["idiomatic", "pom"], default="idiomatic",
+                        help="Codegen style under --engine v4: idiomatic (default standalone test.step) or pom")
     parser.add_argument("--suite-workers", type=int, default=None, help="Bounded parallel worker count for --suite runs")
     parser.add_argument("--url", required=False, help="Base URL of application under test")
     parser.add_argument("--run-id", help="Fresh canonical 32-character hex run identity")
@@ -2781,6 +2783,7 @@ def main():
                 max_mutations=args.max_mutations,
                 use_auth=use_auth_v4,
                 run_id=args.run_id,
+                emit_style=args.emit_style,
             )
         )
         print(json.dumps(v4_summary, indent=2))

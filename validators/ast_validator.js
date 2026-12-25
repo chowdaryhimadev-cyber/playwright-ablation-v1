@@ -318,10 +318,11 @@ function printViolations(violations, modeName) {
 // --- Rule Evaluators ---
 
 class AstValidator {
-  constructor(project, filesToValidate, isTargetedMode = false) {
+  constructor(project, filesToValidate, isTargetedMode = false, idiomaticMode = false) {
     this.project = project;
     this.filesToValidate = filesToValidate; // Array of SourceFile
     this.isTargetedMode = isTargetedMode;
+    this.idiomaticMode = idiomaticMode;
     this.violations = [];
   }
 
@@ -491,6 +492,7 @@ class AstValidator {
 
   // Rule 4: No Raw page.locator() in .spec.ts Files
   checkRule4_NoRawSpecLocators() {
+    if (this.idiomaticMode) return;
     for (const sf of this.filesToValidate) {
       const filePath = sf.getFilePath().replace(/\\/g, '/');
       const isSpecFile = filePath.endsWith('.spec.ts') || filePath.includes('/tests/');
@@ -1380,7 +1382,9 @@ class AstValidator {
 // --- Main CLI Execution Flow ---
 
 function main() {
-  const args = process.argv.slice(2);
+  const rawArgs = process.argv.slice(2);
+  const idiomaticMode = rawArgs.includes('--idiomatic') || process.env.QA_EMIT_STYLE === 'idiomatic';
+  const args = rawArgs.filter(a => a !== '--idiomatic');
   const tsConfigFilePath = path.resolve(process.cwd(), 'tsconfig.json');
 
   const project = new Project({
@@ -1550,7 +1554,7 @@ function main() {
     process.exit(1);
   }
 
-  const validator = new AstValidator(project, filesToValidate, args.length >= 1);
+  const validator = new AstValidator(project, filesToValidate, args.length >= 1, idiomaticMode);
   const violations = validator.validateAll();
 
   // Rule 10: Exit Code Semantics & Diagnostic Output
