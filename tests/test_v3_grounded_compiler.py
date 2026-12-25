@@ -1007,3 +1007,127 @@ def test_v3_structured_acceptance_criteria_unquoted_and_compound_gap():
             base_url="https://app.example.test/checkout",
             llm_caller=only_first_llm,
         )
+
+
+def test_v3_locatorless_reload_go_back_and_unique_entity_suffix_pass_ast():
+    """1) RELOAD and GO_BACK emit locator-less `this.page.reload(...)` / `this.page.goBack(...)`
+       with 0 DOM locators and 0 AST Rule 8 URL errors.
+    2) Creation slug input gets a runtime unique suffix variable (`RuntimeVarIR`) that compiles
+       cleanly through `ts_emitter.js` + `ast_validator.js` with 0 errors.
+    3) Multi-stage plain-English goal decomposes into >= 3 atomic acceptance criteria."""
+    import os
+    import shutil
+    from schemas.test_plan_ir import ActionKind
+    from utils.v3_grounded_compiler import decompose_acceptance_criteria
+
+    multi_goal = (
+        "Sign in, create a new workspace named alpha-audit-space, open a new ticket reporting "
+        "a calculation error, close that ticket, reload the page, and confirm the ticket remains closed."
+    )
+    criteria = decompose_acceptance_criteria(multi_goal)
+    assert len(criteria) >= 4, f"Expected >= 4 atomic criteria for multi-stage goal, got: {criteria}"
+
+    trace = {
+        "final_url": "https://app.example.test/alpha-audit-space/tickets/1",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "type", "text": "alpha-audit-space"},
+                "target": {"role": "textbox", "name": "Workspace Name"},
+                "before_url": "https://app.example.test/new",
+                "after_url": "https://app.example.test/new",
+                "after_snapshot": '- textbox "Workspace Name": alpha-audit-space',
+                "after_rendered": {"text": "Workspace Name"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "textbox",
+                    "name": "Workspace Name",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+            },
+            {
+                "sequence": 1,
+                "action": {"action": "reload"},
+                "target": {"role": "document", "name": "https://app.example.test/alpha-audit-space/tickets/1"},
+                "before_url": "https://app.example.test/alpha-audit-space/tickets/1",
+                "after_url": "https://app.example.test/alpha-audit-space/tickets/1",
+                "after_snapshot": '- text: Closed',
+                "after_rendered": {"text": "Closed"},
+            },
+            {
+                "sequence": 2,
+                "action": {"action": "go_back"},
+                "target": {"role": "document", "name": "https://app.example.test/alpha-audit-space/tickets"},
+                "before_url": "https://app.example.test/alpha-audit-space/tickets/1",
+                "after_url": "https://app.example.test/alpha-audit-space/tickets",
+                "after_snapshot": '- text: Closed',
+                "after_rendered": {"text": "Closed"},
+            },
+        ],
+    }
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "workspaceNameInput"},
+            "checkpoints": [
+                {
+                    "after_step": 1,
+                    "description": "Verify ticket remains Closed",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "text", "value": "Closed"},
+                    "expected_value": "Closed",
+                }
+            ],
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="workspace_lifecycle",
+        class_name="WorkspaceLifecyclePage",
+        test_title="Create workspace, reload, and confirm Closed",
+        compact_trace=trace,
+        base_url="https://app.example.test/new",
+        llm_caller=fake_llm,
+    )
+    steps = [st for m in plan.methods for st in m.steps]
+    assert any(st.kind == ActionKind.RELOAD and st.target_property == "root" for st in steps)
+    assert any(st.kind == ActionKind.GO_BACK and st.target_property == "root" for st in steps)
+    assert not any("https://" in (loc.value or "") for loc in plan.locators)
+    assert len(plan.runtime_vars) == 1 and plan.runtime_vars[0].prefix == "alpha-audit-space"
+
+    repo_root = Path(__file__).resolve().parents[1]
+    stage_root = repo_root / "qa-artifacts" / "_tmp_v3_reload_suffix_test"
+    try:
+        out_root = stage_root / "output"
+        pom_out = out_root / "pages" / "workspace_lifecyclePage.ts"
+        spec_out = out_root / "tests" / "workspace_lifecycle.spec.ts"
+        ir_path = stage_root / "workspace_lifecycle.ir.json"
+        pom_out.parent.mkdir(parents=True, exist_ok=True)
+        spec_out.parent.mkdir(parents=True, exist_ok=True)
+        ir_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+        for base_name in ("BasePage.ts", "BaseComponent.ts"):
+            (pom_out.parent / base_name).write_text(
+                (repo_root / "output" / "pages" / base_name).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        res_emit = subprocess.run(
+            ["node", str(repo_root / "validators" / "ts_emitter.js"), str(ir_path), str(pom_out), str(spec_out)],
+            capture_output=True, text=True, cwd=str(repo_root), timeout=30,
+        )
+        assert res_emit.returncode == 0, f"ts_emitter failed: {res_emit.stderr}\n{res_emit.stdout}"
+        pom_code = pom_out.read_text(encoding="utf-8")
+        spec_code = spec_out.read_text(encoding="utf-8")
+        assert "this.page.reload({ waitUntil: 'domcontentloaded' })" in pom_code
+        assert "this.page.goBack({ waitUntil: 'domcontentloaded' })" in pom_code
+        assert "alpha-audit-space-${runId}" in spec_code
+
+        full_env = os.environ.copy()
+        full_env["QA_WORKSPACE_OUTPUT"] = str(out_root)
+        res_ast = subprocess.run(
+            ["node", str(repo_root / "validators" / "ast_validator.js"), str(pom_out), str(spec_out)],
+            capture_output=True, text=True, cwd=str(repo_root), env=full_env, timeout=30,
+        )
+        assert res_ast.returncode == 0, f"ast_validator failed: {res_ast.stdout}\n{res_ast.stderr}"
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)

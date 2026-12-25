@@ -58,7 +58,10 @@ def run_standalone_ablation_gate(
     spec_path: Path,
     *,
     ast_only: bool = False,
-    timeout_seconds: int = 120,
+    per_action: bool = True,
+    max_mutations: Optional[int] = None,
+    reset_state_cmd: Optional[str] = None,
+    timeout_seconds: int = 240,
     env_extra: Optional[dict[str, str]] = None,
     cwd: Optional[Path] = None,
     base_url: Optional[str] = None,
@@ -66,15 +69,15 @@ def run_standalone_ablation_gate(
     storage_state_path: Optional[Path | str] = None,
     extra_http_headers: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
-    """Run the standalone `playwright-ablation-gate` CLI with `--json` and map its verdict
-    cleanly into `playwright-ablation-v1`'s ablation report schema."""
+    """Run the standalone `playwright-ablation-gate` CLI with `--json` (and `--per-action`)
+    and map its verdict cleanly into `playwright-ablation-v1`'s ablation report schema."""
     cli_js = resolve_standalone_gate_cli()
     if cli_js is None:
         return {
             "verdict": "INFRA_ERROR",
             "error_type": "CLI_NOT_FOUND",
             "ablation_engine": "standalone_ablation_gate",
-            "ablation_mode": "standalone_runtime",
+            "ablation_mode": "standalone_per_action" if per_action else "standalone_runtime",
             "error": "Standalone playwright-ablation-gate CLI (dist/cli.js) not found",
             "pre_hardening_score": 0.0,
             "post_hardening_score": 0.0,
@@ -86,10 +89,20 @@ def run_standalone_ablation_gate(
     cmd = ["node", str(cli_js), str(resolved_spec), "--json"]
     if ast_only:
         cmd.append("--ast-only")
+    elif per_action:
+        cmd.append("--per-action")
+        eff_max = max(1, int(max_mutations)) if max_mutations is not None else 8
+        cmd.extend(["--max-mutations", str(eff_max)])
 
     env = os.environ.copy()
     if env_extra:
         env.update({str(k): str(v) for k, v in env_extra.items() if v is not None})
+
+    eff_reset = (reset_state_cmd or env.get("QA_RESET_STATE_CMD") or "").strip()
+    if eff_reset:
+        env["QA_RESET_STATE_CMD"] = eff_reset
+        if not ast_only:
+            cmd.extend(["--reset-state-cmd", eff_reset])
 
     # Forward target base URL cleanly
     eff_base_url = (base_url or env.get("PLAYWRIGHT_BASE_URL") or env.get("BASE_URL") or "").strip()
@@ -192,6 +205,10 @@ def map_standalone_gate_report(
     killed_count = 0
     survived_count = 0
     infra_count = 0
+    total_actions_recorded = 0
+    mutants_run = 0
+    per_action_mutants: list[dict[str, Any]] = []
+    survived_mutants_list: list[dict[str, Any]] = []
 
     for f_entry in files:
         if not isinstance(f_entry, dict):
@@ -202,7 +219,23 @@ def map_standalone_gate_report(
         f_ab = f_entry.get("ablation") if isinstance(f_entry.get("ablation"), dict) else {}
         ab_verdict = str(f_ab.get("verdict") or "").strip().upper()
         ab_out = str(f_ab.get("output") or "")
-        if ab_verdict == "ERROR" or (
+        if isinstance(f_ab.get("mutants"), list):
+            # Per-action indexed ablation metrics
+            total_actions_recorded += int(f_ab.get("totalActionsRecorded") or 0)
+            mutants_run += int(f_ab.get("mutantsRun") or len(f_ab["mutants"]))
+            killed_count += int(f_ab.get("killed") or 0)
+            survived_count += int(f_ab.get("survived") or 0)
+            infra_count += int(f_ab.get("infraErrors") or 0)
+            for m in f_ab["mutants"]:
+                if isinstance(m, dict):
+                    per_action_mutants.append(m)
+                    if str(m.get("verdict") or "").upper() == "SURVIVED":
+                        survived_mutants_list.append(m)
+                    elif str(m.get("verdict") or "").upper() == "INFRA_ERROR":
+                        infra_errors.append(str(m.get("error") or "INFRA_ERROR")[:300])
+            if ab_verdict == "ERROR" and not error_type:
+                error_type = "AUTH_CONFIG_ERROR" if ("authagent" in ab_out.lower() or "test_email" in ab_out.lower()) else "INFRA_ERROR"
+        elif ab_verdict == "ERROR" or (
             ab_verdict not in ("KILLED", "PASS", "PASSED", "SURVIVED", "FAKE_GREEN", "")
             and "infrastructure" in ab_out.lower()
         ):
@@ -229,16 +262,18 @@ def map_standalone_gate_report(
             error_type = "INFRA_ERROR"
 
     raw_status = str(ablation_info.get("status") or parsed.get("status") or ("PASS" if passed else "FAIL")).upper()
+    denom = killed_count + survived_count
+    computed_score = round(killed_count / denom, 4) if denom > 0 else (1.0 if passed else 0.0)
 
     if passed:
         verdict = "KILLED"
-        score = 1.0
+        score = computed_score if denom > 0 else 1.0
     elif infra_count > 0 and not ast_violations and survived_count == 0:
         verdict = "INFRA_ERROR"
         score = 0.0
     elif ast_violations or survived_count > 0 or raw_status in ("SURVIVED", "FAKE_GREEN"):
         verdict = "SURVIVED"
-        score = 0.0
+        score = computed_score if not ast_violations else 0.0
     else:
         verdict = "INFRA_ERROR"
         error_type = error_type or "INFRA_ERROR"
@@ -255,26 +290,31 @@ def map_standalone_gate_report(
         killed=killed_count,
         survived=survived_count,
         infra=infra_count,
+        mutants_run=mutants_run,
+        score=score,
     )
     return {
         "verdict": verdict,
         **({"error_type": error_type} if error_type else {}),
         **({"error": "; ".join(infra_errors)[:500]} if infra_errors else {}),
         "ablation_engine": "standalone_ablation_gate",
-        "ablation_mode": "ast_only" if ast_only else "standalone_runtime",
+        "ablation_mode": "ast_only" if ast_only else ("standalone_per_action" if per_action_mutants else "standalone_runtime"),
         "returncode": returncode,
         "ast_passed": len(ast_violations) == 0,
         "ast_violations": ast_violations,
+        "total_actions_recorded": total_actions_recorded,
+        "mutants_run": mutants_run,
         "killed_count": killed_count,
         "survived_count": survived_count,
         "infra_count": infra_count,
+        "infra_error_count": infra_count,
         "pre_hardening_score": score,
         "post_hardening_score": score,
-        "mutations": [],
+        "mutations": per_action_mutants,
         "survived_mutations": (
             []
             if (passed or verdict == "INFRA_ERROR")
-            else [{"reason": raw_status, "ast_violations": ast_violations}]
+            else (survived_mutants_list or [{"reason": raw_status, "ast_violations": ast_violations}])
         ),
         "raw_gate_report": parsed,
     }

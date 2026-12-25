@@ -165,6 +165,7 @@ class PipelineOrchestratorV5:
         run_id_prefix: Optional[str] = None,
         setup_cmd: Optional[str] = None,
         teardown_cmd: Optional[str] = None,
+        reset_state_cmd: Optional[str] = None,
         seed_cmd: Optional[str] = None,
         seed_timeout: int = 120,
         ablation_mode: str = "coarse",
@@ -219,6 +220,7 @@ class PipelineOrchestratorV5:
         self.run_id_prefix = run_id_prefix or f"ablation-{int(time.time() * 1000)}-{uuid4().hex[:4]}"
         self.setup_cmd = setup_cmd
         self.teardown_cmd = teardown_cmd
+        self.reset_state_cmd = (reset_state_cmd or os.getenv("QA_RESET_STATE_CMD") or "").strip() or None
         self.seed_cmd = seed_cmd
         self.seed_timeout = max(1, int(seed_timeout))
         if self.storage_state_path is not None:
@@ -649,6 +651,12 @@ class PipelineOrchestratorV5:
                     self.contracts[module] = contract
         await asyncio.gather(*[_explore_one(m) for m in self.discovered_modules], return_exceptions=True)
         log.info("phase_done", phase="EXPLORER")
+        if self.reset_state_cmd:
+            from validators.action_ablation import run_lifecycle_hook
+            _rst_proc = run_lifecycle_hook(self.reset_state_cmd, env=os.environ.copy(), cwd=Path.cwd())
+            if _rst_proc.returncode != 0:
+                raise RuntimeError(f"reset_state_cmd failed after EXPLORER ({_rst_proc.returncode}): {_rst_proc.stderr}")
+            log.info("reset_state_cmd_completed", phase="POST_EXPLORER")
     # ── Phase 2b: Hybrid API Fixtures & Data Teardown Synthesis ──────────────
     @workspace_scoped
     async def _phase_api_fixtures(self) -> None:
@@ -1061,6 +1069,10 @@ class PipelineOrchestratorV5:
                 os.environ["PLAYWRIGHT_STORAGE_STATE"] = str(eff_ss)
             _baseline_t0 = time.monotonic()
             try:
+                if self.reset_state_cmd:
+                    _rst_proc = run_lifecycle_hook(self.reset_state_cmd, env=os.environ.copy(), cwd=Path.cwd())
+                    if _rst_proc.returncode != 0:
+                        raise RuntimeError(f"reset_state_cmd failed before baseline ({_rst_proc.returncode}): {_rst_proc.stderr}")
                 if self.setup_cmd:
                     _setup_proc = run_lifecycle_hook(self.setup_cmd, env=os.environ.copy(), cwd=Path.cwd())
                     if _setup_proc.returncode != 0:
@@ -1128,6 +1140,7 @@ class PipelineOrchestratorV5:
                                 "BASE_URL": self.base_url,
                                 "PLAYWRIGHT_BASE_URL": self.base_url,
                                 "QA_WORKSPACE_OUTPUT": str(self.workspace.output_dir),
+                                **({"QA_RESET_STATE_CMD": self.reset_state_cmd} if self.reset_state_cmd else {}),
                                 **({"NO_AUTH": "1", "USE_AUTH": "0"} if not self.use_auth else {}),
                             }
                             ab_res = run_action_ablation(
@@ -1362,6 +1375,7 @@ class PipelineOrchestratorV5:
                                 "BASE_URL": self.base_url,
                                 "PLAYWRIGHT_BASE_URL": self.base_url,
                                 "QA_WORKSPACE_OUTPUT": str(self.workspace.output_dir),
+                                **({"QA_RESET_STATE_CMD": self.reset_state_cmd} if self.reset_state_cmd else {}),
                                 **({"NO_AUTH": "1", "USE_AUTH": "0"} if not self.use_auth else {}),
                             }
 
@@ -1455,6 +1469,10 @@ class PipelineOrchestratorV5:
                 pass_res_map = {}
                 setup_failed = False
                 try:
+                    if self.reset_state_cmd:
+                        _rst_proc = run_lifecycle_hook(self.reset_state_cmd, env=os.environ.copy(), cwd=Path.cwd())
+                        if _rst_proc.returncode != 0:
+                            raise RuntimeError(f"reset_state_cmd failed before baseline ({_rst_proc.returncode}): {_rst_proc.stderr}")
                     if self.setup_cmd:
                         _setup_proc = run_lifecycle_hook(self.setup_cmd, env=os.environ.copy(), cwd=Path.cwd())
                         if _setup_proc.returncode != 0:
@@ -2716,6 +2734,7 @@ def main():
     parser.add_argument("--seed-timeout", type=int, default=120, help="Timeout in seconds for --seed-cmd / run-level --teardown-cmd (default 120)")
     parser.add_argument("--setup-cmd", help="Optional shell command run before baseline and each ablated run")
     parser.add_argument("--teardown-cmd", help="Optional shell command run after baseline and each ablated run (and in run finally)")
+    parser.add_argument("--reset-state-cmd", help="Optional shell command run after Explorer, before baseline replay, and before each ablation mutant (also reads QA_RESET_STATE_CMD)")
     parser.add_argument("--headed", action="store_true", default=False, help="Run browser in headed mode")
     parser.add_argument("--force-codegen", action="store_true", default=False, help="Force regeneration of specs and journeys")
     parser.add_argument("--compiler", choices=["v2", "v3"], default="v2",
@@ -2837,6 +2856,7 @@ def main():
         run_id_prefix=args.run_id_prefix,
         setup_cmd=args.setup_cmd,
         teardown_cmd=args.teardown_cmd,
+        reset_state_cmd=args.reset_state_cmd,
         seed_cmd=args.seed_cmd,
         seed_timeout=args.seed_timeout,
         ablation_mode=args.ablation_mode,

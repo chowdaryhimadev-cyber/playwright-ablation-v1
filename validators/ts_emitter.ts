@@ -221,7 +221,7 @@ export interface ActionStepIR {
 
 
 
-  kind: "click" | "dblclick" | "hover" | "fill" | "press_sequentially" | "press" | "check" | "uncheck" | "select_option" | "set_input_files" | "handle_dialog" | "drag_to" | "navigate_to_dest";
+  kind: "click" | "dblclick" | "hover" | "fill" | "press_sequentially" | "press" | "check" | "uncheck" | "select_option" | "set_input_files" | "handle_dialog" | "drag_to" | "navigate_to_dest" | "reload" | "go_back" | "go_forward" | "keyboard_press" | "wait";
   step_index?: number | null;
   files?: string[];
   dialog_action?: "accept" | "dismiss" | null;
@@ -1311,6 +1311,31 @@ export function emitFromTestPlanIR(
 
       if (step.kind === "navigate_to_dest") {
         bodyLines.push(`await this.page.goto(new URL(${JSON.stringify(step.route_url || "/")}, this.page.url()).toString());`);
+        continue;
+      }
+
+      if (step.kind === "reload") {
+        bodyLines.push(`await this.page.reload({ waitUntil: 'domcontentloaded' });`);
+        continue;
+      }
+
+      if (step.kind === "go_back") {
+        bodyLines.push(`await this.page.goBack({ waitUntil: 'domcontentloaded' });`);
+        continue;
+      }
+
+      if (step.kind === "go_forward") {
+        bodyLines.push(`await this.page.goForward({ waitUntil: 'domcontentloaded' });`);
+        continue;
+      }
+
+      if (step.kind === "keyboard_press") {
+        bodyLines.push(`await this.page.keyboard.press(${JSON.stringify(step.key_name || step.default_test_value || "Enter")});`);
+        continue;
+      }
+
+      if (step.kind === "wait") {
+        bodyLines.push(`await this.page.waitForLoadState('domcontentloaded');`);
         continue;
       }
 

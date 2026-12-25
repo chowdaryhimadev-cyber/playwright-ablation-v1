@@ -295,6 +295,26 @@ export function emitFromTestPlanIR(ir, pomOutPath, specOutPath) {
                 bodyLines.push(`await this.page.goto(new URL(${JSON.stringify(step.route_url || "/")}, this.page.url()).toString());`);
                 continue;
             }
+            if (step.kind === "reload") {
+                bodyLines.push(`await this.page.reload({ waitUntil: 'domcontentloaded' });`);
+                continue;
+            }
+            if (step.kind === "go_back") {
+                bodyLines.push(`await this.page.goBack({ waitUntil: 'domcontentloaded' });`);
+                continue;
+            }
+            if (step.kind === "go_forward") {
+                bodyLines.push(`await this.page.goForward({ waitUntil: 'domcontentloaded' });`);
+                continue;
+            }
+            if (step.kind === "keyboard_press") {
+                bodyLines.push(`await this.page.keyboard.press(${JSON.stringify(step.key_name || step.default_test_value || "Enter")});`);
+                continue;
+            }
+            if (step.kind === "wait") {
+                bodyLines.push(`await this.page.waitForLoadState('domcontentloaded');`);
+                continue;
+            }
             if (step.kind === "handle_dialog") {
                 // Group contiguous handle_dialog steps so chained dialogs (e.g. confirm -> alert) attach sequentially
                 const dlgSteps = [step];

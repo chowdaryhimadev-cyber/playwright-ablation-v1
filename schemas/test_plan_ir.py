@@ -464,6 +464,11 @@ class ActionKind(str, Enum):
     HANDLE_DIALOG = "handle_dialog"
     DRAG_TO = "drag_to"
     NAVIGATE_TO_DEST = "navigate_to_dest"
+    RELOAD = "reload"
+    GO_BACK = "go_back"
+    GO_FORWARD = "go_forward"
+    KEYBOARD_PRESS = "keyboard_press"
+    WAIT = "wait"
 
 
 class ActionRole(str, Enum):
@@ -694,7 +699,15 @@ class TestPlanIR(BaseModel):
 
         for method in self.methods:
             for step in method.steps:
-                if step.kind in (ActionKind.HANDLE_DIALOG, ActionKind.NAVIGATE_TO_DEST):
+                if step.kind in (
+                    ActionKind.HANDLE_DIALOG,
+                    ActionKind.NAVIGATE_TO_DEST,
+                    ActionKind.RELOAD,
+                    ActionKind.GO_BACK,
+                    ActionKind.GO_FORWARD,
+                    ActionKind.KEYBOARD_PRESS,
+                    ActionKind.WAIT,
+                ):
                     continue
                 loc = locator_map.get(step.target_property)
                 if not loc:

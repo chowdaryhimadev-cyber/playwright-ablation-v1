@@ -50,13 +50,13 @@ def test_standalone_ablation_gate_passing_and_fake_green(tmp_path: Path):
 
     passing_dir = gate_root / "demo" / "passing"
     assert passing_dir.exists()
-    res_pass = run_standalone_ablation_gate(passing_dir, timeout_seconds=90)
+    res_pass = run_standalone_ablation_gate(passing_dir, per_action=False, timeout_seconds=90)
     assert res_pass["verdict"] == "KILLED", f"Expected KILLED on demo/passing, got: {res_pass}"
     assert res_pass["pre_hardening_score"] == 1.0
 
     fake_green_dir = gate_root / "demo" / "failing-fake-green"
     if fake_green_dir.exists():
-        res_fake = run_standalone_ablation_gate(fake_green_dir, timeout_seconds=90)
+        res_fake = run_standalone_ablation_gate(fake_green_dir, per_action=False, timeout_seconds=90)
         assert res_fake["verdict"] == "SURVIVED", f"Expected SURVIVED on failing-fake-green, got: {res_fake}"
         assert res_fake["pre_hardening_score"] == 0.0
     else:
@@ -473,3 +473,73 @@ def test_explorer_new_tab_switch_and_zero_delta_loop_breaker():
     assert lb2.record(sig_a, st_a, st_b)[0] == "OK"
     cyc_status, cyc_msg = lb2.record(sig_b, st_b, st_a)
     assert cyc_status == "ABORT_LOOP_STALL" and "LOOP_STALL" in cyc_msg
+
+
+def test_explorer_non_editable_type_guard_and_recoverable_error_classifier():
+    """Explorer blocks `browser_type` on non-editable roles (`link`, `heading`, `button`)
+    and classifies Playwright actionability errors as recoverable."""
+    from agents.explorer_v2.runner import (
+        check_type_target_editability,
+        is_recoverable_tool_error,
+    )
+
+    msg = check_type_target_editability("type", {"role": "link", "name": "Records", "ref": "f2e7"})
+    assert msg is not None and "NON_EDITABLE_TARGET" in msg
+    assert check_type_target_editability("type", {"role": "textbox", "name": "Title", "ref": "e3"}) is None
+    assert check_type_target_editability("click", {"role": "link", "name": "Records", "ref": "f2e7"}) is None
+
+    assert is_recoverable_tool_error("waiting for locator('aria-ref=f2e7') - waiting for element to be visible, enabled and editable") is True
+    assert is_recoverable_tool_error("element intercepts pointer events") is True
+    assert is_recoverable_tool_error("INFRA_ERROR: MISSING_ENV_VAR") is False
+
+
+def test_standalone_gate_per_action_bridge_catches_unasserted_step3(tmp_path: Path):
+    """Python bridge `run_standalone_ablation_gate(..., per_action=True)` catches a 3-step spec
+    whose Step 3 is unasserted (`SURVIVED`, killed=1, survived=2) and passes (`KILLED`, 1.0)
+    when all 3 steps are asserted."""
+    html = (
+        '<button onclick="document.getElementById(\'a\').textContent=\'A\'">One</button>'
+        '<button onclick="document.getElementById(\'b\').textContent=\'B\'">Two</button>'
+        '<button onclick="document.getElementById(\'c\').textContent=\'C\'">Three</button>'
+        '<p id="a">0</p><p id="b">0</p><p id="c">0</p>'
+    )
+    out_dir = tmp_path / "output" / "tests"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    partial = out_dir / "partial_three.spec.ts"
+    partial.write_text(
+        "import { test, expect } from '@playwright/test';\n"
+        f"test('partial', async ({{ page }}) => {{\n"
+        f"  await page.setContent({json.dumps(html)});\n"
+        "  await page.getByRole('button', { name: 'One' }).click();\n"
+        "  await expect(page.getByText('A', { exact: true })).toBeVisible();\n"
+        "  await page.getByRole('button', { name: 'Two' }).click();\n"
+        "  await page.getByRole('button', { name: 'Three' }).click();\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    res_p = run_standalone_ablation_gate(partial, per_action=True, max_mutations=8, use_auth=False, timeout_seconds=120)
+    assert res_p["verdict"] == "SURVIVED", f"Expected SURVIVED on partial 3-step spec, got: {res_p}"
+    assert res_p["mutants_run"] == 3
+    assert res_p["killed_count"] == 1
+    assert res_p["survived_count"] == 2
+
+    full = out_dir / "full_three.spec.ts"
+    full.write_text(
+        "import { test, expect } from '@playwright/test';\n"
+        f"test('full', async ({{ page }}) => {{\n"
+        f"  await page.setContent({json.dumps(html)});\n"
+        "  await page.getByRole('button', { name: 'One' }).click();\n"
+        "  await expect(page.getByText('A', { exact: true })).toBeVisible();\n"
+        "  await page.getByRole('button', { name: 'Two' }).click();\n"
+        "  await expect(page.getByText('B', { exact: true })).toBeVisible();\n"
+        "  await page.getByRole('button', { name: 'Three' }).click();\n"
+        "  await expect(page.getByText('C', { exact: true })).toBeVisible();\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    res_f = run_standalone_ablation_gate(full, per_action=True, max_mutations=8, use_auth=False, timeout_seconds=120)
+    assert res_f["verdict"] == "KILLED", f"Expected KILLED on full 3-step spec, got: {res_f}"
+    assert res_f["mutants_run"] == 3
+    assert res_f["killed_count"] == 3
+    assert res_f["survived_count"] == 0
+    assert res_f["pre_hardening_score"] == 1.0

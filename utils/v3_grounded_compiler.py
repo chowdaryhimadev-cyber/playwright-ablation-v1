@@ -36,8 +36,10 @@ from schemas.test_plan_ir import (
     MatchMode,
     PomMethodIR,
     ProvenanceTag,
+    RuntimeVarIR,
     SpecCallIR,
     TestPlanIR,
+    UniqueValueShape,
     ValueSourceKind,
 )
 from utils.ir_compiler import _parameterize_url_route_regex
@@ -294,6 +296,14 @@ def _extract_action_kind_and_val(act: dict[str, Any]) -> tuple[ActionKind, str, 
         "check": ActionKind.CHECK,
         "uncheck": ActionKind.UNCHECK,
         "handle_dialog": ActionKind.HANDLE_DIALOG,
+        "reload": ActionKind.RELOAD,
+        "go_back": ActionKind.GO_BACK,
+        "navigate_back": ActionKind.GO_BACK,
+        "back": ActionKind.GO_BACK,
+        "go_forward": ActionKind.GO_FORWARD,
+        "forward": ActionKind.GO_FORWARD,
+        "keyboard_press": ActionKind.KEYBOARD_PRESS,
+        "wait": ActionKind.WAIT,
     }
     return mapping.get(kind_s, ActionKind.CLICK), val, submit, (str(cred_env).strip() if cred_env else None)
 
@@ -335,16 +345,35 @@ def _is_verified_noop_action(act: dict[str, Any], kind: ActionKind) -> bool:
     return bs.get("checked") is not None and bs.get("checked") == as_.get("checked")
 
 
+_UNIQUE_ENTITY_FIELD_RE = re.compile(
+    r"\b(?:repository|repo|project|organization|org|workspace|team|slug|handle|folder|bucket|collection|board)\s*name\b"
+    r"|\b(?:new\s+)?(?:slug|repo(?:sitory)?|project|workspace|bucket)\b",
+    re.I,
+)
+_UNIQUE_SLUG_VAL_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{3,40}$", re.I)
+_SEARCH_OR_FILTER_FIELD_RE = re.compile(r"\b(?:search|filter|find|query|lookup)\b", re.I)
+_LOCATORLESS_PAGE_ACTIONS = {
+    ActionKind.RELOAD,
+    ActionKind.GO_BACK,
+    ActionKind.GO_FORWARD,
+    ActionKind.KEYBOARD_PRESS,
+    ActionKind.WAIT,
+}
+
+
 def _build_action_spine(
     actions: list[dict[str, Any]],
     suggested_names: dict[str, str],
-) -> tuple[list[LocatorChainIR], list[ActionStepIR], set[str], dict[int, int]]:
+) -> tuple[list[LocatorChainIR], list[ActionStepIR], set[str], dict[int, int], list[RuntimeVarIR], dict[str, str]]:
     """Build 1:1 deterministic action spine from Explorer's recorded actions + Chrome verified_locators."""
     used_props: set[str] = set()
     locators: list[LocatorChainIR] = []
     loc_by_sig: dict[str, str] = {}
     steps: list[ActionStepIR] = []
     step_end_by_action: dict[int, int] = {}
+    runtime_vars: list[RuntimeVarIR] = []
+    created_literal_to_var: dict[str, str] = {}
+    used_var_names: set[str] = set()
 
     # Detect multi-value password fills (negative-then-recovery auth flows)
     pw_fill_indices: list[int] = []
@@ -388,6 +417,23 @@ def _build_action_spine(
             step_end_by_action[i] = len(steps)
             continue
 
+        # First-class locator-less page actions: NEVER allocate a DOM locator or embed a URL
+        if kind in _LOCATORLESS_PAGE_ACTIONS:
+            raw_a = act.get("action") if isinstance(act.get("action"), dict) else {}
+            key_nm = str(raw_a.get("key") or val or "Enter").strip() if kind == ActionKind.KEYBOARD_PRESS else None
+            steps.append(
+                ActionStepIR(
+                    kind=kind,
+                    target_property="root",
+                    step_index=i + 1,
+                    key_name=key_nm,
+                    default_test_value=key_nm,
+                    action_role=ActionRole.NAVIGATION if kind in (ActionKind.RELOAD, ActionKind.GO_BACK, ActionKind.GO_FORWARD) else ActionRole.SCAFFOLDING,
+                )
+            )
+            step_end_by_action[i] = len(steps)
+            continue
+
         vl = act.get("verified_locator") if isinstance(act.get("verified_locator"), dict) else None
         t_role = str(tgt.get("role") or "").strip().lower()
         t_name = str(tgt.get("name") or "").strip()
@@ -406,10 +452,11 @@ def _build_action_spine(
             locators.append(loc_ir)
             loc_by_sig[sig] = prop_name
 
-        # Credential safety: preserve negative/wrong password literal, env-bind valid auth credentials
+        # Credential safety + runtime unique entity parameterization for creation inputs
         action_role = ActionRole.BUSINESS_MUTATION
         val_src = ValueSourceKind.LITERAL
         secret_env: Optional[str] = None
+        input_param_name: Optional[str] = None
         if kind == ActionKind.FILL:
             is_pw = bool(_PASSWORD_TARGET_RE.search(t_name) or _PASSWORD_TARGET_RE.search(prop_name) or cred_env == "TEST_PASSWORD")
             is_user = bool(_USERNAME_TARGET_RE.search(t_name) or cred_env == "TEST_USERNAME")
@@ -431,6 +478,36 @@ def _build_action_spine(
                 action_role = ActionRole.LOGIN_SETUP
                 val_src = ValueSourceKind.SECRET_ENV
                 secret_env = "TEST_USERNAME"
+            elif (
+                val
+                and not val.startswith("${ENV:")
+                and _UNIQUE_ENTITY_FIELD_RE.search(f"{t_name} {prop_name}")
+                and not _SEARCH_OR_FILTER_FIELD_RE.search(f"{t_name} {prop_name}")
+                and _UNIQUE_SLUG_VAL_RE.fullmatch(val.strip())
+            ):
+                # Runtime unique slug variable so back-to-back runs never collide on DB unique constraints
+                clean_slug = val.strip()
+                if clean_slug in created_literal_to_var:
+                    input_param_name = created_literal_to_var[clean_slug]
+                else:
+                    base_vn = _to_camel(t_name or prop_name, "Val")
+                    vn = base_vn
+                    k_vn = 2
+                    while vn in used_var_names:
+                        vn = f"{base_vn}{k_vn}"
+                        k_vn += 1
+                    used_var_names.add(vn)
+                    runtime_vars.append(
+                        RuntimeVarIR(
+                            var_name=vn,
+                            source="unique_value",
+                            unique_shape=UniqueValueShape.SLUG,
+                            prefix=clean_slug,
+                        )
+                    )
+                    created_literal_to_var[clean_slug] = vn
+                    input_param_name = vn
+                val_src = ValueSourceKind.UNIQUE_VALUE
 
         # If this action itself triggered a recorded native dialog event, arm `page.once('dialog', ...)` right before it
         dlg_events = act.get("dialog_events") or []
@@ -455,6 +532,7 @@ def _build_action_spine(
                 kind=kind,
                 target_property=prop_name,
                 step_index=i + 1,
+                input_param_name=input_param_name,
                 default_test_value=val if kind in (ActionKind.FILL, ActionKind.SELECT_OPTION, ActionKind.PRESS) else None,
                 action_role=action_role,
                 value_source=val_src,
@@ -474,7 +552,7 @@ def _build_action_spine(
             )
         step_end_by_action[i] = len(steps)
 
-    return locators, steps, masked_or_overwritten, step_end_by_action
+    return locators, steps, masked_or_overwritten, step_end_by_action, runtime_vars, created_literal_to_var
 
 
 def _step_rendered_text(act: dict[str, Any]) -> str:
@@ -1187,6 +1265,40 @@ def decompose_acceptance_criteria(
                     )
                     idx += 1
 
+    # 1b. Multi-stage plain-English goal decomposition (create/open/close/delete/reload stages)
+    if goal:
+        stage_re = re.compile(
+            r"\b(create\s+(?:a\s+)?(?:new\s+)?[^,.;]+|open\s+(?:a\s+)?(?:new\s+)?[^,.;]+|"
+            r"close\s+(?:that|the)\s+[^,.;]+|delete\s+(?:that|the)\s+[^,.;]+|"
+            r"remove\s+(?:that|the)\s+[^,.;]+|reload\s+(?:the\s+)?page)\b",
+            re.I,
+        )
+        for sm in stage_re.finditer(goal):
+            phrase = sm.group(1).strip()
+            sigs = _extract_unquoted_signals(phrase)
+            if not sigs:
+                continue
+            sig_key = "|".join(s.lower() for s in sigs)
+            if sig_key in seen_desc or any(s.lower() in seen_desc for s in sigs):
+                continue
+            seen_desc.add(sig_key)
+            low_p = phrase.lower()
+            st_kind = (
+                "entity_persisted"
+                if low_p.startswith(("create ", "open "))
+                else "state_changed"
+            )
+            criteria.append(
+                AcceptanceCriterion(
+                    id=f"AC{idx}",
+                    kind=st_kind,  # type: ignore[arg-type]
+                    description=phrase[:120],
+                    expected_signals=sigs,
+                    required=False,
+                )
+            )
+            idx += 1
+
     # 2. Merge any additional LLM-proposed structured acceptance criteria (deduplicated)
     if isinstance(parsed_criteria, list):
         for raw_c in parsed_criteria:
@@ -1317,7 +1429,7 @@ def compile_trace_to_test_plan_ir_v3(
     suggested_names = parsed_plan.get("property_names") if isinstance(parsed_plan.get("property_names"), dict) else {}
     raw_checkpoints = parsed_plan.get("checkpoints") if isinstance(parsed_plan.get("checkpoints"), list) else []
 
-    locators, action_steps, masked_or_overwritten, step_end_by_action = _build_action_spine(
+    locators, action_steps, masked_or_overwritten, step_end_by_action, runtime_vars, created_literal_to_var = _build_action_spine(
         actions, {str(k): str(v) for k, v in suggested_names.items()}
     )
     used_props = {l.property_name for l in locators}
@@ -1409,6 +1521,22 @@ def compile_trace_to_test_plan_ir_v3(
         else:
             raise IRCompilationError("v3 validator rejected all assertions; zero grounded assertions remain")
 
+    # Parameterize any assertions referencing a runtime unique slug variable so repeat runs stay consistent
+    if created_literal_to_var:
+        for _, a_ir in validated_cps:
+            for lit_slug, var_nm in created_literal_to_var.items():
+                if a_ir.kind == AssertionKind.TO_HAVE_URL and a_ir.expected_regex_pattern and lit_slug.lower() in a_ir.expected_regex_pattern.lower():
+                    esc_slug = re.escape(lit_slug)
+                    a_ir.expected_regex_pattern = re.sub(
+                        re.escape(esc_slug),
+                        f"{esc_slug}[^/\\\\s]*",
+                        a_ir.expected_regex_pattern,
+                        flags=re.I,
+                    )
+                elif a_ir.kind in (AssertionKind.TO_CONTAIN_TEXT, AssertionKind.TO_HAVE_TEXT, AssertionKind.TO_HAVE_VALUE) and a_ir.expected_value and a_ir.expected_value.strip().lower() == lit_slug.lower():
+                    a_ir.expected_var = var_nm
+                    a_ir.expected_value = None
+
     # Split action_steps cleanly into executeStep1/2/... around mid-flow checkpoints
     validated_cps.sort(key=lambda pair: pair[0])
     boundaries = sorted({b for b, _ in validated_cps if 0 < b <= len(action_steps)})
@@ -1422,8 +1550,18 @@ def compile_trace_to_test_plan_ir_v3(
         seg_steps = action_steps[cursor:end_pos]
         if seg_steps:
             m_name = "executeWorkflow" if len(boundaries) == 1 else f"executeStep{seg_idx}"
-            methods.append(PomMethodIR(method_name=m_name, steps=seg_steps))
-            spec_flow.append(SpecCallIR(step_type="pom_call", pom_method=m_name))
+            seg_params: list[str] = []
+            for st in seg_steps:
+                if st.input_param_name and st.input_param_name not in seg_params:
+                    seg_params.append(st.input_param_name)
+            methods.append(PomMethodIR(method_name=m_name, params=seg_params, steps=seg_steps))
+            spec_flow.append(
+                SpecCallIR(
+                    step_type="pom_call",
+                    pom_method=m_name,
+                    pom_var_args=seg_params if seg_params else [],
+                )
+            )
         for b_pos, a_ir in validated_cps:
             if b_pos == end_pos:
                 spec_flow.append(SpecCallIR(step_type="assertion", assertion=a_ir))
@@ -1439,6 +1577,8 @@ def compile_trace_to_test_plan_ir_v3(
         module=mod_clean,
         actions=len(action_steps),
         methods=len(methods),
+        acceptance_criteria=len(criteria),
+        runtime_vars=len(runtime_vars),
         checkpoints_raw=len(raw_checkpoints),
         checkpoints_validated=len(validated_cps),
         llm_s=llm_elapsed_s,
@@ -1450,6 +1590,7 @@ def compile_trace_to_test_plan_ir_v3(
         test_title=title_clean,
         base_url_fallback=base_url or "/",
         storage_state_path=storage_state_path,
+        runtime_vars=runtime_vars,
         locators=locators,
         methods=methods,
         spec_flow=spec_flow,

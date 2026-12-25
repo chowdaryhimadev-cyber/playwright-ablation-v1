@@ -272,6 +272,40 @@ class ZeroDeltaLoopBreaker:
         return "OK", ""
 
 
+_NON_EDITABLE_ROLES = frozenset({
+    "link", "heading", "img", "region", "navigation", "button", "document",
+    "list", "listitem", "table", "row", "cell", "banner", "main",
+    "contentinfo", "complementary", "form", "dialog", "alertdialog",
+    "article", "separator", "tab", "tabpanel", "menu", "menuitem",
+})
+_RECOVERABLE_TOOL_ERROR_RE = re.compile(
+    r"(?:not\s+visible|enabled\s+and\s+editable|not\s+editable|not\s+enabled|"
+    r"intercepts\s+pointer|strict\s+mode\s+violation|element\s+is\s+not\s+attached|"
+    r"detached|stale|waiting\s+for\s+locator|timeout)",
+    re.I,
+)
+
+
+def check_type_target_editability(action: str, target: Mapping[str, Any]) -> Optional[str]:
+    """Pre-tool editability guard: never send `browser_type` to MCP for non-editable roles."""
+    if str(action or "").strip().lower() != "type":
+        return None
+    role = str(target.get("role") or "").strip().lower()
+    if role in _NON_EDITABLE_ROLES:
+        ref = str(target.get("ref") or "?")
+        name = str(target.get("name") or "")
+        return (
+            f"NON_EDITABLE_TARGET: ref {ref} is role '{role}' ({name!r}), not a text input; "
+            "inspect current page state and either choose an editable textbox or finish if the goal is already satisfied."
+        )
+    return None
+
+
+def is_recoverable_tool_error(error_msg: str) -> bool:
+    """Return True when an MCP Playwright interaction error is recoverable via fresh snapshot steering."""
+    return bool(_RECOVERABLE_TOOL_ERROR_RE.search(error_msg or ""))
+
+
 def should_retry_async_settle_before_gap(reason: str, already_settled: bool) -> bool:
     """Return True when Explorer should perform one bounded async-SPA settle wait + fresh
     DOM observation before accepting `status='gap'` (skipped for CAPTCHA/bot walls)."""
@@ -458,6 +492,8 @@ class FlowExplorerV2Runner:
         loop_breaker = ZeroDeltaLoopBreaker()
         active_tab_id = 0
         known_tab_count = 1
+        consecutive_recoverable_errors = 0
+        total_recoverable_errors = 0
         locked_submit_keys: set[tuple[str, str]] = set()
         locked_submit_block_counts: dict[tuple[str, str], int] = {}
         inert_clicks: set[tuple[str, str]] = set()
@@ -1355,6 +1391,11 @@ class FlowExplorerV2Runner:
                     before_controls = list(state.controls or [])
                     before_validation_messages = dict(state.validation_messages or {})
                     if decision.action in ("click", "dblclick", "hover", "type", "select", "press_key"):
+                        _non_edit_msg = check_type_target_editability(decision.action, target)
+                        if _non_edit_msg:
+                            log.info("explorer_blocked_non_editable_type", ref=target.get("ref"), role=target.get("role"))
+                            feedback = _non_edit_msg
+                            continue
                         _cand_sig = loop_breaker.make_action_sig(decision.action, target)
                         if loop_breaker.is_blocked(_cand_sig):
                             feedback = (
@@ -1415,6 +1456,24 @@ class FlowExplorerV2Runner:
                             f"FAILED {decision.action} {target.get('role', '')} {target.get('name', '')!r} "
                             f"[ref={target.get('ref', '')}]: {clean_err[:240]}"
                         )
+                        if is_recoverable_tool_error(clean_err) and consecutive_recoverable_errors < 3 and total_recoverable_errors < 4:
+                            consecutive_recoverable_errors += 1
+                            total_recoverable_errors += 1
+                            log.info(
+                                "explorer_recoverable_tool_error",
+                                action=decision.action,
+                                consecutive=consecutive_recoverable_errors,
+                                total=total_recoverable_errors,
+                                error=clean_err[:200],
+                            )
+                            state = await perception.observe(state.url, include_rendered=True)
+                            last_action_delta = f"TOOL_ERROR: {clean_err}"
+                            feedback = (
+                                f"RECOVERABLE_TOOL_ERROR ({consecutive_recoverable_errors}/3): {clean_err[:260]}. "
+                                "A fresh snapshot has been captured. Do NOT repeat the failing action — check whether "
+                                "the goal is already satisfied on the current page (and finish if so), or pick a valid interactive control."
+                            )
+                            continue
                         err_outcome = ledger.record_tool_error(clean_err)
                         if err_outcome == "TERMINATE_GAP":
                             ledger.mark_terminal(
@@ -1585,6 +1644,7 @@ class FlowExplorerV2Runner:
                         except Exception as _net_err:
                             log.warning("network_classify_failed", error=str(_net_err))
 
+                    consecutive_recoverable_errors = 0
                     if decision.action in ("click", "dblclick", "press_key"):
                         _new_tab, _tab_cnt, _switched = await detect_and_switch_new_tab(self.mcp, known_tab_count)
                         known_tab_count = _tab_cnt

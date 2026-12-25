@@ -1350,12 +1350,15 @@ def run_action_ablation(
     """
     spec_path = Path(spec_path).resolve()
 
-    # Optional standalone playwright-ablation-gate engine (ts-morph AST + AsyncLocalStorage runtime gate)
+    # Optional standalone playwright-ablation-gate engine (ts-morph AST + AsyncLocalStorage per-action runtime gate)
     if ablation_mode == "standalone" or (os.getenv("QA_ABLATION_ENGINE") or "").strip().lower() == "standalone":
         from validators.standalone_ablation_gate import run_standalone_ablation_gate
         return run_standalone_ablation_gate(
             spec_path,
-            timeout_seconds=max(timeout_seconds, 120),
+            per_action=True,
+            max_mutations=max_mutations or 8,
+            reset_state_cmd=(env_extra or {}).get("QA_RESET_STATE_CMD") or os.getenv("QA_RESET_STATE_CMD") or setup_cmd,
+            timeout_seconds=max(timeout_seconds, 240),
             env_extra=env_extra,
             storage_state_path=storage_state_path,
             extra_http_headers=extra_http_headers,
