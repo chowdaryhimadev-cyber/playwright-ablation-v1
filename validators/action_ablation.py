@@ -1357,6 +1357,8 @@ def run_action_ablation(
             spec_path,
             timeout_seconds=max(timeout_seconds, 120),
             env_extra=env_extra,
+            storage_state_path=storage_state_path,
+            extra_http_headers=extra_http_headers,
         )
 
     spec_code = spec_path.read_text(encoding="utf-8")

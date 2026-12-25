@@ -61,6 +61,10 @@ def run_standalone_ablation_gate(
     timeout_seconds: int = 120,
     env_extra: Optional[dict[str, str]] = None,
     cwd: Optional[Path] = None,
+    base_url: Optional[str] = None,
+    use_auth: Optional[bool] = None,
+    storage_state_path: Optional[Path | str] = None,
+    extra_http_headers: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Run the standalone `playwright-ablation-gate` CLI with `--json` and map its verdict
     cleanly into `playwright-ablation-v1`'s ablation report schema."""
@@ -68,6 +72,7 @@ def run_standalone_ablation_gate(
     if cli_js is None:
         return {
             "verdict": "INFRA_ERROR",
+            "error_type": "CLI_NOT_FOUND",
             "ablation_engine": "standalone_ablation_gate",
             "ablation_mode": "standalone_runtime",
             "error": "Standalone playwright-ablation-gate CLI (dist/cli.js) not found",
@@ -77,15 +82,55 @@ def run_standalone_ablation_gate(
             "survived_mutations": [],
         }
 
-    cmd = ["node", str(cli_js), str(spec_path.resolve()), "--json"]
+    resolved_spec = Path(spec_path).resolve()
+    cmd = ["node", str(cli_js), str(resolved_spec), "--json"]
     if ast_only:
         cmd.append("--ast-only")
 
     env = os.environ.copy()
     if env_extra:
-        env.update(env_extra)
+        env.update({str(k): str(v) for k, v in env_extra.items() if v is not None})
 
-    run_cwd = str((cwd or cli_js.parent.parent).resolve())
+    # Forward target base URL cleanly
+    eff_base_url = (base_url or env.get("PLAYWRIGHT_BASE_URL") or env.get("BASE_URL") or "").strip()
+    if eff_base_url:
+        env["PLAYWRIGHT_BASE_URL"] = eff_base_url
+        env["BASE_URL"] = eff_base_url
+
+    # Auto-infer QA_WORKSPACE_OUTPUT for specs living under <workspace>/output/tests/*.spec.ts
+    if not env.get("QA_WORKSPACE_OUTPUT") and resolved_spec.is_file() and resolved_spec.parent.name == "tests":
+        env["QA_WORKSPACE_OUTPUT"] = str(resolved_spec.parent.parent)
+
+    # Forward explicit auth/no-auth env vars expected by playwright.config.ts (`NO_AUTH !== '1' && USE_AUTH !== '0'`)
+    eff_storage = str(storage_state_path).strip() if storage_state_path else ""
+    if eff_storage:
+        env["QA_STORAGE_STATE"] = eff_storage
+        env["PLAYWRIGHT_STORAGE_STATE"] = eff_storage
+        env["NO_AUTH"] = "0"
+        env["USE_AUTH"] = "1"
+    elif use_auth is False or (
+        use_auth is None
+        and not env.get("QA_STORAGE_STATE")
+        and not env.get("PLAYWRIGHT_STORAGE_STATE")
+        and not env.get("AUTH_STATE_PATH")
+        and env.get("USE_AUTH") not in ("1", "true", "True")
+    ):
+        env["NO_AUTH"] = "1"
+        env["USE_AUTH"] = "0"
+
+    if extra_http_headers:
+        try:
+            env["EXTRA_HTTP_HEADERS"] = json.dumps(extra_http_headers)
+        except Exception:
+            pass
+
+    gate_root = cli_js.parent.parent.resolve()
+    if cwd is not None:
+        run_cwd = str(Path(cwd).resolve())
+    elif str(resolved_spec).lower().startswith(str(gate_root).lower()):
+        run_cwd = str(gate_root)
+    else:
+        run_cwd = str(REPO_ROOT.resolve())
     try:
         proc = subprocess.run(
             cmd,
@@ -100,6 +145,7 @@ def run_standalone_ablation_gate(
     except subprocess.TimeoutExpired as exc:
         return {
             "verdict": "INFRA_ERROR",
+            "error_type": "TIMEOUT",
             "ablation_engine": "standalone_ablation_gate",
             "ablation_mode": "standalone_runtime",
             "error": f"playwright-ablation-gate timed out after {timeout_seconds}s: {exc}",
@@ -113,6 +159,7 @@ def run_standalone_ablation_gate(
     if not parsed:
         return {
             "verdict": "INFRA_ERROR",
+            "error_type": "INVALID_JSON_OUTPUT",
             "ablation_engine": "standalone_ablation_gate",
             "ablation_mode": "standalone_runtime",
             "returncode": proc.returncode,
@@ -123,39 +170,111 @@ def run_standalone_ablation_gate(
             "survived_mutations": [],
         }
 
-    passed = bool(parsed.get("passed")) and proc.returncode == 0
-    ast_violations = parsed.get("astViolations") or parsed.get("ast_violations") or []
+    return map_standalone_gate_report(parsed, returncode=proc.returncode, ast_only=ast_only, spec_name=resolved_spec.name)
+
+
+def map_standalone_gate_report(
+    parsed: dict[str, Any],
+    *,
+    returncode: int = 0,
+    ast_only: bool = False,
+    spec_name: str = "",
+) -> dict[str, Any]:
+    """Deterministically map `playwright-ablation-gate --json` output into v1's ablation schema.
+    Infrastructure/auth/config crashes (`ablation.verdict == 'ERROR'`) ALWAYS map to `INFRA_ERROR`,
+    never to `SURVIVED`."""
+    passed = bool(parsed.get("passed")) and returncode == 0
+    files = parsed.get("files") if isinstance(parsed.get("files"), list) else []
+
+    ast_violations: list[Any] = list(parsed.get("astViolations") or parsed.get("ast_violations") or [])
+    infra_errors: list[str] = []
+    error_type: Optional[str] = None
+    killed_count = 0
+    survived_count = 0
+    infra_count = 0
+
+    for f_entry in files:
+        if not isinstance(f_entry, dict):
+            continue
+        f_ast = f_entry.get("ast") if isinstance(f_entry.get("ast"), dict) else {}
+        if isinstance(f_ast.get("violations"), list) and f_ast["violations"]:
+            ast_violations.extend(f_ast["violations"])
+        f_ab = f_entry.get("ablation") if isinstance(f_entry.get("ablation"), dict) else {}
+        ab_verdict = str(f_ab.get("verdict") or "").strip().upper()
+        ab_out = str(f_ab.get("output") or "")
+        if ab_verdict == "ERROR" or (
+            ab_verdict not in ("KILLED", "PASS", "PASSED", "SURVIVED", "FAKE_GREEN", "")
+            and "infrastructure" in ab_out.lower()
+        ):
+            infra_count += 1
+            infra_errors.append(ab_out[:400] or f"ablation.verdict={ab_verdict}")
+            if "authagent" in ab_out.lower() or "test_email" in ab_out.lower():
+                error_type = "AUTH_CONFIG_ERROR"
+            elif not error_type:
+                error_type = "INFRA_ERROR"
+        elif ab_verdict in ("KILLED", "PASS", "PASSED"):
+            killed_count += 1
+        elif ab_verdict in ("SURVIVED", "FAKE_GREEN"):
+            survived_count += 1
+
     ablation_info = parsed.get("ablation") if isinstance(parsed.get("ablation"), dict) else {}
+    top_ab_verdict = str(ablation_info.get("verdict") or ablation_info.get("status") or "").strip().upper()
+    if top_ab_verdict == "ERROR":
+        infra_count += 1
+        out_txt = str(ablation_info.get("output") or "")
+        infra_errors.append(out_txt[:400] or "ablation.verdict=ERROR")
+        if "authagent" in out_txt.lower() or "test_email" in out_txt.lower():
+            error_type = "AUTH_CONFIG_ERROR"
+        elif not error_type:
+            error_type = "INFRA_ERROR"
+
     raw_status = str(ablation_info.get("status") or parsed.get("status") or ("PASS" if passed else "FAIL")).upper()
 
     if passed:
         verdict = "KILLED"
         score = 1.0
-    elif ast_violations or raw_status in ("SURVIVED", "FAKE_GREEN", "FAIL", "FAILED"):
+    elif infra_count > 0 and not ast_violations and survived_count == 0:
+        verdict = "INFRA_ERROR"
+        score = 0.0
+    elif ast_violations or survived_count > 0 or raw_status in ("SURVIVED", "FAKE_GREEN"):
         verdict = "SURVIVED"
         score = 0.0
     else:
         verdict = "INFRA_ERROR"
+        error_type = error_type or "INFRA_ERROR"
         score = 0.0
 
     log.info(
         "standalone_ablation_gate_done",
-        spec=spec_path.name,
+        spec=spec_name,
         passed=passed,
         verdict=verdict,
-        returncode=proc.returncode,
+        error_type=error_type,
+        returncode=returncode,
         ast_violations=len(ast_violations),
+        killed=killed_count,
+        survived=survived_count,
+        infra=infra_count,
     )
     return {
         "verdict": verdict,
+        **({"error_type": error_type} if error_type else {}),
+        **({"error": "; ".join(infra_errors)[:500]} if infra_errors else {}),
         "ablation_engine": "standalone_ablation_gate",
         "ablation_mode": "ast_only" if ast_only else "standalone_runtime",
-        "returncode": proc.returncode,
+        "returncode": returncode,
         "ast_passed": len(ast_violations) == 0,
         "ast_violations": ast_violations,
+        "killed_count": killed_count,
+        "survived_count": survived_count,
+        "infra_count": infra_count,
         "pre_hardening_score": score,
         "post_hardening_score": score,
         "mutations": [],
-        "survived_mutations": [] if passed else [{"reason": raw_status, "ast_violations": ast_violations}],
+        "survived_mutations": (
+            []
+            if (passed or verdict == "INFRA_ERROR")
+            else [{"reason": raw_status, "ast_violations": ast_violations}]
+        ),
         "raw_gate_report": parsed,
     }

@@ -586,6 +586,25 @@ class AssertionCheckpoint(BaseModel):
     source_region: Optional[str] = None
 
 
+AcceptanceCriterionKind = Literal[
+    "route_reached",
+    "state_changed",
+    "entity_persisted",
+    "validation_error",
+    "content_visible",
+    "dialog_handled",
+]
+
+
+class AcceptanceCriterion(BaseModel):
+    """Atomic, typed acceptance criterion decomposed from a plain-English user goal."""
+    id: str
+    kind: AcceptanceCriterionKind
+    description: str
+    expected_signals: list[str] = Field(default_factory=list)
+    required: bool = True
+
+
 class ObservedNodeKind(str, Enum):
     TEXT = "text"
     CONTROL = "control"

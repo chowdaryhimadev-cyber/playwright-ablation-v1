@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import structlog
 
 from schemas.test_plan_ir import (
+    AcceptanceCriterion,
     ActionKind,
     ActionRole,
     ActionStepIR,
@@ -1082,55 +1083,178 @@ def _validate_and_attach_checkpoints(
     return validated
 
 
-def extract_verification_requirements(goal: str) -> list[dict[str, Any]]:
-    """Extract explicit verification requirements (R1..Rn) from the user's goal text.
+_AC_STOPWORDS = {
+    "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
+    "that", "this", "these", "those", "on", "in", "at", "to", "for", "of",
+    "by", "with", "from", "into", "page", "screen", "section", "displayed",
+    "visible", "shown", "appears", "appear", "present", "rendered", "heading",
+    "text", "message", "box", "dialog", "modal", "table", "list", "result",
+    "verify", "check", "confirm", "ensure", "and", "or", "then", "also",
+    "correctly", "properly", "successfully", "still", "now",
+}
 
-    Captures every explicit 'verify ...', 'check ...', 'confirm ...', 'ensure ...' clause
-    and the quoted expected literals/values/entities mentioned inside each verification clause.
-    """
-    reqs: list[dict[str, Any]] = []
-    if not goal:
-        return reqs
-    # Split goal into explicit verification clauses
-    clause_re = re.compile(
-        r"\b(?:verify|check|confirm|ensure)\s+(?:that\s+)?([^.;]+?)(?=(?:,\s*(?:then|click|open|fill|enter|select|add|remove|mark|attempt)\b|[.;]|$))",
-        re.I,
-    )
-    quoted_re = re.compile(r"""(?:"([^"\n]{2,80})"|'((?:[^'\n]|(?<=[A-Za-z])'(?=[A-Za-z])){2,80})')""")
+
+def _infer_criterion_kind(clause: str) -> str:
+    low = (clause or "").lower()
+    if any(k in low for k in ("error", "invalid", "required", "failed", "warning", "denied", "rejected")):
+        return "validation_error"
+    if any(k in low for k in ("alert", "confirm", "prompt", "dialog", "handled", "accepted", "dismissed")):
+        return "dialog_handled"
+    if any(k in low for k in ("url", "route", "redirect", "navigated to", "opens", "page loads")):
+        return "route_reached"
+    if any(k in low for k in ("listed", "saved", "persisted", "in the table", "in the cart", "in the basket", "added")):
+        return "entity_persisted"
+    if any(k in low for k in ("updated", "changed", "cleared", "removed", "deleted", "applied", "discount", "total", "balance", "count", "enabled", "disabled", "checked", "selected")):
+        return "state_changed"
+    return "content_visible"
+
+
+def _extract_unquoted_signals(subclause: str) -> list[str]:
+    clean = re.sub(r"[^a-zA-Z0-9$€£@._/\-\s]", " ", subclause or "")
+    toks = [t.strip(".,;:") for t in clean.split() if t.strip(".,;:")]
+    meaningful = [t for t in toks if len(t) >= 3 and t.lower() not in _AC_STOPWORDS]
+    # Keep distinct order-preserving signals (up to 4 most informative tokens)
+    return list(dict.fromkeys(meaningful))[:4]
+
+
+def decompose_acceptance_criteria(
+    goal: str,
+    parsed_criteria: Optional[list[dict[str, Any]]] = None,
+) -> list[AcceptanceCriterion]:
+    """Decompose a plain-English user goal (with OR without quotes) into atomic, typed
+    `AcceptanceCriterion` objects. Never merges compound 'verify X and Y' checks into one."""
+    valid_kinds = {"route_reached", "state_changed", "entity_persisted", "validation_error", "content_visible", "dialog_handled"}
+    criteria: list[AcceptanceCriterion] = []
+    seen_desc: set[str] = set()
     idx = 1
-    for m in clause_re.finditer(goal):
-        clause = m.group(1).strip()
-        if not clause:
-            continue
-        lits = [
-            (qm.group(1) or qm.group(2) or "").strip()
-            for qm in quoted_re.finditer(clause)
-        ]
-        lits = [x for x in dict.fromkeys(lits) if x]
-        if lits:
-            for lit in lits:
-                reqs.append({"id": f"R{idx}", "clause": clause, "expected_literal": lit})
-                idx += 1
-        else:
-            reqs.append({"id": f"R{idx}", "clause": clause, "expected_literal": None})
+
+    # 1. Deterministic atomic decomposition of explicit verification clauses
+    if goal:
+        clause_re = re.compile(
+            r"\b(?:verify|check|confirm|ensure|assert)\s+(?:that\s+)?([^.;]+?)(?=(?:,\s*(?:then|click|open|fill|enter|select|add|remove|mark|attempt|submit)\b|[.;]|$))",
+            re.I,
+        )
+        quoted_re = re.compile(r"""(?:"([^"\n]{2,80})"|'((?:[^'\n]|(?<=[A-Za-z])'(?=[A-Za-z])){2,80})')""")
+        for m in clause_re.finditer(goal):
+            clause = m.group(1).strip()
+            if not clause:
+                continue
+            lits = [
+                (qm.group(1) or qm.group(2) or "").strip()
+                for qm in quoted_re.finditer(clause)
+            ]
+            lits = [x for x in dict.fromkeys(lits) if x]
+            # Split compound clauses on ' and ' outside quotes so unquoted parts are also atomic
+            parts = [p.strip() for p in re.split(r"\s+\band\b\s+", clause, flags=re.I) if p.strip()]
+            if lits and len(lits) >= len(parts):
+                for lit in lits:
+                    sig_key = lit.lower()
+                    if sig_key in seen_desc:
+                        continue
+                    seen_desc.add(sig_key)
+                    criteria.append(
+                        AcceptanceCriterion(
+                            id=f"AC{idx}",
+                            kind=_infer_criterion_kind(clause),  # type: ignore[arg-type]
+                            description=f"{lit} ({clause[:90]})",
+                            expected_signals=[lit],
+                            required=True,
+                        )
+                    )
+                    idx += 1
+            else:
+                for part in parts:
+                    part_lits = [
+                        (qm.group(1) or qm.group(2) or "").strip()
+                        for qm in quoted_re.finditer(part)
+                    ]
+                    part_lits = [x for x in dict.fromkeys(part_lits) if x]
+                    signals = part_lits if part_lits else _extract_unquoted_signals(part)
+                    if not signals:
+                        continue
+                    sig_key = "|".join(s.lower() for s in signals)
+                    if sig_key in seen_desc:
+                        continue
+                    seen_desc.add(sig_key)
+                    criteria.append(
+                        AcceptanceCriterion(
+                            id=f"AC{idx}",
+                            kind=_infer_criterion_kind(part),  # type: ignore[arg-type]
+                            description=part[:120],
+                            expected_signals=signals,
+                            required=True,
+                        )
+                    )
+                    idx += 1
+
+    # 2. Merge any additional LLM-proposed structured acceptance criteria (deduplicated)
+    if isinstance(parsed_criteria, list):
+        for raw_c in parsed_criteria:
+            if not isinstance(raw_c, dict):
+                continue
+            desc = str(raw_c.get("description") or "").strip()
+            sigs = [str(s).strip() for s in (raw_c.get("expected_signals") or []) if str(s).strip()]
+            if not desc or not sigs:
+                continue
+            sig_key = "|".join(s.lower() for s in sigs)
+            if sig_key in seen_desc or any(s.lower() in seen_desc for s in sigs):
+                continue
+            seen_desc.add(sig_key)
+            k_raw = str(raw_c.get("kind") or "").strip().lower()
+            kind = k_raw if k_raw in valid_kinds else _infer_criterion_kind(desc)
+            criteria.append(
+                AcceptanceCriterion(
+                    id=str(raw_c.get("id") or f"AC{idx}"),
+                    kind=kind,  # type: ignore[arg-type]
+                    description=desc[:120],
+                    expected_signals=sigs[:4],
+                    required=bool(raw_c.get("required", True)),
+                )
+            )
             idx += 1
-    return reqs
+
+    return criteria
 
 
-def _requirement_has_evidence_in_trace(req: dict[str, Any], actions: list[dict[str, Any]]) -> bool:
-    lit = (req.get("expected_literal") or "").strip()
-    if not lit:
+def extract_verification_requirements(goal: str) -> list[dict[str, Any]]:
+    """Backward-compatible helper returning decomposed acceptance criteria as dicts."""
+    return [
+        {
+            "id": c.id,
+            "kind": c.kind,
+            "clause": c.description,
+            "expected_literal": c.expected_signals[0] if c.expected_signals else None,
+            "expected_signals": list(c.expected_signals),
+        }
+        for c in decompose_acceptance_criteria(goal)
+    ]
+
+
+def _criterion_has_evidence_in_trace(crit: AcceptanceCriterion, actions: list[dict[str, Any]]) -> bool:
+    if not crit.required or not crit.expected_signals:
         return False
-    return any(_is_text_grounded_in_step(lit, act) for act in actions)
+    for act in actions:
+        anchors = [a for a in (act.get("verified_assertion_anchors") or []) if isinstance(a, dict)]
+        anchor_blob = " ".join(
+            f"{a.get('observed_text') or ''} {a.get('observed_value') or ''}"
+            for a in anchors
+        ).lower()
+        url_low = str(act.get("after_url") or "").lower()
+        for sig in crit.expected_signals:
+            sig_low = sig.strip().lower()
+            if not sig_low:
+                continue
+            if sig_low in anchor_blob or sig_low in url_low or _is_text_grounded_in_step(sig, act):
+                return True
+    return False
 
 
-def _requirement_is_covered(
-    req: dict[str, Any],
+def _criterion_is_covered(
+    crit: AcceptanceCriterion,
     validated_cps: list[tuple[int, AssertionIR]],
     loc_by_prop: dict[str, LocatorChainIR],
 ) -> bool:
-    lit = (req.get("expected_literal") or "").strip().lower()
-    if not lit:
+    if not crit.expected_signals:
         return bool(validated_cps)
     for _, a_ir in validated_cps:
         loc = loc_by_prop.get(a_ir.target_property or "")
@@ -1142,7 +1266,7 @@ def _requirement_is_covered(
                 loc.value if loc else "",
             )
         ).lower()
-        if lit in hay:
+        if any(sig.strip().lower() in hay for sig in crit.expected_signals if sig.strip()):
             return True
     return False
 
@@ -1171,8 +1295,17 @@ def compile_trace_to_test_plan_ir_v3(
     if not isinstance(final_obs_lines, list):
         final_obs_lines = []
 
+    # Build untruncated goal text from workflow_outcomes (when test_title was truncated to 100 chars)
+    full_goal_parts = [test_title]
+    for wo in (workflow_outcomes or []):
+        if isinstance(wo, dict):
+            req_txt = str(wo.get("requested") or wo.get("description") or "").strip()
+            if req_txt and req_txt not in test_title:
+                full_goal_parts.append(req_txt)
+    full_goal = " ; ".join(full_goal_parts)
+
     t0 = time.monotonic()
-    prompt = _build_planner_prompt(test_title, actions)
+    prompt = _build_planner_prompt(full_goal, actions)
     if llm_caller is None:
         from utils.llm_client import call_llm
         raw_plan = call_llm(prompt)
@@ -1200,20 +1333,20 @@ def compile_trace_to_test_plan_ir_v3(
         final_observed_lines=final_obs_lines,
     )
 
-    # Mandatory Requirement Coverage Gate (R1..Rn): 1 targeted repair call if any explicit
-    # goal verification requirement with evidence in Explorer's trace is uncovered; fail closed if still missing.
-    requirements = extract_verification_requirements(test_title)
+    # Mandatory Structured Semantic Acceptance Criteria Coverage Gate (AC1..ACn):
+    # 1 targeted repair call if any required criterion with trace/anchor evidence is uncovered; fail closed if still missing.
+    criteria = decompose_acceptance_criteria(full_goal, parsed_plan.get("acceptance_criteria"))
     loc_by_prop = {l.property_name: l for l in locators}
     uncovered = [
-        r for r in requirements
-        if _requirement_has_evidence_in_trace(r, actions)
-        and not _requirement_is_covered(r, validated_cps, loc_by_prop)
+        c for c in criteria
+        if _criterion_has_evidence_in_trace(c, actions)
+        and not _criterion_is_covered(c, validated_cps, loc_by_prop)
     ]
     if uncovered:
         repair_prompt = (
-            _build_planner_prompt(test_title, actions)
-            + "\n\nMISSING EXPLICIT VERIFICATION REQUIREMENTS (add grounded checkpoints ONLY for these):\n"
-            + json.dumps(uncovered, ensure_ascii=False)
+            _build_planner_prompt(full_goal, actions)
+            + "\n\nMISSING REQUIRED ACCEPTANCE CRITERIA (add grounded checkpoints ONLY for these):\n"
+            + json.dumps([c.model_dump() for c in uncovered], ensure_ascii=False)
         )
         try:
             if llm_caller is None:
@@ -1247,14 +1380,14 @@ def compile_trace_to_test_plan_ir_v3(
 
         loc_by_prop = {l.property_name: l for l in locators}
         still_uncovered = [
-            f"{r['id']} ({r.get('expected_literal') or r['clause']})"
-            for r in requirements
-            if _requirement_has_evidence_in_trace(r, actions)
-            and not _requirement_is_covered(r, validated_cps, loc_by_prop)
+            f"{c.id} [{c.kind}] ({c.description})"
+            for c in criteria
+            if _criterion_has_evidence_in_trace(c, actions)
+            and not _criterion_is_covered(c, validated_cps, loc_by_prop)
         ]
         if still_uncovered:
             raise IRCompilationError(
-                f"REQUIREMENT_COVERAGE_GAP: uncovered explicit requirements with DOM evidence: {still_uncovered}"
+                f"REQUIREMENT_COVERAGE_GAP: uncovered acceptance criteria with DOM evidence: {still_uncovered}"
             )
     if not validated_cps:
         # Fail-closed fallback: add grounded final URL transition if available

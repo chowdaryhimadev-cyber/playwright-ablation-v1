@@ -1124,7 +1124,12 @@ class PipelineOrchestratorV5:
                             _spec_p = Path(spec_f)
                             _pom_p = Path(pom_f) if pom_f and Path(pom_f).exists() else None
                             _cand_ir = _spec_p.parent.parent / "ir" / f"{_spec_p.name.removesuffix('.spec.ts')}.test_plan_ir.json"
-                            _ab_env_extra = {"BASE_URL": self.base_url, "PLAYWRIGHT_BASE_URL": self.base_url}
+                            _ab_env_extra = {
+                                "BASE_URL": self.base_url,
+                                "PLAYWRIGHT_BASE_URL": self.base_url,
+                                "QA_WORKSPACE_OUTPUT": str(self.workspace.output_dir),
+                                **({"NO_AUTH": "1", "USE_AUTH": "0"} if not self.use_auth else {}),
+                            }
                             ab_res = run_action_ablation(
                                 _spec_p,
                                 _pom_p,
@@ -1262,6 +1267,18 @@ class PipelineOrchestratorV5:
         plan: Any,
     ) -> tuple[dict, Any]:
         """Run bounded (max 2 attempts) closed-loop hardening with AST gate + 2x consecutive baseline verification."""
+        if str(ab_res.get("verdict") or "").upper() == "INFRA_ERROR":
+            log.info("ablation_hardening_skipped_infra_error", module=check_id, error_type=ab_res.get("error_type"))
+            return ab_res, result
+        _active_compiler = (getattr(self, "compiler", None) or os.getenv("QA_COMPILER_VERSION") or "v2").strip().lower()
+        if _active_compiler == "v3":
+            log.info(
+                "v3_hardening_legacy_ir_compiler_blocked",
+                module=check_id,
+                verdict=ab_res.get("verdict"),
+                reason="Hard invariant: --compiler v3 never falls back to legacy utils/ir_compiler.py",
+            )
+            return ab_res, result
         from agents.surgeon_unified import run_ast_validator_async
         from engine.pipeline_context import PipelineContext
         from engine.playwright_runner import execute_suite
@@ -1341,7 +1358,12 @@ class PipelineOrchestratorV5:
                 pass
         test_title = f"{req_id}: {req_desc[:100]}"
         class_name = get_pom_class_name(check_id)
-        _ab_env_extra = {"BASE_URL": self.base_url, "PLAYWRIGHT_BASE_URL": self.base_url}
+        _ab_env_extra = {
+                                "BASE_URL": self.base_url,
+                                "PLAYWRIGHT_BASE_URL": self.base_url,
+                                "QA_WORKSPACE_OUTPUT": str(self.workspace.output_dir),
+                                **({"NO_AUTH": "1", "USE_AUTH": "0"} if not self.use_auth else {}),
+                            }
 
         for attempt in (1, 2):
             hardening_ctx = classify_ablation_survivor(
@@ -1699,7 +1721,12 @@ class PipelineOrchestratorV5:
             spec_p,
             pom_p,
             normal_passed=True,
-            env_extra={"BASE_URL": self.base_url, "PLAYWRIGHT_BASE_URL": self.base_url},
+            env_extra={
+                "BASE_URL": self.base_url,
+                "PLAYWRIGHT_BASE_URL": self.base_url,
+                "QA_WORKSPACE_OUTPUT": str(self.workspace.output_dir),
+                **({"NO_AUTH": "1", "USE_AUTH": "0"} if not self.use_auth else {}),
+            },
             ir_path=ir_path if (ir_path and ir_path.exists()) else None,
             storage_state_path=getattr(self, "storage_state_path", None),
             run_id_prefix=self.run_id_prefix,
@@ -2203,7 +2230,12 @@ class PipelineOrchestratorV5:
                                     _spec_p,
                                     _pom_p,
                                     normal_passed=True,
-                                    env_extra={"BASE_URL": self.base_url, "PLAYWRIGHT_BASE_URL": self.base_url},
+                                    env_extra={
+                "BASE_URL": self.base_url,
+                "PLAYWRIGHT_BASE_URL": self.base_url,
+                "QA_WORKSPACE_OUTPUT": str(self.workspace.output_dir),
+                **({"NO_AUTH": "1", "USE_AUTH": "0"} if not self.use_auth else {}),
+            },
                                     ir_path=_cand_ir if _cand_ir.exists() else None,
                                     storage_state_path=getattr(self, "storage_state_path", None),
                                     run_id_prefix=self.run_id_prefix,

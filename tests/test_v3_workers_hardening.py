@@ -326,3 +326,150 @@ def test_explorer_dropdown_discipline_and_async_settle_before_gap():
     assert should_retry_async_settle_before_gap("Item total not visible yet", already_settled=False) is True
     assert should_retry_async_settle_before_gap("Item total not visible yet", already_settled=True) is False
     assert should_retry_async_settle_before_gap("CAPTCHA challenge must be completed", already_settled=False) is False
+
+
+def test_standalone_gate_env_forwarding_and_infra_error_mapping(monkeypatch, tmp_path: Path):
+    """1) `run_standalone_ablation_gate` forwards `NO_AUTH=1`, `USE_AUTH=0`, `PLAYWRIGHT_BASE_URL`,
+       and `QA_WORKSPACE_OUTPUT` when auth is disabled.
+    2) `ablation.verdict == 'ERROR'` (e.g. AuthAgent crash) maps strictly to `INFRA_ERROR`
+       with `error_type == 'AUTH_CONFIG_ERROR'`, NEVER `SURVIVED`."""
+    from validators.standalone_ablation_gate import (
+        map_standalone_gate_report,
+        run_standalone_ablation_gate,
+    )
+
+    # 1. Pure mapping test
+    fake_gate_json = {
+        "mode": "full",
+        "passed": False,
+        "exitCode": 2,
+        "files": [
+            {
+                "file": "sample.spec.ts",
+                "ast": {"passed": True, "violations": []},
+                "ablation": {
+                    "verdict": "ERROR",
+                    "output": "Error: [AuthAgent] TEST_EMAIL and TEST_PASSWORD must be set in .env",
+                },
+                "verdict": "FAIL",
+            }
+        ],
+    }
+    mapped = map_standalone_gate_report(fake_gate_json, returncode=2, spec_name="sample.spec.ts")
+    assert mapped["verdict"] == "INFRA_ERROR"
+    assert mapped["error_type"] == "AUTH_CONFIG_ERROR"
+    assert mapped["survived_mutations"] == []
+
+    # 2. Subprocess env forwarding spy
+    captured_env: dict[str, str] = {}
+
+    class _FakeProc:
+        returncode = 0
+        stdout = json.dumps({"passed": True, "files": [{"ast": {"passed": True, "violations": []}, "ablation": {"verdict": "KILLED"}}]})
+        stderr = ""
+
+    def _fake_run(cmd, cwd=None, env=None, **kwargs):
+        captured_env.update(env or {})
+        return _FakeProc()
+
+    spec_f = tmp_path / "output" / "tests" / "demo.spec.ts"
+    spec_f.parent.mkdir(parents=True, exist_ok=True)
+    spec_f.write_text("// dummy", encoding="utf-8")
+
+    monkeypatch.setattr("validators.standalone_ablation_gate.subprocess.run", _fake_run)
+    res = run_standalone_ablation_gate(
+        spec_f,
+        base_url="https://app.example.test",
+        use_auth=False,
+    )
+    assert res["verdict"] == "KILLED"
+    assert captured_env.get("NO_AUTH") == "1"
+    assert captured_env.get("USE_AUTH") == "0"
+    assert captured_env.get("PLAYWRIGHT_BASE_URL") == "https://app.example.test"
+    assert captured_env.get("QA_WORKSPACE_OUTPUT") == str(tmp_path / "output")
+
+
+def test_v3_compiler_hard_bans_legacy_ir_compiler_during_hardening(monkeypatch):
+    """When `compiler == 'v3'`, `_run_closed_loop_ablation_hardening` MUST NEVER call or
+    fall back to `utils.ir_compiler.compile_trace_to_test_plan_ir`."""
+    import asyncio
+    from unittest.mock import MagicMock
+    from main_v5 import PipelineOrchestratorV5
+
+    called = {"legacy": False}
+
+    def _forbid_legacy(*args, **kwargs):
+        called["legacy"] = True
+        raise AssertionError("Legacy utils/ir_compiler.py MUST NEVER be called under --compiler v3")
+
+    monkeypatch.setattr("utils.ir_compiler.compile_trace_to_test_plan_ir", _forbid_legacy)
+
+    orch = PipelineOrchestratorV5.__new__(PipelineOrchestratorV5)
+    orch.compiler = "v3"
+    orch.base_url = "https://app.example.test"
+    orch.use_auth = False
+
+    ab_in = {"verdict": "SURVIVED", "survived_mutations": [{"mutation_id": "M1"}]}
+    res_in = MagicMock()
+    out_ab, out_res = asyncio.run(
+        orch._run_closed_loop_ablation_hardening(
+            check_id="home",
+            suite="core",
+            contract=MagicMock(),
+            spec_p=Path("home.spec.ts"),
+            pom_p=Path("homePage.ts"),
+            ir_path=Path("home.ir.json"),
+            ab_res=ab_in,
+            result=res_in,
+            cleanup_fixtures={},
+            eff_ss=None,
+            plan=None,
+            pre_hardening_score=0.0,
+            baseline_step_ms=100.0,
+            baseline_elapsed_ms=500.0,
+        )
+    )
+    assert called["legacy"] is False
+    assert out_ab is ab_in
+    assert out_res is res_in
+
+
+def test_explorer_new_tab_switch_and_zero_delta_loop_breaker():
+    """1) `detect_and_switch_new_tab` detects a newly opened tab and selects it via `browser_tabs`.
+    2) `ZeroDeltaLoopBreaker` blocks after 2 consecutive zero-delta repeats and aborts on 2-step cycles."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from agents.explorer_v2.runner import ZeroDeltaLoopBreaker, detect_and_switch_new_tab
+
+    mcp = MagicMock()
+    mcp.call_tool = AsyncMock(
+        side_effect=[
+            "- 0: (current) https://app.example.test/\n- 1: https://app.example.test/popup",
+            "Switched to tab 1",
+        ]
+    )
+    new_idx, total, switched = asyncio.run(detect_and_switch_new_tab(mcp, prev_tab_count=1))
+    assert switched is True
+    assert new_idx == 1
+    assert total == 2
+    assert mcp.call_tool.await_count == 2
+
+    lb = ZeroDeltaLoopBreaker(max_zero_delta_repeats=2, max_total_blocks=2)
+    sig = lb.make_action_sig("click", {"role": "link", "name": "Open Details"})
+    st_same = lb.make_state_key("https://app.example.test/", 0, "fp_same")
+    s1, _ = lb.record(sig, st_same, st_same)
+    assert s1 == "OK" and not lb.is_blocked(sig)
+    s2, msg2 = lb.record(sig, st_same, st_same)
+    assert s2 == "BLOCK_AND_STEER" and lb.is_blocked(sig) and "LOOP_GUARD_BLOCKED" in msg2
+
+    # 2-step cycle detection
+    lb2 = ZeroDeltaLoopBreaker()
+    st_a = lb2.make_state_key("https://app.example.test/a", 0, "fp_a")
+    st_b = lb2.make_state_key("https://app.example.test/b", 0, "fp_b")
+    sig_a = lb2.make_action_sig("click", {"role": "link", "name": "Go B"})
+    sig_b = lb2.make_action_sig("click", {"role": "link", "name": "Go A"})
+    assert lb2.record(sig_a, st_a, st_b)[0] == "OK"
+    assert lb2.record(sig_b, st_b, st_a)[0] == "OK"
+    assert lb2.record(sig_a, st_a, st_b)[0] == "OK"
+    cyc_status, cyc_msg = lb2.record(sig_b, st_b, st_a)
+    assert cyc_status == "ABORT_LOOP_STALL" and "LOOP_STALL" in cyc_msg

@@ -157,6 +157,121 @@ def check_dropdown_control_discipline(
     return None
 
 
+def _parse_mcp_tabs_list(raw: Any) -> list[dict[str, Any]]:
+    """Parse Playwright MCP `browser_tabs` list output into structured tab entries."""
+    txt = str(raw or "")
+    tabs: list[dict[str, Any]] = []
+    for ln in txt.splitlines():
+        m = re.match(r"^\s*[-*]?\s*(\d+)\s*:\s*(.*)$", ln.strip())
+        if m:
+            idx = int(m.group(1))
+            rest = m.group(2).strip()
+            is_current = "(current)" in rest.lower()
+            tabs.append({"index": idx, "label": rest, "current": is_current})
+    return tabs
+
+
+async def detect_and_switch_new_tab(
+    mcp: Any,
+    prev_tab_count: int,
+    *,
+    timeout_s: float = 2.5,
+) -> tuple[int, int, bool]:
+    """Check Playwright MCP tabs after a click/navigation; if a new tab opened (`target="_blank"`),
+    switch focus to the newly opened tab immediately. Returns `(active_tab_idx, total_tabs, switched)`."""
+    if not hasattr(mcp, "call_tool"):
+        return 0, max(1, prev_tab_count), False
+    try:
+        raw = await asyncio.wait_for(mcp.call_tool("browser_tabs", {"action": "list"}), timeout=timeout_s)
+        tabs = _parse_mcp_tabs_list(raw)
+        if not tabs:
+            return 0, max(1, prev_tab_count), False
+        cur_idx = next((t["index"] for t in tabs if t["current"]), tabs[0]["index"])
+        if len(tabs) > max(1, prev_tab_count):
+            newest = tabs[-1]["index"]
+            if newest != cur_idx:
+                await asyncio.wait_for(
+                    mcp.call_tool("browser_tabs", {"action": "select", "index": newest}),
+                    timeout=timeout_s,
+                )
+                log.info("explorer_switched_to_new_tab", from_tab=cur_idx, to_tab=newest, total_tabs=len(tabs))
+                return newest, len(tabs), True
+            return cur_idx, len(tabs), True
+        return cur_idx, len(tabs), False
+    except Exception:
+        return 0, max(1, prev_tab_count), False
+
+
+class ZeroDeltaLoopBreaker:
+    """Deterministic loop-breaker tracking `(normalized_url, active_tab_id, dom_fingerprint)` and
+    action signatures to stop zero-delta repeats (2 consecutive) and 2-step cycles cleanly."""
+
+    def __init__(self, max_zero_delta_repeats: int = 2, max_total_blocks: int = 3) -> None:
+        self.max_zero_delta_repeats = max_zero_delta_repeats
+        self.max_total_blocks = max_total_blocks
+        self._last_zero_delta_sig: Optional[str] = None
+        self._consecutive_zero_delta: int = 0
+        self._blocked_sigs: set[str] = set()
+        self._history: list[tuple[str, str]] = []  # (action_sig, after_state_key)
+
+    @staticmethod
+    def make_action_sig(action: str, target: Mapping[str, Any]) -> str:
+        role = str(target.get("role") or "").strip().lower()
+        name = re.sub(r"\s+", " ", str(target.get("name") or "")).strip().lower()[:120]
+        return f"{str(action or '').lower()}|{role}|{name}"
+
+    @staticmethod
+    def make_state_key(url: str, tab_id: int, dom_fp: str) -> str:
+        return f"{ToolGuards.normalize_url(url)}|tab={tab_id}|{dom_fp}"
+
+    def is_blocked(self, action_sig: str) -> bool:
+        return action_sig in self._blocked_sigs
+
+    def record(
+        self,
+        action_sig: str,
+        before_state_key: str,
+        after_state_key: str,
+    ) -> tuple[str, str]:
+        """Record an executed step. Returns `(status, message)` where status is one of:
+        `OK`, `BLOCK_AND_STEER`, or `ABORT_LOOP_STALL`."""
+        self._history.append((action_sig, after_state_key))
+
+        # 1. Consecutive zero-delta check
+        if before_state_key == after_state_key:
+            if action_sig == self._last_zero_delta_sig:
+                self._consecutive_zero_delta += 1
+            else:
+                self._last_zero_delta_sig = action_sig
+                self._consecutive_zero_delta = 1
+            if self._consecutive_zero_delta >= self.max_zero_delta_repeats:
+                self._blocked_sigs.add(action_sig)
+                if len(self._blocked_sigs) >= self.max_total_blocks:
+                    return (
+                        "ABORT_LOOP_STALL",
+                        f"LOOP_STALL: Repeated zero-delta actions ({len(self._blocked_sigs)} distinct controls blocked with no URL/tab/DOM change).",
+                    )
+                return (
+                    "BLOCK_AND_STEER",
+                    f"LOOP_GUARD_BLOCKED: Action `{action_sig}` produced zero state change {self._consecutive_zero_delta} consecutive times "
+                    "(same URL, tab, and DOM). That control is now blocked — choose a different control, switch tabs, or navigate back.",
+                )
+        else:
+            self._last_zero_delta_sig = None
+            self._consecutive_zero_delta = 0
+
+        # 2. 2-step cycle detection: (A, B, A, B)
+        if len(self._history) >= 4:
+            a1, b1, a2, b2 = self._history[-4], self._history[-3], self._history[-2], self._history[-1]
+            if a1 == a2 and b1 == b2 and a1 != b1:
+                return (
+                    "ABORT_LOOP_STALL",
+                    f"LOOP_STALL: 2-step navigation/action cycle repeated twice without progress (`{a1[0]}` <-> `{b1[0]}`).",
+                )
+
+        return "OK", ""
+
+
 def should_retry_async_settle_before_gap(reason: str, already_settled: bool) -> bool:
     """Return True when Explorer should perform one bounded async-SPA settle wait + fresh
     DOM observation before accepting `status='gap'` (skipped for CAPTCHA/bot walls)."""
@@ -340,6 +455,9 @@ class FlowExplorerV2Runner:
         last_added_lines: list[str] = []
         handled_dialogs_history: list[dict[str, str]] = []
         failed_actions_history: list[str] = []
+        loop_breaker = ZeroDeltaLoopBreaker()
+        active_tab_id = 0
+        known_tab_count = 1
         locked_submit_keys: set[tuple[str, str]] = set()
         locked_submit_block_counts: dict[tuple[str, str], int] = {}
         inert_clicks: set[tuple[str, str]] = set()
@@ -1236,6 +1354,14 @@ class FlowExplorerV2Runner:
                     before_ctrl_states = list(getattr(state, "control_states", None) or [])
                     before_controls = list(state.controls or [])
                     before_validation_messages = dict(state.validation_messages or {})
+                    if decision.action in ("click", "dblclick", "hover", "type", "select", "press_key"):
+                        _cand_sig = loop_breaker.make_action_sig(decision.action, target)
+                        if loop_breaker.is_blocked(_cand_sig):
+                            feedback = (
+                                f"LOOP_GUARD_BLOCKED: Action `{_cand_sig}` is already blocked after repeated zero-delta attempts. "
+                                "Pick a DIFFERENT control, navigate back, or report `gap` if the target cannot be reached."
+                            )
+                            continue
                     before_dom_fp = await capture_before_dom_fingerprint(self.mcp)
                     live_verified_loc = (
                         await capture_live_verified_locator(self.mcp, target)
@@ -1459,6 +1585,12 @@ class FlowExplorerV2Runner:
                         except Exception as _net_err:
                             log.warning("network_classify_failed", error=str(_net_err))
 
+                    if decision.action in ("click", "dblclick", "press_key"):
+                        _new_tab, _tab_cnt, _switched = await detect_and_switch_new_tab(self.mcp, known_tab_count)
+                        known_tab_count = _tab_cnt
+                        if _switched:
+                            active_tab_id = _new_tab
+                            after_state = await perception.observe(after_state.url, include_rendered=True)
                     live_assertion_anchors = await capture_live_assertion_anchors(self.mcp, before_dom_fp)
                     record = WorkflowActionObservation(
                         sequence=actions_executed,
@@ -1523,6 +1655,21 @@ class FlowExplorerV2Runner:
                         transient_events=getattr(after_state, "transient_events", None),
                     )
                     guards.on_state_transition(before_fp, after_fp)
+                    _lb_status, _lb_msg = loop_breaker.record(
+                        loop_breaker.make_action_sig(decision.action, target),
+                        loop_breaker.make_state_key(before_url, active_tab_id, before_fp),
+                        loop_breaker.make_state_key(after_state.url, active_tab_id, after_fp),
+                    )
+                    if _lb_status == "ABORT_LOOP_STALL":
+                        ledger.mark_terminal(
+                            "completed",
+                            goal_achieved=False,
+                            reason=_lb_msg,
+                            is_request_satisfied=False,
+                        )
+                        break
+                    if _lb_status == "BLOCK_AND_STEER":
+                        feedback = _lb_msg
                     if after_fp != before_fp or after_state.url != before_url or dlg_models:
                         last_progress_t = loop_clock.time()
                     for d_ev in dlg_models:

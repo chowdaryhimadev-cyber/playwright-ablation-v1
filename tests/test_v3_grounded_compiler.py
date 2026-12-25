@@ -944,3 +944,66 @@ def test_v3_node_text_grounding_rejects_mismatched_anchor_and_binds_verified_anc
     plan_json = plan.model_dump_json()
     assert ":not(" not in plan_json
     assert "#result" in plan_json
+
+
+def test_v3_structured_acceptance_criteria_unquoted_and_compound_gap():
+    """1) Plain-English unquoted goal with 2 requirements decomposes into 2 separate atomic
+       `AcceptanceCriterion` objects and catches when 1 is omitted.
+    2) Compound 'verify Alpha and Beta' fails closed with `REQUIREMENT_COVERAGE_GAP` when
+       only Alpha is asserted."""
+    import pytest
+    from schemas.test_plan_ir import IRCompilationError
+    from utils.v3_grounded_compiler import decompose_acceptance_criteria
+
+    unquoted_goal = "Apply coupon code, then verify the discount applies and an error warning is shown."
+    criteria = decompose_acceptance_criteria(unquoted_goal)
+    assert len(criteria) == 2, f"Expected 2 atomic criteria for unquoted compound goal, got: {criteria}"
+    assert criteria[0].kind == "state_changed"
+    assert criteria[1].kind == "validation_error"
+
+    trace = {
+        "final_url": "https://app.example.test/checkout",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Apply"},
+                "before_url": "https://app.example.test/checkout",
+                "after_url": "https://app.example.test/checkout",
+                "after_snapshot": '- text: Discount applied\n- text: Warning: limit reached',
+                "after_rendered": {"text": "Discount applied Warning: limit reached"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "button",
+                    "name": "Apply",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+            }
+        ],
+    }
+
+    def only_first_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "applyButton"},
+            "checkpoints": [
+                {
+                    "after_step": 0,
+                    "description": "Verify discount applied",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "text", "value": "Discount applied"},
+                    "expected_value": "Discount applied",
+                }
+            ],
+        })
+
+    with pytest.raises(IRCompilationError, match="REQUIREMENT_COVERAGE_GAP"):
+        compile_trace_to_test_plan_ir_v3(
+            module_name="checkout_coupon",
+            class_name="CheckoutCouponPage",
+            test_title="Apply coupon and verify discount applied and warning is shown",
+            compact_trace=trace,
+            base_url="https://app.example.test/checkout",
+            llm_caller=only_first_llm,
+        )
