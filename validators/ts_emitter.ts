@@ -173,9 +173,7 @@ export interface LocatorChainIR {
 
 
     | "test_id"
-
-
-
+    | "form_attr"
     | "none";
 
 
@@ -198,6 +196,7 @@ export interface LocatorChainIR {
 
   nth_index?: number | null;
   test_id_attr?: string | null;
+  locator_source?: "live_captured" | "offline_fallback";
   visible_only?: boolean;
 
 
@@ -724,15 +723,11 @@ function buildLocatorExpression(loc: LocatorChainIR): string {
 
 
 
-    case "none":
-
-
-
-      expr += `.getByRole(${JSON.stringify(loc.role!)})`;
-
-
-
+    case "none": {
+      const marker = !loc.container && loc.locator_source === "live_captured" ? " /* [LIVE_VERIFIED_UNLABELED] */" : "";
+      expr += `.getByRole(${JSON.stringify(loc.role!)})${marker}`;
       break;
+    }
 
 
 
@@ -847,6 +842,10 @@ function buildLocatorExpression(loc: LocatorChainIR): string {
       }
       break;
     }
+
+    case "form_attr":
+      expr += `.locator(${JSON.stringify(loc.value!)})`;
+      break;
 
 
 

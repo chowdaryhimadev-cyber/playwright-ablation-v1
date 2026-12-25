@@ -165,6 +165,24 @@ def _locator_from_verified(
                 test_id_attr=str(vl.get("test_id_attr") or "data-testid").strip(),
                 locator_source="live_captured",
             )
+        if strat == "form_attr" and vl.get("attr_selector"):
+            return LocatorChainIR(
+                property_name=prop_name,
+                observed_role=v_role,
+                match_mode=MatchMode.FORM_ATTR,
+                value=str(vl["attr_selector"]).strip(),
+                locator_source="live_captured",
+            )
+        if strat in ("role_unlabeled", "role_unlabeled_nth") and v_role:
+            return LocatorChainIR(
+                property_name=prop_name,
+                container=container,
+                role=v_role,
+                observed_role=v_role,
+                match_mode=MatchMode.NONE,
+                nth_index=nth,
+                locator_source="live_captured",
+            )
         if strat in ("role", "role_nth") and v_role and v_name:
             # If a non-testid CSS container couldn't be represented without raw CSS, prefer captured test_id if present
             if vl.get("container") and container is None and vl.get("test_id"):
@@ -219,6 +237,16 @@ def _locator_from_verified(
     nth_fb = None
     if isinstance(vl, dict) and not vl.get("verified_in_dom") and (vl.get("live_match_count") or 0) > 1:
         nth_fb = 0
+    # Never emit getByRole(role, { name: role }) when fallback target name equals its own ARIA role
+    if t_role and t_name and t_name.lower() == t_role.lower():
+        return LocatorChainIR(
+            property_name=prop_name,
+            role=t_role,
+            observed_role=t_role,
+            match_mode=MatchMode.NONE,
+            nth_index=nth_fb,
+            locator_source="live_captured",
+        )
     if t_role and t_name:
         return LocatorChainIR(
             property_name=prop_name,
@@ -264,8 +292,46 @@ def _extract_action_kind_and_val(act: dict[str, Any]) -> tuple[ActionKind, str, 
         "press": ActionKind.PRESS,
         "check": ActionKind.CHECK,
         "uncheck": ActionKind.UNCHECK,
+        "handle_dialog": ActionKind.HANDLE_DIALOG,
     }
     return mapping.get(kind_s, ActionKind.CLICK), val, submit, (str(cred_env).strip() if cred_env else None)
+
+
+def _is_verified_noop_action(act: dict[str, Any], kind: ActionKind) -> bool:
+    """Detect verified no-op actions (e.g. selecting an already-selected <select> option or
+    checking an already-checked checkbox with zero control-state/URL delta)."""
+    if kind not in (ActionKind.SELECT_OPTION, ActionKind.CHECK, ActionKind.UNCHECK):
+        return False
+    if str(act.get("before_url") or "") != str(act.get("after_url") or ""):
+        return False
+    b_cs = act.get("before_control_states") or []
+    a_cs = act.get("after_control_states") or []
+    if not (isinstance(b_cs, list) and isinstance(a_cs, list) and b_cs and a_cs):
+        return False
+    tgt = act.get("target") or {}
+    t_role = str(tgt.get("role") or "").strip().lower()
+    t_name = str(tgt.get("name") or "").strip().lower()
+
+    def _find(states: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        for s in states:
+            if not isinstance(s, dict):
+                continue
+            if t_role and str(s.get("role") or "").strip().lower() != t_role:
+                continue
+            sn = str(s.get("accessible_name") or s.get("key") or "").strip().lower()
+            if t_name and sn and sn != t_name and t_name not in sn:
+                continue
+            return s
+        return None
+
+    bs, as_ = _find(b_cs), _find(a_cs)
+    if not (bs and as_):
+        return False
+    if kind == ActionKind.SELECT_OPTION:
+        bv = str(bs.get("dom_value") or "").strip()
+        av = str(as_.get("dom_value") or "").strip()
+        return bool(bv and bv == av)
+    return bs.get("checked") is not None and bs.get("checked") == as_.get("checked")
 
 
 def _build_action_spine(
@@ -297,6 +363,30 @@ def _build_action_spine(
     for i, act in enumerate(actions):
         kind, val, submit, cred_env = _extract_action_kind_and_val(act)
         tgt = act.get("target") or {}
+
+        # First-class browser dialog handling: NEVER allocate a DOM locator or embed a URL for handle_dialog
+        if kind == ActionKind.HANDLE_DIALOG:
+            raw_a = act.get("action") if isinstance(act.get("action"), dict) else {}
+            dlg_action = str(raw_a.get("dialog_action") or act.get("dialog_action") or "accept").strip().lower()
+            if dlg_action not in ("accept", "dismiss"):
+                dlg_action = "accept"
+            dlg_prompt = str(raw_a.get("prompt_text") or act.get("prompt_text") or "").strip() or None
+            dlg_step = ActionStepIR(
+                kind=ActionKind.HANDLE_DIALOG,
+                target_property="root",
+                step_index=i + 1,
+                dialog_action=dlg_action,
+                dialog_prompt_text=dlg_prompt,
+                action_role=ActionRole.BUSINESS_MUTATION,
+            )
+            # Arm `page.once('dialog', ...)` immediately BEFORE the triggering click if present
+            if steps and steps[-1].kind in (ActionKind.CLICK, ActionKind.DBLCLICK, ActionKind.PRESS):
+                steps.insert(len(steps) - 1, dlg_step)
+            else:
+                steps.append(dlg_step)
+            step_end_by_action[i] = len(steps)
+            continue
+
         vl = act.get("verified_locator") if isinstance(act.get("verified_locator"), dict) else None
         t_role = str(tgt.get("role") or "").strip().lower()
         t_name = str(tgt.get("name") or "").strip()
@@ -341,6 +431,24 @@ def _build_action_spine(
                 val_src = ValueSourceKind.SECRET_ENV
                 secret_env = "TEST_USERNAME"
 
+        # If this action itself triggered a recorded native dialog event, arm `page.once('dialog', ...)` right before it
+        dlg_events = act.get("dialog_events") or []
+        if isinstance(dlg_events, list) and dlg_events and kind in (ActionKind.CLICK, ActionKind.DBLCLICK, ActionKind.PRESS):
+            first_dlg = dlg_events[0] if isinstance(dlg_events[0], dict) else {}
+            d_act = str(first_dlg.get("action") or "accept").strip().lower()
+            if d_act not in ("accept", "dismiss"):
+                d_act = "accept"
+            steps.append(
+                ActionStepIR(
+                    kind=ActionKind.HANDLE_DIALOG,
+                    target_property="root",
+                    step_index=i + 1,
+                    dialog_action=d_act,
+                    dialog_prompt_text=str(first_dlg.get("prompt_text") or "").strip() or None,
+                    action_role=ActionRole.BUSINESS_MUTATION,
+                )
+            )
+
         steps.append(
             ActionStepIR(
                 kind=kind,
@@ -350,6 +458,7 @@ def _build_action_spine(
                 action_role=action_role,
                 value_source=val_src,
                 secret_env_var=secret_env,
+                is_verified_noop=_is_verified_noop_action(act, kind),
             )
         )
         if submit and kind == ActionKind.FILL:
@@ -768,6 +877,71 @@ def _validate_and_attach_checkpoints(
     return validated
 
 
+def extract_verification_requirements(goal: str) -> list[dict[str, Any]]:
+    """Extract explicit verification requirements (R1..Rn) from the user's goal text.
+
+    Captures every explicit 'verify ...', 'check ...', 'confirm ...', 'ensure ...' clause
+    and the quoted expected literals/values/entities mentioned inside each verification clause.
+    """
+    reqs: list[dict[str, Any]] = []
+    if not goal:
+        return reqs
+    # Split goal into explicit verification clauses
+    clause_re = re.compile(
+        r"\b(?:verify|check|confirm|ensure)\s+(?:that\s+)?([^.;]+?)(?=(?:,\s*(?:then|click|open|fill|enter|select|add|remove|mark|attempt)\b|[.;]|$))",
+        re.I,
+    )
+    quoted_re = re.compile(r"""(?:"([^"\n]{2,80})"|'((?:[^'\n]|(?<=[A-Za-z])'(?=[A-Za-z])){2,80})')""")
+    idx = 1
+    for m in clause_re.finditer(goal):
+        clause = m.group(1).strip()
+        if not clause:
+            continue
+        lits = [
+            (qm.group(1) or qm.group(2) or "").strip()
+            for qm in quoted_re.finditer(clause)
+        ]
+        lits = [x for x in dict.fromkeys(lits) if x]
+        if lits:
+            for lit in lits:
+                reqs.append({"id": f"R{idx}", "clause": clause, "expected_literal": lit})
+                idx += 1
+        else:
+            reqs.append({"id": f"R{idx}", "clause": clause, "expected_literal": None})
+            idx += 1
+    return reqs
+
+
+def _requirement_has_evidence_in_trace(req: dict[str, Any], actions: list[dict[str, Any]]) -> bool:
+    lit = (req.get("expected_literal") or "").strip()
+    if not lit:
+        return False
+    return any(_is_text_grounded_in_step(lit, act) for act in actions)
+
+
+def _requirement_is_covered(
+    req: dict[str, Any],
+    validated_cps: list[tuple[int, AssertionIR]],
+    loc_by_prop: dict[str, LocatorChainIR],
+) -> bool:
+    lit = (req.get("expected_literal") or "").strip().lower()
+    if not lit:
+        return bool(validated_cps)
+    for _, a_ir in validated_cps:
+        loc = loc_by_prop.get(a_ir.target_property or "")
+        hay = " ".join(
+            str(x or "") for x in (
+                a_ir.description,
+                a_ir.expected_value,
+                a_ir.expected_regex_pattern,
+                loc.value if loc else "",
+            )
+        ).lower()
+        if lit in hay:
+            return True
+    return False
+
+
 def compile_trace_to_test_plan_ir_v3(
     *,
     module_name: str,
@@ -820,6 +994,63 @@ def compile_trace_to_test_plan_ir_v3(
         action_steps=action_steps,
         final_observed_lines=final_obs_lines,
     )
+
+    # Mandatory Requirement Coverage Gate (R1..Rn): 1 targeted repair call if any explicit
+    # goal verification requirement with evidence in Explorer's trace is uncovered; fail closed if still missing.
+    requirements = extract_verification_requirements(test_title)
+    loc_by_prop = {l.property_name: l for l in locators}
+    uncovered = [
+        r for r in requirements
+        if _requirement_has_evidence_in_trace(r, actions)
+        and not _requirement_is_covered(r, validated_cps, loc_by_prop)
+    ]
+    if uncovered:
+        repair_prompt = (
+            _build_planner_prompt(test_title, actions)
+            + "\n\nMISSING EXPLICIT VERIFICATION REQUIREMENTS (add grounded checkpoints ONLY for these):\n"
+            + json.dumps(uncovered, ensure_ascii=False)
+        )
+        try:
+            if llm_caller is None:
+                from utils.llm_client import call_llm
+                raw_repair = call_llm(repair_prompt)
+            else:
+                raw_repair = llm_caller(repair_prompt)
+            repaired_plan = _parse_llm_plan_json(raw_repair)
+            repaired_cps = repaired_plan.get("checkpoints") if isinstance(repaired_plan.get("checkpoints"), list) else []
+            extra_valid = _validate_and_attach_checkpoints(
+                repaired_cps,
+                actions,
+                locators,
+                used_props,
+                masked_or_overwritten,
+                step_end_by_action,
+                action_steps=action_steps,
+                final_observed_lines=final_obs_lines,
+            )
+            existing_sigs = {
+                (b, a.kind.value, a.expected_value or a.expected_regex_pattern or a.target_property or "")
+                for b, a in validated_cps
+            }
+            for b, a in extra_valid:
+                sig = (b, a.kind.value, a.expected_value or a.expected_regex_pattern or a.target_property or "")
+                if sig not in existing_sigs:
+                    validated_cps.append((b, a))
+                    existing_sigs.add(sig)
+        except Exception as _cov_exc:
+            log.warning("v3_requirement_coverage_repair_failed", error=str(_cov_exc)[:200])
+
+        loc_by_prop = {l.property_name: l for l in locators}
+        still_uncovered = [
+            f"{r['id']} ({r.get('expected_literal') or r['clause']})"
+            for r in requirements
+            if _requirement_has_evidence_in_trace(r, actions)
+            and not _requirement_is_covered(r, validated_cps, loc_by_prop)
+        ]
+        if still_uncovered:
+            raise IRCompilationError(
+                f"REQUIREMENT_COVERAGE_GAP: uncovered explicit requirements with DOM evidence: {still_uncovered}"
+            )
     if not validated_cps:
         # Fail-closed fallback: add grounded final URL transition if available
         last_url = str(actions[-1].get("after_url") or "")

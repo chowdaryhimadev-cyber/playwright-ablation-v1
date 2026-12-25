@@ -1573,7 +1573,7 @@ class PipelineOrchestratorV5:
     ) -> tuple[dict, Any]:
         """1-shot bounded ablation-guided assertion tightening when SURVIVED > 0 and INFRA_ERROR == 0."""
         import difflib as _difflib
-        from agents.healer_v2 import ActiveHealer
+        from agents.healer_v2 import ActiveHealer, load_failure_dom_snapshot
         from engine.playwright_runner import execute_suite
         from utils.repair_integrity import validate_active_healer_patch
         from validators.action_ablation import run_action_ablation
@@ -1926,7 +1926,7 @@ class PipelineOrchestratorV5:
         from engine.repair_attempts import prepare_observed_repair, retest_repair
         from engine.zero_token_healer import ZeroTokenHealer
         from engine.playwright_runner import execute_suite
-        from agents.healer_v2 import ActiveHealer
+        from agents.healer_v2 import ActiveHealer, load_failure_dom_snapshot
         from agents.self_healing_pr_engine import SelfHealingPREngine
         from utils.repair_integrity import validate_active_healer_patch
         log.info("phase_start", phase="SELF_HEALING_PR_ENGINE")
@@ -2076,6 +2076,7 @@ class PipelineOrchestratorV5:
                                     prev_retest_sig = re.sub(r"\s+", " ", (pw_error_trace or "")[:240]).strip().lower()
                                     healer_start_t = time.monotonic()
                                     healer_max_wall_s = float(os.getenv("QA_HEALER_MAX_WALL_S", "180"))
+                                    failure_dom_snapshot = load_failure_dom_snapshot(self.workspace.root)
                                     last_status = "exhausted"
                                     last_reason = "ActiveHealer exhausted 2 repair attempts"
                                     for attempt_idx in range(2):
@@ -2094,6 +2095,7 @@ class PipelineOrchestratorV5:
                                             spec_code=orig_spec_text,
                                             attempt=attempt_idx,
                                             previous_rejection=prev_rejection,
+                                            failure_dom_snapshot=failure_dom_snapshot,
                                         )
                                         if not proposal or (not proposal.get("fixed_pom") and not proposal.get("fixed_spec")):
                                             last_status = "exhausted"

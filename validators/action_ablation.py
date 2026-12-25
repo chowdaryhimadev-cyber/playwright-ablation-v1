@@ -1007,7 +1007,7 @@ def ablate_test_plan_ir(
     for m_idx, method in enumerate(mutated.methods):
         for s_idx, step in enumerate(method.steps):
             role = step.action_role
-            if role in (ActionRole.LOGIN_SETUP, ActionRole.SCAFFOLDING):
+            if role in (ActionRole.LOGIN_SETUP, ActionRole.SCAFFOLDING) or getattr(step, "is_verified_noop", False):
                 continue
             should_ablate = (
                 role in (ActionRole.BUSINESS_MUTATION, ActionRole.NAVIGATION)
@@ -1077,7 +1077,7 @@ def generate_single_action_mutants(
                 step_counter += 1
                 if step_counter <= setup_boundary_steps:
                     continue
-                if step.action_role in (ActionRole.LOGIN_SETUP, ActionRole.SCAFFOLDING):
+                if step.action_role in (ActionRole.LOGIN_SETUP, ActionRole.SCAFFOLDING) or getattr(step, "is_verified_noop", False):
                     continue
                 if step.action_role == ActionRole.NAVIGATION:
                     nav_entries.append((step_counter, m_idx, s_idx, method, step))
@@ -1349,6 +1349,16 @@ def run_action_ablation(
     is available, falling back to regex ablation (`"regex_fallback"`) otherwise.
     """
     spec_path = Path(spec_path).resolve()
+
+    # Optional standalone playwright-ablation-gate engine (ts-morph AST + AsyncLocalStorage runtime gate)
+    if ablation_mode == "standalone" or (os.getenv("QA_ABLATION_ENGINE") or "").strip().lower() == "standalone":
+        from validators.standalone_ablation_gate import run_standalone_ablation_gate
+        return run_standalone_ablation_gate(
+            spec_path,
+            timeout_seconds=max(timeout_seconds, 120),
+            env_extra=env_extra,
+        )
+
     spec_code = spec_path.read_text(encoding="utf-8")
     expect_lines = extract_expect_lines(spec_code)
     pom_code = ""

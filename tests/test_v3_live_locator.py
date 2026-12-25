@@ -196,3 +196,34 @@ def test_capture_live_verified_locator_parses_mcp_wrapper_and_records_overhead()
     assert res["ref"] == "e42"
     assert isinstance(res["capture_ms"], float)
     mcp.call_tool.assert_awaited_once()
+
+
+def test_live_locator_unlabeled_select_never_emits_role_as_name():
+    """Unlabeled <select id='acct' name='acct'> next to unlinked <label> must NEVER
+    emit getByRole('combobox', { name: 'combobox' }) and must verify live with count === 1."""
+    html = """
+    <html><body>
+      <form class="transfer-box">
+        <div>
+          <label>Choose Account</label>
+          <select id="acct" name="acct">
+            <option value="">-- Select --</option>
+            <option value="101">Checking 101</option>
+          </select>
+        </div>
+        <div>
+          <label>Choose Currency</label>
+          <select id="curr" name="curr">
+            <option value="USD">USD</option>
+          </select>
+        </div>
+      </form>
+    </body></html>
+    """
+    sel = _run_pw_live_locator(html, "#acct", role_hint="combobox", name_hint="combobox")
+    assert sel["verified_in_dom"] is True
+    assert sel["live_match_count"] == 1
+    assert sel.get("name") != "combobox"
+    assert sel["strategy"] in ("form_attr", "role_unlabeled", "role_unlabeled_nth")
+    if sel["strategy"] == "form_attr":
+        assert sel["attr_selector"] in ('[name="acct"]', "#acct")

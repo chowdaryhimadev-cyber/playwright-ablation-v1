@@ -565,3 +565,204 @@ def test_v3_security_guard_drops_to_have_value_on_password_input():
     asserts = [s.assertion for s in plan.spec_flow if s.step_type == "assertion" and s.assertion]
     assert not any(a.kind == AssertionKind.TO_HAVE_VALUE for a in asserts), f"Password toHaveValue leaked: {asserts}"
     assert any(a.kind == AssertionKind.TO_BE_VISIBLE and a.expected_value == "Dashboard" for a in asserts)
+
+
+def test_v3_requirement_coverage_gate_repairs_or_fails_closed():
+    """Requirement Coverage Gate:
+    1) When initial LLM pass omits an explicit verification clause that has DOM evidence,
+       a single targeted repair call runs and recovers it.
+    2) When even the repair call fails to cover the clause, the compiler fails closed
+       with REQUIREMENT_COVERAGE_GAP (never silently passes)."""
+    trace = {
+        "final_url": "https://app.example.test/account",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Deposit"},
+                "before_url": "https://app.example.test/account",
+                "after_url": "https://app.example.test/account",
+                "after_snapshot": '- text: Deposit Successful\n- text: Balance: 500',
+                "after_rendered": {"text": "Deposit Successful Balance: 500"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "button",
+                    "name": "Deposit",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+            }
+        ],
+    }
+
+    calls = {"n": 0}
+
+    def repair_llm(_prompt: str) -> str:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return json.dumps({
+                "property_names": {"0": "depositButton"},
+                "checkpoints": [
+                    {
+                        "after_step": 0,
+                        "description": "Verify Deposit Successful",
+                        "kind": "to_contain_text",
+                        "locator": {"strategy": "text", "value": "Deposit Successful"},
+                        "expected_value": "Deposit Successful",
+                    }
+                ],
+            })
+        return json.dumps({
+            "checkpoints": [
+                {
+                    "after_step": 0,
+                    "description": "Verify Balance: 500",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "text", "value": "Balance: 500"},
+                    "expected_value": "Balance: 500",
+                }
+            ]
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="account_deposit",
+        class_name="AccountDepositPage",
+        test_title="Click Deposit and verify 'Deposit Successful' and verify 'Balance: 500' is displayed",
+        compact_trace=trace,
+        base_url="https://app.example.test/account",
+        llm_caller=repair_llm,
+    )
+    assert calls["n"] == 2
+    asserts = [s.assertion for s in plan.spec_flow if s.step_type == "assertion" and s.assertion]
+    assert any("Deposit Successful" in (a.expected_value or "") for a in asserts)
+    assert any("500" in (a.expected_value or "") for a in asserts)
+
+    def stubborn_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "depositButton"},
+            "checkpoints": [
+                {
+                    "after_step": 0,
+                    "description": "Verify Deposit Successful",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "text", "value": "Deposit Successful"},
+                    "expected_value": "Deposit Successful",
+                }
+            ],
+        })
+
+    import pytest
+    from schemas.test_plan_ir import IRCompilationError
+    with pytest.raises(IRCompilationError, match="REQUIREMENT_COVERAGE_GAP"):
+        compile_trace_to_test_plan_ir_v3(
+            module_name="account_deposit_gap",
+            class_name="AccountDepositGapPage",
+            test_title="Click Deposit and verify 'Deposit Successful' and verify 'Balance: 500' is displayed",
+            compact_trace=trace,
+            base_url="https://app.example.test/account",
+            llm_caller=stubborn_llm,
+        )
+
+
+def test_v3_handle_dialog_emits_page_once_before_trigger_and_passes_ast():
+    """Native browser dialog steps compile as ActionKind.HANDLE_DIALOG armed immediately
+    before the triggering click, with zero URL locators and 0 AST violations."""
+    import os
+    import shutil
+    from schemas.test_plan_ir import ActionKind
+
+    trace = {
+        "final_url": "https://app.example.test/order",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Submit Order"},
+                "before_url": "https://app.example.test/order",
+                "after_url": "https://app.example.test/order",
+                "after_snapshot": '- text: Order submitted',
+                "after_rendered": {"text": "Order submitted"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "button",
+                    "name": "Submit Order",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+            },
+            {
+                "sequence": 1,
+                "action": {"action": "handle_dialog", "accept": True},
+                "target": {"role": "dialog", "name": "https://app.example.test/order"},
+                "before_url": "https://app.example.test/order",
+                "after_url": "https://app.example.test/order",
+                "after_snapshot": '- text: Order submitted',
+                "after_rendered": {"text": "Order submitted"},
+            },
+        ],
+    }
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "submitOrderButton"},
+            "checkpoints": [
+                {
+                    "after_step": 1,
+                    "description": "Verify Order submitted",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "text", "value": "Order submitted"},
+                    "expected_value": "Order submitted",
+                }
+            ],
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="order_dialog",
+        class_name="OrderDialogPage",
+        test_title="Submit Order, accept dialog, and verify 'Order submitted'",
+        compact_trace=trace,
+        base_url="https://app.example.test/order",
+        llm_caller=fake_llm,
+    )
+    steps = [st for m in plan.methods for st in m.steps]
+    assert len(steps) == 2
+    assert steps[0].kind == ActionKind.HANDLE_DIALOG
+    assert steps[1].kind == ActionKind.CLICK
+    assert not any("https://" in (loc.value or "") for loc in plan.locators)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    stage_root = repo_root / "qa-artifacts" / "_tmp_v3_dialog_test"
+    try:
+        out_root = stage_root / "output"
+        pom_out = out_root / "pages" / "order_dialogPage.ts"
+        spec_out = out_root / "tests" / "order_dialog.spec.ts"
+        ir_path = stage_root / "order_dialog.ir.json"
+        pom_out.parent.mkdir(parents=True, exist_ok=True)
+        spec_out.parent.mkdir(parents=True, exist_ok=True)
+        ir_path.write_text(plan.model_dump_json(indent=2), encoding="utf-8")
+        for base_name in ("BasePage.ts", "BaseComponent.ts"):
+            (pom_out.parent / base_name).write_text(
+                (repo_root / "output" / "pages" / base_name).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+
+        res_emit = subprocess.run(
+            ["node", str(repo_root / "validators" / "ts_emitter.js"), str(ir_path), str(pom_out), str(spec_out)],
+            capture_output=True, text=True, cwd=str(repo_root), timeout=30,
+        )
+        assert res_emit.returncode == 0, f"ts_emitter failed: {res_emit.stderr}\n{res_emit.stdout}"
+        pom_code = pom_out.read_text(encoding="utf-8")
+        assert "this.page.once('dialog'" in pom_code
+        assert pom_code.index("this.page.once('dialog'") < pom_code.index("submitOrderButton.click(")
+
+        full_env = os.environ.copy()
+        full_env["QA_WORKSPACE_OUTPUT"] = str(out_root)
+        res_ast = subprocess.run(
+            ["node", str(repo_root / "validators" / "ast_validator.js"), str(pom_out), str(spec_out)],
+            capture_output=True, text=True, cwd=str(repo_root), env=full_env, timeout=30,
+        )
+        assert res_ast.returncode == 0, f"ast_validator failed: {res_ast.stdout}\n{res_ast.stderr}"
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)

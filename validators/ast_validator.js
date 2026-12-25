@@ -461,8 +461,12 @@ class AstValidator {
             }
 
             if (selectorValue) {
-              // Whitelist :root in BaseComponent / BasePage and explicit test-id attribute selectors (data-testid / data-test / data-cy)
-              if (selectorValue === ':root' || /^\[data-(?:testid|test|cy)=["'][^"']+["']\]$/.test(selectorValue)) {
+              // Whitelist :root, explicit test-id attributes, and live-verified single form-control attributes ([name="..."], [aria-label="..."], #id)
+              if (
+                selectorValue === ':root' ||
+                /^\[(?:data-(?:testid|test|cy)|name|aria-label)=["'][^"']+["']\]$/.test(selectorValue) ||
+                /^#[A-Za-z][A-Za-z0-9_-]{1,63}$/.test(selectorValue)
+              ) {
                 continue;
               }
 
@@ -1112,6 +1116,7 @@ class AstValidator {
                        call.getFirstAncestorByKind(SyntaxKind.ReturnStatement);
           const stmtText = stmt ? stmt.getText() : call.getText();
           const hasContainerAnchor = /\.filter\(\s*\{\s*hasText:\s*(?:['"][^'"]+['"]|\/[^/]+\/)/.test(stmtText) ||
+                                     /\/\*\s*\[LIVE_VERIFIED_UNLABELED\]\s*\*\//.test(stmtText) ||
                                      (expr.isKind(SyntaxKind.PropertyAccessExpression) &&
                                       !['page', 'this.page', 'this.root', 'this'].includes(expr.getExpression().getText()));
           if (!hasContainerAnchor) {

@@ -154,8 +154,12 @@ def build_dom_metadata_extractor_js(role_hint: str = "", name_hint: str = "") ->
   }};
 
   const role = getImplicitRole(el) || ROLE_HINT;
-  const name = NAME_HINT || getAccName(el);
+  const rawName = NAME_HINT || getAccName(el);
+  const name = (rawName && role && rawName.toLowerCase() === role.toLowerCase()) ? "" : rawName;
   const ownTestId = getTestId(el);
+  const idAttr = norm(el.getAttribute("id"));
+  const nameAttr = norm(el.getAttribute("name"));
+  const ariaLabelAttr = norm(el.getAttribute("aria-label"));
   const label = getLabelText(el);
   const placeholder = norm(el.getAttribute("placeholder"));
   const ownText = norm(el.innerText || el.textContent);
@@ -226,6 +230,9 @@ def build_dom_metadata_extractor_js(role_hint: str = "", name_hint: str = "") ->
     role: role || null,
     name: name || null,
     own_test_id: ownTestId,
+    id_attr: idAttr || null,
+    name_attr: nameAttr || null,
+    aria_label_attr: ariaLabelAttr || null,
     label: label || null,
     placeholder: placeholder || null,
     own_text: (ownText && ownText.length <= 80) ? ownText : null,
@@ -259,7 +266,7 @@ def build_playwright_live_locator_code(
     if (!meta || !meta.ok) {{
       return JSON.stringify({{ verified_in_dom: false, error: "non_element" }});
     }}
-    const {{ role, name, own_test_id, label, placeholder, own_text, containers }} = meta;
+    const {{ role, name, own_test_id, id_attr, name_attr, aria_label_attr, label, placeholder, own_text, containers }} = meta;
 
     const isUniqueTarget = async (candLoc) => {{
       try {{
@@ -281,7 +288,7 @@ def build_playwright_live_locator_code(
       return page.locator(`[${{tidObj.attr}}="${{tidObj.val.replace(/"/g, '\\\\"')}}"]`);
     }};
 
-    // 1. Direct unique getByRole(role, {{ name, exact: true }})
+    // 1. Direct unique getByRole(role, {{ name, exact: true }}) when control has a real accessible name
     if (role && name) {{
       const rLoc = page.getByRole(role, {{ name, exact: true }});
       if (await isUniqueTarget(rLoc)) {{
@@ -297,6 +304,96 @@ def build_playwright_live_locator_code(
           live_match_count: 1,
           verified_in_dom: true,
         }});
+      }}
+    }}
+
+    // 1b. Genuinely unlabeled control (empty name or name == role): never emit {{ name: role }}!
+    if (role && !name) {{
+      // (a) Bare page.getByRole(role) if unique on the page
+      if (await isUniqueTarget(page.getByRole(role))) {{
+        return JSON.stringify({{
+          strategy: "role_unlabeled",
+          role,
+          name: null,
+          exact: false,
+          container: null,
+          test_id: own_test_id ? own_test_id.val : null,
+          test_id_attr: own_test_id ? own_test_id.attr : null,
+          nth: null,
+          live_match_count: 1,
+          verified_in_dom: true,
+        }});
+      }}
+      // (b) Nearest real ancestor container + bare .getByRole(role)
+      if (Array.isArray(containers)) {{
+        for (const c of containers) {{
+          let cLoc = null;
+          if (c.strategy === "testid" && c.test_id) {{
+            cLoc = testIdLoc({{ attr: c.test_id_attr || "data-testid", val: c.test_id }});
+          }} else if (c.strategy === "locator_has_text" && c.test_id && c.has_text) {{
+            cLoc = testIdLoc({{ attr: c.test_id_attr || "data-testid", val: c.test_id }}).filter({{ hasText: c.has_text }});
+          }} else if (c.strategy === "role_has_text" && c.role && c.has_text) {{
+            cLoc = page.getByRole(c.role).filter({{ hasText: c.has_text }});
+          }} else if (c.strategy === "role" && c.role) {{
+            cLoc = c.name ? page.getByRole(c.role, {{ name: c.name, exact: true }}) : page.getByRole(c.role);
+          }}
+          if (!cLoc) continue;
+          if (await isUniqueTarget(cLoc.getByRole(role))) {{
+            return JSON.stringify({{
+              strategy: "role_unlabeled",
+              role,
+              name: null,
+              exact: false,
+              container: c,
+              test_id: own_test_id ? own_test_id.val : null,
+              test_id_attr: own_test_id ? own_test_id.attr : null,
+              nth: null,
+              live_match_count: 1,
+              verified_in_dom: true,
+            }});
+          }}
+        }}
+      }}
+      // (c) Unique stable form attribute ([name="..."], #id, [aria-label="..."])
+      const formAttrCands = [];
+      if (name_attr) formAttrCands.push(`[name="${{name_attr.replace(/"/g, '\\\\"')}}"]`);
+      if (id_attr && /^[A-Za-z][A-Za-z0-9_-]{{1,63}}$/.test(id_attr)) formAttrCands.push(`#${{id_attr}}`);
+      if (aria_label_attr) formAttrCands.push(`[aria-label="${{aria_label_attr.replace(/"/g, '\\\\"')}}"]`);
+      for (const sel of formAttrCands) {{
+        if (await isUniqueTarget(page.locator(sel))) {{
+          return JSON.stringify({{
+            strategy: "form_attr",
+            attr_selector: sel,
+            role,
+            name: null,
+            exact: false,
+            container: null,
+            nth: null,
+            live_match_count: 1,
+            verified_in_dom: true,
+          }});
+        }}
+      }}
+      // (d) Last resort: exact live Playwright .nth(k) on bare getByRole(role)
+      const allUnlabeled = await page.getByRole(role).all();
+      for (let k = 0; k < allUnlabeled.length; k++) {{
+        const h = await allUnlabeled[k].elementHandle({{ timeout: 1000 }});
+        if (!h) continue;
+        let same = false;
+        try {{ same = Boolean(await h.evaluate((a, b) => a === b, targetHandle)); }} finally {{ await h.dispose(); }}
+        if (same) {{
+          return JSON.stringify({{
+            strategy: "role_unlabeled_nth",
+            role,
+            name: null,
+            exact: false,
+            container: null,
+            nth: k,
+            total_role_matches: allUnlabeled.length,
+            live_match_count: 1,
+            verified_in_dom: true,
+          }});
+        }}
       }}
     }}
 

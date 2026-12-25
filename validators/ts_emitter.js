@@ -104,9 +104,11 @@ function buildLocatorExpression(loc) {
         expr = buildContainerExpr(expr, loc.container);
     }
     switch (loc.match_mode) {
-        case "none":
-            expr += `.getByRole(${JSON.stringify(loc.role)})`;
+        case "none": {
+            const marker = !loc.container && loc.locator_source === "live_captured" ? " /* [LIVE_VERIFIED_UNLABELED] */" : "";
+            expr += `.getByRole(${JSON.stringify(loc.role)})${marker}`;
             break;
+        }
         case "exact":
             expr += loc.exact === false
                 ? `.getByRole(${JSON.stringify(loc.role)}, { name: ${JSON.stringify(loc.value)} })`
@@ -154,6 +156,9 @@ function buildLocatorExpression(loc) {
             }
             break;
         }
+        case "form_attr":
+            expr += `.locator(${JSON.stringify(loc.value)})`;
+            break;
     }
     if (loc.has_text && loc.has_text.trim()) {
         expr += `.filter({ hasText: ${JSON.stringify(loc.has_text.trim())} })`;

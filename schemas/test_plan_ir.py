@@ -65,7 +65,8 @@ class MatchMode(str, Enum):
     LABEL_EXACT = "label_exact"                  # getByLabel('...', { exact: true })
     TITLE_EXACT = "title_exact"                  # getByTitle('...', { exact: true })
     TEST_ID = "test_id"                          # getByTestId('...')
-    NONE = "none"                                # getByRole(role) — ONLY valid inside a ContainerScopeIR or frameLocator
+    FORM_ATTR = "form_attr"                      # locator('[name="..."]') / locator('#id') for live-verified unlabeled inputs
+    NONE = "none"                                # getByRole(role) — ONLY valid inside a ContainerScopeIR, frameLocator, or live_captured unlabeled control
 
 
 class FrameSelectorIR(BaseModel):
@@ -152,7 +153,7 @@ class LocatorChainIR(BaseModel):
         if self.match_mode == MatchMode.NONE:
             if not self.role:
                 raise ValueError("match_mode='none' requires an explicit ARIA role")
-            if self.container is None and not self.frames and not (self.has_text and self.has_text.strip()):
+            if self.container is None and not self.frames and not (self.has_text and self.has_text.strip()) and self.locator_source != "live_captured":
                 raise ValueError(
                     f"Naked getByRole({self.role!r}) forbidden without a ContainerScopeIR (AST Rule 13)"
                 )
@@ -166,6 +167,7 @@ class LocatorChainIR(BaseModel):
             MatchMode.LABEL_EXACT,
             MatchMode.TITLE_EXACT,
             MatchMode.TEST_ID,
+            MatchMode.FORM_ATTR,
         ):
             if not self.value or not self.value.strip():
                 raise ValueError(f"match_mode={self.match_mode.value!r} requires a non-empty value")
@@ -522,6 +524,7 @@ class ActionStepIR(BaseModel):
     secret_env_var: Optional[str] = Field(default=None, pattern=r"^[A-Z][A-Z0-9_]*$")
     target_region: Optional[str] = None
     ablated: bool = False
+    is_verified_noop: bool = False
     route_url: Optional[str] = None
 
     @model_validator(mode="after")
