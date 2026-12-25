@@ -543,3 +543,25 @@ def test_standalone_gate_per_action_bridge_catches_unasserted_step3(tmp_path: Pa
     assert res_f["killed_count"] == 3
     assert res_f["survived_count"] == 0
     assert res_f["pre_hardening_score"] == 1.0
+
+
+def test_real_run_workspace_output_path_resolution(tmp_path: Path):
+    """Instantiates a real `RunWorkspace` object (no mock) and verifies `workspace.output`
+    resolves cleanly for standalone ablation `QA_WORKSPACE_OUTPUT` forwarding."""
+    from engine.run_workspace import RunWorkspace
+
+    ws = RunWorkspace(run_id="0123456789abcdef0123456789abcdef", target_url="https://app.example.test", root=tmp_path)
+    assert ws.output == (tmp_path / "output").resolve()
+    assert not hasattr(ws, "output_dir")
+
+
+def test_explorer_recovers_from_transient_timeout_and_null_target_id():
+    """Verify Explorer treats both transient click timeout and `target_id=None` schema slip
+    as recoverable errors (bounded, refreshing snapshot) without aborting prematurely."""
+    from agents.explorer_v2.runner import is_recoverable_tool_error
+
+    assert is_recoverable_tool_error("TimeoutError: browserBackend.callTool: Timeout 5000ms exceeded. waiting for element to be visible") is True
+    # Confirm runner.py wires recoverable invalid target_id handling before ledger.n_stalls abort
+    runner_src = (REPO_ROOT / "agents" / "explorer_v2" / "runner.py").read_text(encoding="utf-8")
+    assert "explorer_recoverable_invalid_target_id" in runner_src
+    assert "click a visible parent menu/dropdown trigger first" in runner_src

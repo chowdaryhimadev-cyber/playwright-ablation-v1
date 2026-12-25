@@ -1326,7 +1326,35 @@ class AstValidator {
     }
   }
 
-  // Run all 16 rules and return violations
+  // Rule 17: No Tautology URL Assertions (e.g. toHaveURL(/\//i) or toHaveURL(/.*/))
+  checkRule17_NoTautologyUrlAssertions() {
+    const TAUTOLOGY_URL_RE = /^\/(?:\\\/|\.\*|\.\+)\/[a-z]*$/i;
+    for (const sf of this.filesToValidate) {
+      const filePathNorm = sf.getFilePath().replace(/\\/g, '/');
+      const isSpecFile = filePathNorm.endsWith('.spec.ts') || filePathNorm.includes('/tests/');
+      if (!isSpecFile) continue;
+      for (const call of sf.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+        const expr = call.getExpression();
+        if (!expr.isKind(SyntaxKind.PropertyAccessExpression)) continue;
+        if (expr.getName() !== 'toHaveURL') continue;
+        const args = call.getArguments();
+        if (args.length === 0) continue;
+        const argText = args[0].getText().trim();
+        if (TAUTOLOGY_URL_RE.test(argText)) {
+          this.addViolation(
+            17,
+            'Tautology URL Assertion',
+            sf,
+            call,
+            `Unanchored tautology URL regex ${argText} matches any URL and masks navigation failures.`,
+            `Use an anchored root URL regex (/^https?:\\/\\/[^/]+\\/?$/i) or a specific route path.`
+          );
+        }
+      }
+    }
+  }
+
+  // Run all 17 rules and return violations
   validateAll() {
     this.checkRule1_Diagnostics();
     this.checkRule2_RelativeImports();
@@ -1344,6 +1372,7 @@ class AstValidator {
     this.checkRule14_NoAntiPatternWaitsOrForce();
     this.checkRule15_NoConditionalInTests();
     this.checkRule16_PreferWebFirstAssertions();
+    this.checkRule17_NoTautologyUrlAssertions();
     return this.violations;
   }
 }

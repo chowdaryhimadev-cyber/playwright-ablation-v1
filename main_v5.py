@@ -1139,7 +1139,7 @@ class PipelineOrchestratorV5:
                             _ab_env_extra = {
                                 "BASE_URL": self.base_url,
                                 "PLAYWRIGHT_BASE_URL": self.base_url,
-                                "QA_WORKSPACE_OUTPUT": str(self.workspace.output_dir),
+                                "QA_WORKSPACE_OUTPUT": str(self.workspace.output),
                                 **({"QA_RESET_STATE_CMD": self.reset_state_cmd} if self.reset_state_cmd else {}),
                                 **({"NO_AUTH": "1", "USE_AUTH": "0"} if not self.use_auth else {}),
                             }
@@ -1374,7 +1374,7 @@ class PipelineOrchestratorV5:
         _ab_env_extra = {
                                 "BASE_URL": self.base_url,
                                 "PLAYWRIGHT_BASE_URL": self.base_url,
-                                "QA_WORKSPACE_OUTPUT": str(self.workspace.output_dir),
+                                "QA_WORKSPACE_OUTPUT": str(self.workspace.output),
                                 **({"QA_RESET_STATE_CMD": self.reset_state_cmd} if self.reset_state_cmd else {}),
                                 **({"NO_AUTH": "1", "USE_AUTH": "0"} if not self.use_auth else {}),
                             }
@@ -1742,7 +1742,7 @@ class PipelineOrchestratorV5:
             env_extra={
                 "BASE_URL": self.base_url,
                 "PLAYWRIGHT_BASE_URL": self.base_url,
-                "QA_WORKSPACE_OUTPUT": str(self.workspace.output_dir),
+                "QA_WORKSPACE_OUTPUT": str(self.workspace.output),
                 **({"NO_AUTH": "1", "USE_AUTH": "0"} if not self.use_auth else {}),
             },
             ir_path=ir_path if (ir_path and ir_path.exists()) else None,
@@ -2251,7 +2251,7 @@ class PipelineOrchestratorV5:
                                     env_extra={
                 "BASE_URL": self.base_url,
                 "PLAYWRIGHT_BASE_URL": self.base_url,
-                "QA_WORKSPACE_OUTPUT": str(self.workspace.output_dir),
+                "QA_WORKSPACE_OUTPUT": str(self.workspace.output),
                 **({"NO_AUTH": "1", "USE_AUTH": "0"} if not self.use_auth else {}),
             },
                                     ir_path=_cand_ir if _cand_ir.exists() else None,

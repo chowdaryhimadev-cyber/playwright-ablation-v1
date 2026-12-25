@@ -1246,6 +1246,27 @@ class FlowExplorerV2Runner:
                         decision.action == "press_key" and decision.target_id is not None
                     ):
                         if decision.target_id is None or not (0 <= decision.target_id < len(state.controls)):
+                            if consecutive_recoverable_errors < 3 and total_recoverable_errors < 4:
+                                consecutive_recoverable_errors += 1
+                                total_recoverable_errors += 1
+                                log.info(
+                                    "explorer_recoverable_invalid_target_id",
+                                    action=decision.action,
+                                    target_id=decision.target_id,
+                                    consecutive=consecutive_recoverable_errors,
+                                    total=total_recoverable_errors,
+                                )
+                                state = await perception.observe(state.url, include_rendered=True)
+                                _sample_refs = ", ".join(
+                                    f"{idx}:{c.get('role', '')}({str(c.get('name', ''))[:28]!r})"
+                                    for idx, c in enumerate(state.controls[:12])
+                                )
+                                feedback = (
+                                    f"RECOVERABLE_SCHEMA_ERROR ({consecutive_recoverable_errors}/3): Invalid target_id {decision.target_id} "
+                                    f"for action '{decision.action}'. Pick a valid integer target_id from controls (0..{max(0, len(state.controls) - 1)}), "
+                                    f"e.g. [{_sample_refs}], or if a menu item is hidden click its visible parent menu/dropdown trigger first."
+                                )
+                                continue
                             ledger.n_stalls += 1
                             if ledger.n_stalls >= ledger.max_stalls:
                                 ledger.mark_terminal(
@@ -1470,8 +1491,9 @@ class FlowExplorerV2Runner:
                             last_action_delta = f"TOOL_ERROR: {clean_err}"
                             feedback = (
                                 f"RECOVERABLE_TOOL_ERROR ({consecutive_recoverable_errors}/3): {clean_err[:260]}. "
-                                "A fresh snapshot has been captured. Do NOT repeat the failing action — check whether "
-                                "the goal is already satisfied on the current page (and finish if so), or pick a valid interactive control."
+                                "A fresh settled snapshot has been captured. Do NOT repeat the failing action — "
+                                "if a target is hidden or timed out inside a collapsed dropdown/menu, inspect the fresh snapshot "
+                                "and click a visible parent menu/dropdown trigger first; or finish if the goal is already satisfied."
                             )
                             continue
                         err_outcome = ledger.record_tool_error(clean_err)

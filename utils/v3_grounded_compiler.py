@@ -818,6 +818,15 @@ def _resolve_combobox_expected_value(act: dict[str, Any], chosen_label: str) -> 
     return None
 
 
+def _v3_url_route_regex(route: str) -> str:
+    """Build a non-tautological URL regex for `toHaveURL(...)`.
+    Root path `/` MUST be anchored (`^https?://[^/]+/?$`) — never unanchored `/\\//i`."""
+    clean = (route or "").strip()
+    if not clean or clean == "/":
+        return r"^https?://[^/]+/?$"
+    return _parameterize_url_route_regex(clean)
+
+
 def _validate_and_attach_checkpoints(
     raw_checkpoints: list[dict[str, Any]],
     actions: list[dict[str, Any]],
@@ -865,7 +874,7 @@ def _validate_and_attach_checkpoints(
                 continue
             parsed_u = urlparse(after_url)
             route = parsed_u.path or "/"
-            rx = _parameterize_url_route_regex(route)
+            rx = _v3_url_route_regex(route)
             dk = (a_idx, kind.value, rx)
             if dk in seen_dedup:
                 continue
@@ -1513,7 +1522,7 @@ def compile_trace_to_test_plan_ir_v3(
                     provenance=ProvenanceTag.STATE_TRANSITION,
                     description=f"Verify final URL route {route}",
                     kind=AssertionKind.TO_HAVE_URL,
-                    expected_regex_pattern=_parameterize_url_route_regex(route),
+                    expected_regex_pattern=_v3_url_route_regex(route),
                     expected_regex_flags="i",
                     timeout_ms=15000,
                 ),

@@ -1131,3 +1131,59 @@ def test_v3_locatorless_reload_go_back_and_unique_entity_suffix_pass_ast():
         assert res_ast.returncode == 0, f"ast_validator failed: {res_ast.stdout}\n{res_ast.stderr}"
     finally:
         shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def test_v3_anchored_root_url_and_ast_rejects_tautology_slash_regex():
+    """1) Root path `/` URL assertion compiles to anchored `^https?://[^/]+/?$` (never `/\\//i`),
+       which matches `http://127.0.0.1:3099/` and rejects `http://127.0.0.1:3099/login`.
+    2) `ast_validator.js` Rule 17 rejects tautology `toHaveURL(/\\//i)`."""
+    import os
+    import re
+    import shutil
+    from utils.v3_grounded_compiler import _v3_url_route_regex
+
+    root_rx = _v3_url_route_regex("/")
+    assert root_rx == r"^https?://[^/]+/?$"
+    assert re.search(root_rx, "http://127.0.0.1:3099/", re.I) is not None
+    assert re.search(root_rx, "http://127.0.0.1:3099", re.I) is not None
+    assert re.search(root_rx, "http://127.0.0.1:3099/login", re.I) is None
+
+    repo_root = Path(__file__).resolve().parents[1]
+    stage_root = repo_root / "qa-artifacts" / "_tmp_v3_tautology_url_test"
+    try:
+        out_root = stage_root / "output"
+        pom_out = out_root / "pages" / "samplePage.ts"
+        spec_out = out_root / "tests" / "sample.spec.ts"
+        pom_out.parent.mkdir(parents=True, exist_ok=True)
+        spec_out.parent.mkdir(parents=True, exist_ok=True)
+        for base_name in ("BasePage.ts", "BaseComponent.ts"):
+            (pom_out.parent / base_name).write_text(
+                (repo_root / "output" / "pages" / base_name).read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+        pom_out.write_text(
+            "import { Page } from '@playwright/test';\n"
+            "import { BasePage } from './BasePage';\n"
+            "export class SamplePage extends BasePage {\n"
+            "  constructor(page: Page) { super(page); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        spec_out.write_text(
+            "import { test, expect } from '@playwright/test';\n"
+            "test('tautology url', async ({ page }) => {\n"
+            "  await page.goto('/');\n"
+            "  await expect(page).toHaveURL(/\\//i);\n"
+            "});\n",
+            encoding="utf-8",
+        )
+        full_env = os.environ.copy()
+        full_env["QA_WORKSPACE_OUTPUT"] = str(out_root)
+        res_ast = subprocess.run(
+            ["node", str(repo_root / "validators" / "ast_validator.js"), str(pom_out), str(spec_out)],
+            capture_output=True, text=True, cwd=str(repo_root), env=full_env, timeout=30,
+        )
+        assert res_ast.returncode != 0, f"Expected AST Rule 17 rejection for toHaveURL(/\\//i), got: {res_ast.stdout}"
+        assert "Tautology URL Assertion" in (res_ast.stdout + res_ast.stderr)
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
