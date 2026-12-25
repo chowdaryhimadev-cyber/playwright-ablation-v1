@@ -50,6 +50,31 @@ def load_failure_dom_snapshot(search_root: Path | str | None) -> dict | None:
     return None
 
 
+_TAG_PREFIXED_CSS_RE = re.compile(
+    r"locator\(\s*['\"](?:[a-zA-Z*][a-zA-Z0-9_-]*(?:\[|#|:not\()|[^'\"]*:not\()",
+    re.I,
+)
+
+
+def is_non_locator_matcher_error(error_trace: str) -> tuple[bool, str]:
+    """Detect Playwright failures where the locator ALREADY resolved cleanly to an element
+    and failed on an illegal/mismatched matcher (e.g., `toContainText` receiving `""` on a
+    textbox/textarea/input/select) so ActiveHealer bails cleanly instead of rewriting a working locator."""
+    err = str(error_trace or "")
+    if not err:
+        return False, ""
+    low = err.lower()
+    if "strict mode violation" in low or "element(s) not found" in low or "resolved to 0 elements" in low:
+        return False, ""
+    if ("tocontaintext" in low or "tohavetext" in low) and 'received string:    ""' in low.replace("  ", " ").replace("  ", " "):
+        if any(tok in low for tok in ("textbox", "textarea", "input", "combobox", "select", "searchbox", "spinbutton")):
+            return True, "Non-locator matcher error: toContainText/toHaveText received empty string on form control (locator already resolved)"
+    if ("tocontaintext" in low or "tohavetext" in low) and re.search(r'received\s+string:\s*""', err, re.I):
+        if any(tok in low for tok in ("textbox", "textarea", "input", "combobox", "select", "searchbox", "spinbutton")):
+            return True, "Non-locator matcher error: toContainText/toHaveText received empty string on form control (locator already resolved)"
+    return False, ""
+
+
 def validate_healer_locator_repair(
     *,
     before_spec: str,
@@ -60,11 +85,18 @@ def validate_healer_locator_repair(
 ) -> tuple[bool, str]:
     """Strict grounding & anti-cheat guard for ActiveHealer locator repairs:
     1. Hard-forbid deleting, weakening, or rewriting `expect(...)` assertions during locator repair.
-    2. When `failure_dom_snapshot.json` is present, verify any newly introduced `getByLabel(...)`,
+    2. Hard-forbid raw CSS `:not(...)` exclusions and tag-prefixed CSS selectors (`textarea[name="..."]`, `input[id="..."]`, `*:not(...)`).
+    3. When `failure_dom_snapshot.json` is present, verify any newly introduced `getByLabel(...)`,
        `#id`, or `[name="..."]` selector actually exists in the captured failure DOM.
     """
     if after_spec is not None and _extract_expect_lines(after_spec) != _extract_expect_lines(before_spec):
         return False, "ActiveHealer locator repair is forbidden from modifying, deleting, or weakening expect(...) assertions"
+
+    before_lines = set((before_pom or "").splitlines())
+    added_pom = "\n".join(ln for ln in (after_pom or "").splitlines() if ln not in before_lines)
+    m_bad_css = _TAG_PREFIXED_CSS_RE.search(added_pom)
+    if m_bad_css:
+        return False, f"Forbidden raw/tag-prefixed CSS or :not(...) selector in ActiveHealer repair: {m_bad_css.group(0)!r}"
 
     if isinstance(failure_dom, dict) and isinstance(failure_dom.get("interactive"), list):
         elements = [e for e in failure_dom["interactive"] if isinstance(e, dict)]
@@ -72,9 +104,6 @@ def validate_healer_locator_repair(
         known_ids = {str(e.get("id") or "").strip() for e in elements if e.get("id")}
         known_name_attrs = {str(e.get("nameAttr") or "").strip() for e in elements if e.get("nameAttr")}
         known_tids = {str(e.get("dataTestId") or "").strip() for e in elements if e.get("dataTestId")}
-
-        before_lines = set((before_pom or "").splitlines())
-        added_pom = "\n".join(ln for ln in (after_pom or "").splitlines() if ln not in before_lines)
 
         for m in re.finditer(r"getByLabel\(\s*['\"]([^'\"]+)['\"]", added_pom):
             lbl = m.group(1).strip().lower()
@@ -337,6 +366,11 @@ Return ONLY valid JSON:
         """Propose a bounded, failure-DOM-grounded POM locator repair (never mutates expect(...) lines)."""
         from utils.llm_client import call_llm
 
+        non_loc, non_loc_reason = is_non_locator_matcher_error(error_trace)
+        if non_loc:
+            log.info("active_healer_bailout_non_locator_matcher", module=module, reason=non_loc_reason)
+            return None
+
         rej_block = f"\nPREVIOUS PATCH REJECTED BY GUARD:\n{previous_rejection[:800]}\n" if previous_rejection else ""
         dom_block = (
             f"\nLIVE FAILURE DOM SNAPSHOT (failure_dom_snapshot.json — ONLY cite elements/attributes present here):\n"
@@ -350,7 +384,7 @@ A generated Playwright test failed during replay. Repair ONLY the failing locato
 STRICT ANTI-CHEAT RULES (VIOLATION CAUSES IMMEDIATE REJECTION):
 1. NEVER add `force: true`, `waitForTimeout`, `setTimeout`, `test.skip`, or `test.fixme`.
 2. NEVER delete, comment out, weaken, or rewrite ANY `expect(...)` assertion in `.spec.ts` (keep `fixed_spec` null for locator repairs).
-3. ONLY use real elements, roles, `id`, `nameAttr`, or `dataTestId` attributes present in the LIVE FAILURE DOM SNAPSHOT / ARIA SNAPSHOT below. NEVER guess `getByLabel(...)` if no accessible label exists in the failure DOM.
+3. ONLY use real elements, roles, `id`, `nameAttr`, or `dataTestId` attributes present in the LIVE FAILURE DOM SNAPSHOT / ARIA SNAPSHOT below. NEVER guess `getByLabel(...)` if no accessible label exists in the failure DOM. NEVER emit raw CSS `:not(...)` exclusions or tag-prefixed CSS selectors like `textarea[name="..."]` or `input[id="..."]` — ONLY use Playwright semantic locators (`getByRole`, `getByLabel`, `getByText`, `getByTestId`) or AST-whitelisted bare `[name="..."]` / `#id`.
 4. Preserve all public POM method/property names used by the spec, and preserve all `// [CHECKPOINT: ...]` and `// [PROVENANCE: ...]` comments.
 5. Return the COMPLETE TypeScript POM file in `fixed_pom`. Set `fixed_spec` to null unless strictly required without altering any `expect(...)` line.
 

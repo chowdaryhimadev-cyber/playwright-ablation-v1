@@ -270,6 +270,7 @@ class WorkflowActionObservation(BaseModel):
     scope_context: Optional[Dict[str, Any]] = None
 
     verified_locator: Optional[Dict[str, Any]] = None
+    verified_assertion_anchors: Optional[List[Dict[str, Any]]] = None
 
 
 

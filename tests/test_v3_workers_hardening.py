@@ -261,3 +261,68 @@ def test_failure_observation_captures_failure_dom_snapshot_json():
         )
     finally:
         shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def test_healer_rejects_tag_prefixed_css_and_bails_on_non_locator_matcher():
+    """ActiveHealer guard rejects tag-prefixed CSS (`textarea[name="foo"]`) and `:not(...)`
+    exclusions before Playwright retry, and bails cleanly on non-locator matcher errors."""
+    from agents.healer_v2 import is_non_locator_matcher_error
+
+    before_pom = "this.notesBox = page.getByRole('textbox', { name: 'Notes', exact: true });"
+    before_spec = "await expect(pageObj.notesBox).toContainText('Hello');\n"
+
+    ok_tag_css, r_tag = validate_healer_locator_repair(
+        before_spec=before_spec,
+        after_spec=before_spec,
+        before_pom=before_pom,
+        after_pom='this.notesBox = page.locator(\'textarea[name="foo"]\');',
+        failure_dom=None,
+    )
+    assert not ok_tag_css and "Forbidden" in r_tag
+
+    ok_not_css, r_not = validate_healer_locator_repair(
+        before_spec=before_spec,
+        after_spec=before_spec,
+        before_pom=before_pom,
+        after_pom="this.notesBox = page.locator('*:not(#panel)').getByText('Hello').first();",
+        failure_dom=None,
+    )
+    assert not ok_not_css and "Forbidden" in r_not
+
+    non_loc, reason = is_non_locator_matcher_error(
+        'Error: expect(locator).toContainText(expected) failed\n'
+        "Locator: locator(':root').getByRole('textbox', { name: 'Notes', exact: true })\n"
+        'Expected substring: "Hello"\n'
+        'Received string:    ""\n'
+    )
+    assert non_loc is True and "Non-locator matcher error" in reason
+
+    is_loc_err, _ = is_non_locator_matcher_error("Error: strict mode violation: getByRole('button') resolved to 3 elements")
+    assert is_loc_err is False
+
+
+def test_explorer_dropdown_discipline_and_async_settle_before_gap():
+    """Explorer control-type discipline catches typing into a textbox when a dropdown selection
+    was requested, and async-SPA settle retries once for normal gaps while skipping CAPTCHA walls."""
+    from agents.explorer_v2.runner import (
+        check_dropdown_control_discipline,
+        should_retry_async_settle_before_gap,
+    )
+
+    msg = check_dropdown_control_discipline(
+        "Select 'Option B' from the dropdown and click Submit",
+        actions=[{"action": {"action": "type", "text": "Option B"}, "target": {"role": "textbox", "name": "Notes"}}],
+        controls=[{"role": "combobox", "name": "Category"}],
+    )
+    assert msg is not None and "CONTROL_TYPE_MISMATCH" in msg
+
+    ok = check_dropdown_control_discipline(
+        "Select 'Option B' from the dropdown and click Submit",
+        actions=[{"action": {"action": "select", "option_value": "Option B"}, "target": {"role": "combobox", "name": "Category"}}],
+        controls=[{"role": "combobox", "name": "Category"}],
+    )
+    assert ok is None
+
+    assert should_retry_async_settle_before_gap("Item total not visible yet", already_settled=False) is True
+    assert should_retry_async_settle_before_gap("Item total not visible yet", already_settled=True) is False
+    assert should_retry_async_settle_before_gap("CAPTCHA challenge must be completed", already_settled=False) is False

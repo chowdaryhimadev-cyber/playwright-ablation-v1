@@ -566,3 +566,416 @@ async def capture_live_verified_locator(
     parsed["capture_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
     parsed["ref"] = ref
     return parsed
+
+
+def build_dom_fingerprint_code() -> str:
+    """Build lightweight Playwright `browser_run_code_unsafe` snippet capturing visible
+    content texts and interactive form-control states before an action mutates the page."""
+    return """async (page) => {
+  try {
+    const data = await page.evaluate(() => {
+      const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+      const isVis = (el) => {
+        if (!el || el.nodeType !== 1) return false;
+        const st = window.getComputedStyle(el);
+        if (!st || st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const texts = [];
+      const seenT = new Set();
+      const sel = "p,h1,h2,h3,h4,h5,h6,li,td,th,dd,dt,output,strong,em,small,code,span,div,[role='alert'],[role='status'],[aria-live]";
+      for (const el of document.querySelectorAll(sel)) {
+        if (texts.length >= 250) break;
+        if (!isVis(el)) continue;
+        if (el.closest("button,a,nav,script,style,noscript")) continue;
+        const t = norm(el.innerText || el.textContent || "");
+        if (!t || t.length > 220) continue;
+        if (!seenT.has(t)) { seenT.add(t); texts.push(t); }
+      }
+      const controls = {};
+      let idx = 0;
+      for (const el of document.querySelectorAll("input,textarea,select")) {
+        if (!isVis(el)) continue;
+        const key = el.id || el.getAttribute("name") || el.getAttribute("aria-label") || (el.tagName.toLowerCase() + "_" + idx);
+        idx++;
+        const typ = (el.getAttribute("type") || "").toLowerCase();
+        controls[key] = {
+          val: typ === "password" ? (el.value ? "__MASKED__" : "") : String(el.value || ""),
+          checked: (typ === "checkbox" || typ === "radio") ? Boolean(el.checked) : null,
+        };
+      }
+      return { url: location.href, texts, controls };
+    });
+    return JSON.stringify(data);
+  } catch (e) {
+    return JSON.stringify({ url: "", texts: [], controls: {} });
+  }
+}"""
+
+
+def build_live_assertion_anchors_code(
+    before_fingerprint: Optional[Mapping[str, Any]] = None,
+    *,
+    max_anchors: int = 12,
+) -> str:
+    """Build Playwright `browser_run_code_unsafe` script that finds newly appeared or changed
+    visible content nodes and mutated form controls AFTER an action settles, and live-verifies
+    a unique Playwright locator (`count() === 1` + exact DOM handle identity) for each."""
+    before_json = json.dumps(before_fingerprint or {"url": "", "texts": [], "controls": {}}, ensure_ascii=False)
+    cap = max(1, min(int(max_anchors), 20))
+    return f"""async (page) => {{
+  const before = {before_json};
+  const MAX_ANCHORS = {cap};
+  const beforeTexts = new Set(Array.isArray(before.texts) ? before.texts : []);
+  const beforeControls = (before.controls && typeof before.controls === "object") ? before.controls : {{}};
+
+  const isUniqueHandle = async (loc, targetHandle) => {{
+    try {{
+      if ((await loc.count()) !== 1) return false;
+      const h = await loc.elementHandle({{ timeout: 600 }});
+      if (!h) return false;
+      try {{
+        return Boolean(await h.evaluate((a, b) => a === b, targetHandle));
+      }} finally {{
+        await h.dispose();
+      }}
+    }} catch (_e) {{
+      return false;
+    }}
+  }};
+
+  const testIdLoc = (tid) => {{
+    if (!tid || !tid.val) return null;
+    return tid.attr === "data-testid"
+      ? page.getByTestId(tid.val)
+      : page.locator(`[${{tid.attr}}="${{tid.val.replace(/"/g, '\\\\"')}}"]`);
+  }};
+
+  // Tag candidate nodes inside the live DOM with a temporary attribute for exact handle lookup
+  const metaList = await page.evaluate((args) => {{
+    const {{ beforeTextsArr, beforeControlsObj, maxN }} = args;
+    const prevTexts = new Set(beforeTextsArr || []);
+    const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+    const isVis = (el) => {{
+      if (!el || el.nodeType !== 1) return false;
+      const st = window.getComputedStyle(el);
+      if (!st || st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }};
+    const getTid = (el) => {{
+      for (const attr of ["data-testid", "data-test", "data-cy"]) {{
+        const v = el.getAttribute && el.getAttribute(attr);
+        if (v && v.trim()) return {{ attr, val: v.trim() }};
+      }}
+      return null;
+    }};
+    const inferRole = (el) => {{
+      const explicit = norm(el.getAttribute && el.getAttribute("role"));
+      if (explicit) return explicit.toLowerCase();
+      const tag = (el.tagName || "").toLowerCase();
+      if (/^h[1-6]$/.test(tag)) return "heading";
+      if (tag === "td" || tag === "th") return "cell";
+      if (tag === "li") return "listitem";
+      if (tag === "select") return "combobox";
+      if (tag === "textarea") return "textbox";
+      if (tag === "input") {{
+        const t = (el.getAttribute("type") || "text").toLowerCase();
+        if (t === "checkbox") return "checkbox";
+        if (t === "radio") return "radio";
+        if (t === "search") return "searchbox";
+        if (t === "number") return "spinbutton";
+        return "textbox";
+      }}
+      if (el.getAttribute && el.getAttribute("aria-live")) return "status";
+      return "";
+    }};
+    const getAccName = (el) => {{
+      const al = norm(el.getAttribute && el.getAttribute("aria-label"));
+      if (al) return al;
+      const id = el.id;
+      if (id) {{
+        const lbl = document.querySelector(`label[for="${{CSS.escape(id)}}"]`);
+        if (lbl) return norm(lbl.innerText || lbl.textContent || "");
+      }}
+      const parentLbl = el.closest && el.closest("label");
+      if (parentLbl) {{
+        const clone = parentLbl.cloneNode(true);
+        clone.querySelectorAll("input,select,textarea,button").forEach((n) => n.remove());
+        const t = norm(clone.innerText || clone.textContent || "");
+        if (t) return t;
+      }}
+      return norm(el.getAttribute && el.getAttribute("placeholder"));
+    }};
+
+    // Clear previous markers
+    document.querySelectorAll("[data-qa-anchor-idx]").forEach((n) => n.removeAttribute("data-qa-anchor-idx"));
+
+    const candidates = [];
+    const seenKey = new Set();
+
+    // 1. Mutated or populated form controls
+    let ctrlIdx = 0;
+    for (const el of document.querySelectorAll("input,textarea,select")) {{
+      if (!isVis(el)) continue;
+      const typ = (el.getAttribute("type") || "").toLowerCase();
+      if (typ === "hidden" || typ === "submit" || typ === "button" || typ === "reset") continue;
+      const key = el.id || el.getAttribute("name") || el.getAttribute("aria-label") || (el.tagName.toLowerCase() + "_" + ctrlIdx);
+      ctrlIdx++;
+      const isPw = typ === "password";
+      const curVal = isPw ? (el.value ? "__MASKED__" : "") : String(el.value || "");
+      const curChecked = (typ === "checkbox" || typ === "radio") ? Boolean(el.checked) : null;
+      const prev = beforeControlsObj[key];
+      const changed = !prev || prev.val !== curVal || prev.checked !== curChecked;
+      if (!changed) continue;
+      const accName = getAccName(el);
+      candidates.push({{
+        el,
+        priority: 2,
+        is_form_control: true,
+        is_password: isPw,
+        tag_name: el.tagName.toLowerCase(),
+        role: inferRole(el),
+        acc_name: accName,
+        observed_text: "",
+        observed_value: isPw ? null : curVal,
+        observed_checked: curChecked,
+        id_attr: norm(el.id),
+        name_attr: norm(el.getAttribute("name")),
+        aria_label: norm(el.getAttribute("aria-label")),
+        own_test_id: getTid(el),
+      }});
+    }}
+
+    // 2. Newly appeared / text-changed visible non-button content nodes
+    const contentSel = "p,h1,h2,h3,h4,h5,h6,li,td,th,dd,dt,output,strong,em,small,code,span,div,[role='alert'],[role='status'],[aria-live]";
+    for (const el of document.querySelectorAll(contentSel)) {{
+      if (!isVis(el)) continue;
+      if (el.closest("button,a,nav,script,style,noscript")) continue;
+      const t = norm(el.innerText || el.textContent || "");
+      if (!t || t.length < 2 || t.length > 220) continue;
+      // Prefer leaf-ish nodes: skip containers whose child element already has the exact same text
+      let hasChildSameText = false;
+      for (const ch of el.children) {{
+        if (isVis(ch) && norm(ch.innerText || ch.textContent || "") === t) {{
+          hasChildSameText = true;
+          break;
+        }}
+      }}
+      if (hasChildSameText) continue;
+      const isNew = !prevTexts.has(t);
+      const role = inferRole(el);
+      const isHighPri = role === "alert" || role === "status" || role === "heading" || el.tagName.toLowerCase() === "p" || el.tagName.toLowerCase() === "output" || Boolean(el.id);
+      if (!isNew && !isHighPri) continue;
+      const dedup = (el.id || role || el.tagName) + "|" + t;
+      if (seenKey.has(dedup)) continue;
+      seenKey.add(dedup);
+      candidates.push({{
+        el,
+        priority: isNew ? (isHighPri ? 0 : 1) : 3,
+        is_form_control: false,
+        is_password: false,
+        tag_name: el.tagName.toLowerCase(),
+        role,
+        acc_name: role === "heading" ? t : getAccName(el),
+        observed_text: t,
+        observed_value: null,
+        observed_checked: null,
+        id_attr: norm(el.id),
+        name_attr: norm(el.getAttribute("name")),
+        aria_label: norm(el.getAttribute("aria-label")),
+        own_test_id: getTid(el),
+      }});
+    }}
+
+    candidates.sort((a, b) => a.priority - b.priority);
+    const chosen = candidates.slice(0, maxN);
+    const out = [];
+    for (let i = 0; i < chosen.length; i++) {{
+      const c = chosen[i];
+      c.el.setAttribute("data-qa-anchor-idx", String(i));
+      // Collect nearest unique ancestor container hints
+      const containers = [];
+      let p = c.el.parentElement;
+      let depth = 0;
+      while (p && p !== document.body && depth < 5) {{
+        const ptid = getTid(p);
+        if (ptid) containers.push({{ strategy: "testid", test_id: ptid.val, test_id_attr: ptid.attr }});
+        const pid = norm(p.id);
+        if (pid && /^[A-Za-z][A-Za-z0-9_-]*$/.test(pid)) containers.push({{ strategy: "id", id: pid }});
+        const prole = norm(p.getAttribute("role"));
+        if (prole === "alert" || prole === "status" || prole === "dialog" || prole === "main") {{
+          containers.push({{ strategy: "role", role: prole }});
+        }}
+        p = p.parentElement;
+        depth++;
+      }}
+      out.push({{
+        idx: i,
+        is_form_control: c.is_form_control,
+        is_password: c.is_password,
+        tag_name: c.tag_name,
+        role: c.role,
+        acc_name: c.acc_name,
+        observed_text: c.observed_text,
+        observed_value: c.observed_value,
+        observed_checked: c.observed_checked,
+        id_attr: c.id_attr,
+        name_attr: c.name_attr,
+        aria_label: c.aria_label,
+        own_test_id: c.own_test_id,
+        containers,
+      }});
+    }}
+    return out;
+  }}, {{ beforeTextsArr: Array.from(beforeTexts), beforeControlsObj: beforeControls, maxN: MAX_ANCHORS }});
+
+  const verifiedAnchors = [];
+  for (const m of metaList) {{
+    const elLoc = page.locator(`[data-qa-anchor-idx="${{m.idx}}"]`);
+    const handle = await elLoc.elementHandle({{ timeout: 600 }}).catch(() => null);
+    if (!handle) continue;
+    let verifiedLoc = null;
+    try {{
+      // (a) Unique getByRole(role, {{ name, exact: true }})
+      if (m.role && m.acc_name) {{
+        const rLoc = page.getByRole(m.role, {{ name: m.acc_name, exact: true }});
+        if (await isUniqueHandle(rLoc, handle)) {{
+          verifiedLoc = {{
+            strategy: "role", role: m.role, name: m.acc_name, exact: true,
+            container: null, nth: null, live_match_count: 1, verified_in_dom: true,
+          }};
+        }}
+      }}
+      // (b) Unique data-testid / data-test / data-cy
+      if (!verifiedLoc && m.own_test_id && m.own_test_id.val) {{
+        const tLoc = testIdLoc(m.own_test_id);
+        if (tLoc && await isUniqueHandle(tLoc, handle)) {{
+          verifiedLoc = {{
+            strategy: "testid", test_id: m.own_test_id.val, test_id_attr: m.own_test_id.attr,
+            role: m.role || null, name: m.acc_name || null, container: null, nth: null,
+            live_match_count: 1, verified_in_dom: true,
+          }};
+        }}
+      }}
+      // (c) Unique getByText(observed_text, {{ exact: true }}) for non-form content nodes
+      if (!verifiedLoc && !m.is_form_control && m.observed_text) {{
+        const txtLoc = page.getByText(m.observed_text, {{ exact: true }});
+        if (await isUniqueHandle(txtLoc, handle)) {{
+          verifiedLoc = {{
+            strategy: "text", text: m.observed_text, role: m.role || null, name: m.observed_text, exact: true,
+            container: null, nth: null, live_match_count: 1, verified_in_dom: true,
+          }};
+        }}
+      }}
+      // (d) Unique stable #id / [name="..."] / [aria-label="..."] on element itself
+      if (!verifiedLoc) {{
+        const attrSels = [];
+        if (m.id_attr && /^[A-Za-z][A-Za-z0-9_-]*$/.test(m.id_attr)) attrSels.push(`#${{m.id_attr}}`);
+        if (m.name_attr && /^[A-Za-z0-9_.-]+$/.test(m.name_attr)) attrSels.push(`[name="${{m.name_attr}}"]`);
+        if (m.aria_label && !m.aria_label.includes('"')) attrSels.push(`[aria-label="${{m.aria_label}}"]`);
+        for (const sel of attrSels) {{
+          if (await isUniqueHandle(page.locator(sel), handle)) {{
+            verifiedLoc = {{
+              strategy: "form_attr", attr_selector: sel, role: m.role || null, name: m.acc_name || null,
+              exact: false, container: null, nth: null, live_match_count: 1, verified_in_dom: true,
+            }};
+            break;
+          }}
+        }}
+      }}
+      // (e) Scoped unique container + getByText / getByRole
+      if (!verifiedLoc && Array.isArray(m.containers) && m.observed_text && !m.is_form_control) {{
+        for (const c of m.containers) {{
+          let cLoc = null;
+          let cSpec = null;
+          if (c.strategy === "testid" && c.test_id) {{
+            cLoc = testIdLoc({{ attr: c.test_id_attr || "data-testid", val: c.test_id }});
+            cSpec = c;
+          }} else if (c.strategy === "role" && c.role) {{
+            cLoc = page.getByRole(c.role);
+            cSpec = c;
+          }}
+          if (!cLoc) continue;
+          const scoped = cLoc.getByText(m.observed_text, {{ exact: true }});
+          if (await isUniqueHandle(scoped, handle)) {{
+            verifiedLoc = {{
+              strategy: "text", text: m.observed_text, role: m.role || null, name: m.observed_text, exact: true,
+              container: cSpec, nth: null, live_match_count: 1, verified_in_dom: true,
+            }};
+            break;
+          }}
+        }}
+      }}
+    }} finally {{
+      await handle.dispose();
+    }}
+    if (verifiedLoc) {{
+      verifiedAnchors.push({{
+        verified_locator: verifiedLoc,
+        observed_text: m.observed_text,
+        observed_value: m.observed_value,
+        observed_checked: m.observed_checked,
+        tag_name: m.tag_name,
+        role: m.role || null,
+        is_form_control: m.is_form_control,
+        is_password: m.is_password,
+        live_match_count: 1,
+      }});
+    }}
+  }}
+
+  // Clean up temporary attributes
+  await page.evaluate(() => {{
+    document.querySelectorAll("[data-qa-anchor-idx]").forEach((n) => n.removeAttribute("data-qa-anchor-idx"));
+  }}).catch(() => null);
+
+  return JSON.stringify({{ anchors: verifiedAnchors }});
+}}"""
+
+
+async def capture_before_dom_fingerprint(
+    mcp: Any,
+    *,
+    timeout_s: float = 3.0,
+) -> Optional[dict[str, Any]]:
+    """Capture lightweight visible DOM texts + form control values before an action runs."""
+    if not hasattr(mcp, "call_tool"):
+        return None
+    try:
+        raw = await asyncio.wait_for(
+            mcp.call_tool("browser_run_code_unsafe", {"code": build_dom_fingerprint_code()}),
+            timeout=timeout_s,
+        )
+        return _parse_probe_payload(raw)
+    except Exception as exc:
+        log.debug("dom_fingerprint_capture_failed", error=str(exc)[:160])
+        return None
+
+
+async def capture_live_assertion_anchors(
+    mcp: Any,
+    before_fingerprint: Optional[Mapping[str, Any]] = None,
+    *,
+    max_anchors: int = 12,
+    timeout_s: float = 4.5,
+) -> list[dict[str, Any]]:
+    """Capture and live-verify Playwright assertion anchors in Chrome right after an action settles."""
+    if not hasattr(mcp, "call_tool"):
+        return []
+    t0 = time.monotonic()
+    try:
+        code = build_live_assertion_anchors_code(before_fingerprint, max_anchors=max_anchors)
+        raw = await asyncio.wait_for(
+            mcp.call_tool("browser_run_code_unsafe", {"code": code}),
+            timeout=timeout_s,
+        )
+        parsed = _parse_probe_payload(raw)
+        anchors = parsed.get("anchors") if isinstance(parsed, dict) else None
+        if isinstance(anchors, list):
+            log.debug("live_assertion_anchors_captured", count=len(anchors), elapsed_ms=round((time.monotonic() - t0) * 1000.0, 1))
+            return [a for a in anchors if isinstance(a, dict)]
+    except Exception as exc:
+        log.debug("live_assertion_anchors_capture_failed", error=str(exc)[:160])
+    return []

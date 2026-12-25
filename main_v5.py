@@ -1573,7 +1573,7 @@ class PipelineOrchestratorV5:
     ) -> tuple[dict, Any]:
         """1-shot bounded ablation-guided assertion tightening when SURVIVED > 0 and INFRA_ERROR == 0."""
         import difflib as _difflib
-        from agents.healer_v2 import ActiveHealer, load_failure_dom_snapshot
+        from agents.healer_v2 import ActiveHealer, is_non_locator_matcher_error, load_failure_dom_snapshot
         from engine.playwright_runner import execute_suite
         from utils.repair_integrity import validate_active_healer_patch
         from validators.action_ablation import run_action_ablation
@@ -1926,7 +1926,7 @@ class PipelineOrchestratorV5:
         from engine.repair_attempts import prepare_observed_repair, retest_repair
         from engine.zero_token_healer import ZeroTokenHealer
         from engine.playwright_runner import execute_suite
-        from agents.healer_v2 import ActiveHealer, load_failure_dom_snapshot
+        from agents.healer_v2 import ActiveHealer, is_non_locator_matcher_error, load_failure_dom_snapshot
         from agents.self_healing_pr_engine import SelfHealingPREngine
         from utils.repair_integrity import validate_active_healer_patch
         log.info("phase_start", phase="SELF_HEALING_PR_ENGINE")
@@ -2079,7 +2079,12 @@ class PipelineOrchestratorV5:
                                     failure_dom_snapshot = load_failure_dom_snapshot(self.workspace.root)
                                     last_status = "exhausted"
                                     last_reason = "ActiveHealer exhausted 2 repair attempts"
-                                    for attempt_idx in range(2):
+                                    _non_loc, _non_loc_reason = is_non_locator_matcher_error(pw_error_trace)
+                                    if _non_loc:
+                                        last_status = "skipped_non_locator_error"
+                                        last_reason = _non_loc_reason
+                                        log.info("active_healer_skipped_non_locator_error", check_id=check_id, reason=_non_loc_reason)
+                                    for attempt_idx in (range(0) if _non_loc else range(2)):
                                         elapsed_healer_s = time.monotonic() - healer_start_t
                                         if elapsed_healer_s >= healer_max_wall_s:
                                             last_status = "budget_exceeded"

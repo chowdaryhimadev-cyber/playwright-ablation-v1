@@ -366,6 +366,7 @@ class TraceStep(BaseModel):
     modifiers: Optional[list[str]] = None
     transient_events: Optional[list[Any]] = None
     verified_locator: Optional[dict[str, Any]] = None
+    verified_assertion_anchors: Optional[list[dict[str, Any]]] = None
 
 
 class CompactWorkflowTrace(BaseModel):

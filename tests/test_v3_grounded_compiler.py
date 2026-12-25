@@ -766,3 +766,181 @@ def test_v3_handle_dialog_emits_page_once_before_trigger_and_passes_ast():
         assert res_ast.returncode == 0, f"ast_validator failed: {res_ast.stdout}\n{res_ast.stderr}"
     finally:
         shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def test_v3_html_matcher_law_converts_textarea_contain_text_to_have_value():
+    """Planned `to_contain_text` on a `<textarea>` / `textbox` is deterministically converted
+    to `to_have_value` (never emitted as `toContainText` on a form text control)."""
+    trace = {
+        "final_url": "https://app.example.test/form",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "type", "text": "Sample note"},
+                "target": {"role": "textbox", "name": "Notes"},
+                "before_url": "https://app.example.test/form",
+                "after_url": "https://app.example.test/form",
+                "after_snapshot": '- textbox "Notes": Sample note',
+                "after_rendered": {"text": "Notes"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "textbox",
+                    "name": "Notes",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+                "verified_assertion_anchors": [
+                    {
+                        "verified_locator": {
+                            "strategy": "role",
+                            "role": "textbox",
+                            "name": "Notes",
+                            "exact": True,
+                            "live_match_count": 1,
+                            "verified_in_dom": True,
+                        },
+                        "observed_text": "",
+                        "observed_value": "Sample note",
+                        "observed_checked": None,
+                        "tag_name": "textarea",
+                        "role": "textbox",
+                        "is_form_control": True,
+                        "is_password": False,
+                        "live_match_count": 1,
+                    }
+                ],
+            }
+        ],
+    }
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "notesTextarea"},
+            "checkpoints": [
+                {
+                    "after_step": 0,
+                    "anchor_index": 0,
+                    "description": "Verify Notes textarea holds Sample note",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "role", "role": "textbox", "name": "Notes", "exact": True},
+                    "expected_value": "Sample note",
+                }
+            ],
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="notes_form",
+        class_name="NotesFormPage",
+        test_title="Enter Sample note in Notes",
+        compact_trace=trace,
+        base_url="https://app.example.test/form",
+        llm_caller=fake_llm,
+    )
+    asserts = [s.assertion for s in plan.spec_flow if s.step_type == "assertion" and s.assertion]
+    assert len(asserts) == 1
+    assert asserts[0].kind == AssertionKind.TO_HAVE_VALUE
+    assert asserts[0].expected_value == "Sample note"
+
+
+def test_v3_node_text_grounding_rejects_mismatched_anchor_and_binds_verified_anchor():
+    """1) A planned regex `/Notice.*accepted/i` bound to an anchor whose Chrome-observed text is
+       'Trigger notice' is strictly REJECTED by deterministic node-text grounding.
+    2) Binding to the real `<p id='result'>` anchor (`Notice was accepted`) succeeds with a
+       Chrome-verified locator and ZERO `:not(...)` exclusions."""
+    trace = {
+        "final_url": "https://app.example.test/notice",
+        "actions": [
+            {
+                "sequence": 0,
+                "action": {"action": "click"},
+                "target": {"role": "button", "name": "Trigger notice"},
+                "before_url": "https://app.example.test/notice",
+                "after_url": "https://app.example.test/notice",
+                "after_snapshot": '- button "Trigger notice"\n- text: Notice was accepted',
+                "after_rendered": {"text": "Trigger notice Notice was accepted"},
+                "verified_locator": {
+                    "strategy": "role",
+                    "role": "button",
+                    "name": "Trigger notice",
+                    "exact": True,
+                    "live_match_count": 1,
+                    "verified_in_dom": True,
+                },
+                "verified_assertion_anchors": [
+                    {
+                        "verified_locator": {
+                            "strategy": "text",
+                            "text": "Trigger notice",
+                            "exact": True,
+                            "live_match_count": 1,
+                            "verified_in_dom": True,
+                        },
+                        "observed_text": "Trigger notice",
+                        "observed_value": None,
+                        "observed_checked": None,
+                        "tag_name": "span",
+                        "role": None,
+                        "is_form_control": False,
+                        "is_password": False,
+                        "live_match_count": 1,
+                    },
+                    {
+                        "verified_locator": {
+                            "strategy": "form_attr",
+                            "attr_selector": "#result",
+                            "exact": False,
+                            "live_match_count": 1,
+                            "verified_in_dom": True,
+                        },
+                        "observed_text": "Notice was accepted",
+                        "observed_value": None,
+                        "observed_checked": None,
+                        "tag_name": "p",
+                        "role": None,
+                        "is_form_control": False,
+                        "is_password": False,
+                        "live_match_count": 1,
+                    },
+                ],
+            }
+        ],
+    }
+
+    def fake_llm(_prompt: str) -> str:
+        return json.dumps({
+            "property_names": {"0": "triggerNoticeButton"},
+            "checkpoints": [
+                {
+                    "after_step": 0,
+                    "anchor_index": 0,
+                    "description": "Bad assertion pointing at Trigger notice",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "text", "value": "Trigger notice"},
+                    "expected_regex_pattern": r"Notice.*accepted",
+                },
+                {
+                    "after_step": 0,
+                    "anchor_index": 1,
+                    "description": "Good assertion bound to verified #result paragraph",
+                    "kind": "to_contain_text",
+                    "locator": {"strategy": "text", "value": "Notice was accepted"},
+                    "expected_regex_pattern": r"Notice.*accepted",
+                },
+            ],
+        })
+
+    plan = compile_trace_to_test_plan_ir_v3(
+        module_name="notice_check",
+        class_name="NoticeCheckPage",
+        test_title="Click Trigger notice and verify Notice was accepted",
+        compact_trace=trace,
+        base_url="https://app.example.test/notice",
+        llm_caller=fake_llm,
+    )
+    asserts = [s.assertion for s in plan.spec_flow if s.step_type == "assertion" and s.assertion]
+    assert len(asserts) == 1
+    assert asserts[0].description == "Good assertion bound to verified #result paragraph"
+    plan_json = plan.model_dump_json()
+    assert ":not(" not in plan_json
+    assert "#result" in plan_json

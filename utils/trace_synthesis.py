@@ -583,6 +583,8 @@ def compact_workflow_trace(observations: dict, max_characters: int | None = None
             step["portal_containers"] = list(record.portal_containers)
         if getattr(record, "verified_locator", None):
             step["verified_locator"] = dict(record.verified_locator)
+        if getattr(record, "verified_assertion_anchors", None):
+            step["verified_assertion_anchors"] = list(record.verified_assertion_anchors)
         result["actions"].append(_normalize_trace_step(step))
     # Preserve changes that appeared after the immediate action observation.
     final_rendered_text = ""

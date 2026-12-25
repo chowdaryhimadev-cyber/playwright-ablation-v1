@@ -500,6 +500,103 @@ def _non_input_snapshot_text(snapshot: str) -> str:
     )
 
 
+_FORM_TEXT_ROLES = {"textbox", "searchbox", "combobox", "spinbutton"}
+_FORM_TEXT_TAGS = {"input", "textarea", "select"}
+_CHECKABLE_ROLES = {"checkbox", "radio"}
+
+
+def _anchor_text_matches(observed_text: str, exp_val: Optional[str], exp_rx: Optional[str], *, exact: bool = False) -> bool:
+    """Deterministically verify that a planned expected string or regex actually matches
+    the specific DOM node's real Chrome-captured `observed_text`."""
+    obs = re.sub(r"\s+", " ", (observed_text or "")).strip()
+    if not obs:
+        return False
+    if exp_rx:
+        try:
+            return bool(re.search(exp_rx, obs, re.I))
+        except re.error:
+            return False
+    if exp_val:
+        clean_exp = re.sub(r"\s+", " ", exp_val).strip()
+        if exact:
+            return obs.lower() == clean_exp.lower()
+        return clean_exp.lower() in obs.lower()
+    return True
+
+
+def _find_matching_anchor(
+    cp: dict[str, Any],
+    act: dict[str, Any],
+    kind: AssertionKind,
+    exp_val: Optional[str],
+    exp_rx: Optional[str],
+    loc_spec: dict[str, Any],
+) -> tuple[Optional[dict[str, Any]], bool]:
+    """Resolve a checkpoint to a Chrome-captured `verified_assertion_anchors` entry.
+    Returns `(anchor, explicitly_bound_and_rejected)`:
+    - If `anchor_index` is explicitly provided and its observed text/value fails grounding, returns `(None, True)`.
+    - Otherwise tries to match a verified anchor whose verified locator & observed text/value match cleanly.
+    """
+    anchors = [a for a in (act.get("verified_assertion_anchors") or []) if isinstance(a, dict) and isinstance(a.get("verified_locator"), dict)]
+    if not anchors:
+        return None, False
+
+    explicit_idx = cp.get("anchor_index")
+    if explicit_idx is not None:
+        try:
+            idx = int(explicit_idx)
+        except Exception:
+            return None, True
+        if 0 <= idx < len(anchors):
+            anc = anchors[idx]
+            if kind in (AssertionKind.TO_CONTAIN_TEXT, AssertionKind.TO_HAVE_TEXT) and not anc.get("is_form_control"):
+                if not _anchor_text_matches(
+                    str(anc.get("observed_text") or ""),
+                    exp_val,
+                    exp_rx,
+                    exact=(kind == AssertionKind.TO_HAVE_TEXT),
+                ):
+                    return None, True
+            return anc, False
+        return None, True
+
+    # Implicit best-match against Chrome-captured verified anchors
+    l_role = str(loc_spec.get("role") or "").strip().lower()
+    l_name = str(loc_spec.get("name") or "").strip().lower()
+    l_val = str(loc_spec.get("value") or "").strip().lower()
+    for anc in anchors:
+        obs_txt = str(anc.get("observed_text") or "")
+        a_role = str(anc.get("role") or "").strip().lower()
+        a_vl = anc.get("verified_locator") or {}
+        a_name = str(a_vl.get("name") or "").strip().lower()
+        if anc.get("is_form_control"):
+            if l_role and a_role == l_role and (not l_name or l_name == a_name):
+                return anc, False
+            continue
+        if kind in (AssertionKind.TO_CONTAIN_TEXT, AssertionKind.TO_HAVE_TEXT):
+            if _anchor_text_matches(obs_txt, exp_val, exp_rx, exact=(kind == AssertionKind.TO_HAVE_TEXT)):
+                if not l_role or l_role == a_role:
+                    return anc, False
+        elif kind == AssertionKind.TO_BE_VISIBLE:
+            needle = l_name or l_val or (exp_val or "").lower()
+            if needle and needle in obs_txt.lower():
+                if not l_role or l_role == a_role:
+                    return anc, False
+
+    # If the planned locator explicitly targets text/role that matches an anchor whose observed text
+    # contradicts the planned regex/expected_value, reject it instead of falling back to offline guessing.
+    if kind in (AssertionKind.TO_CONTAIN_TEXT, AssertionKind.TO_HAVE_TEXT) and (l_val or l_name):
+        probe = (l_val or l_name).lower()
+        for anc in anchors:
+            if anc.get("is_form_control"):
+                continue
+            obs_txt = str(anc.get("observed_text") or "")
+            if probe in obs_txt.lower() and not _anchor_text_matches(obs_txt, exp_val, exp_rx, exact=(kind == AssertionKind.TO_HAVE_TEXT)):
+                return None, True
+
+    return None, False
+
+
 def _build_planner_prompt(goal: str, actions: list[dict[str, Any]]) -> str:
     step_summaries: list[dict[str, Any]] = []
     for i, act in enumerate(actions):
@@ -507,6 +604,19 @@ def _build_planner_prompt(goal: str, actions: list[dict[str, Any]]) -> str:
         tgt = act.get("target") or {}
         t_name = str(tgt.get("name") or "")
         is_pw = bool(_PASSWORD_TARGET_RE.search(t_name) or cred_env == "TEST_PASSWORD")
+        raw_anchors = [a for a in (act.get("verified_assertion_anchors") or []) if isinstance(a, dict)]
+        compact_anchors = [
+            {
+                "anchor_index": ai,
+                "tag": a.get("tag_name"),
+                "role": a.get("role"),
+                "is_form_control": bool(a.get("is_form_control")),
+                **({"observed_text": str(a.get("observed_text") or "")[:180]} if a.get("observed_text") else {}),
+                **({"observed_value": a.get("observed_value")} if a.get("observed_value") is not None and not a.get("is_password") else {}),
+                **({"observed_checked": a.get("observed_checked")} if a.get("observed_checked") is not None else {}),
+            }
+            for ai, a in enumerate(raw_anchors[:12])
+        ]
         step_summaries.append({
             "step_index": i,
             "action": kind.value + ("+Enter" if submit else ""),
@@ -517,12 +627,14 @@ def _build_planner_prompt(goal: str, actions: list[dict[str, Any]]) -> str:
             "after_url": act.get("after_url") or "",
             "after_snapshot_excerpt": str(act.get("after_snapshot") or "")[:1800],
             "after_rendered_excerpt": _step_rendered_text(act)[:1000],
+            **({"verified_assertion_anchors": compact_anchors} if compact_anchors else {}),
         })
     schema_hint = {
         "property_names": {"0": "cleanCamelCasePropName"},
         "checkpoints": [
             {
                 "after_step": 0,
+                "anchor_index": "optional 0-based index into verified_assertion_anchors for Chrome-verified locator binding, or null",
                 "description": "Short human-readable check description",
                 "kind": "to_be_visible | not_to_be_visible | to_contain_text | to_have_text | to_be_checked | not_to_be_checked | to_have_url | to_have_value",
                 "locator": {
@@ -546,9 +658,12 @@ def _build_planner_prompt(goal: str, actions: list[dict[str, Any]]) -> str:
         "   - For mid-flow requirements (e.g. error banners before recovery, counters before clearing, intermediate text before next click), place the checkpoint at that intermediate `after_step`.\n"
         "   - For final requirements, place checkpoints at the final `after_step`.\n"
         "   - For deleted/removed items, use `not_to_be_visible` at the step after removal.\n"
-        "3. Every assertion MUST cite ONLY real text/roles visible in that step's `after_snapshot_excerpt` or `after_rendered_excerpt` (never invent text, never assert masked password strings).\n"
-        "4. Use `to_contain_text` with `expected_regex_pattern` for dynamic prices/amounts and `to_have_url` for key route transitions.\n"
-        "5. Never emit empty expected strings.\n"
+        "3. CHROME-VERIFIED ANCHORS: Whenever `verified_assertion_anchors` is present on a step, bind DOM assertions by setting `anchor_index` to the exact matching anchor whose `observed_text` or `observed_value` proves the requirement. Never invent text or match an anchor whose `observed_text` does not match `expected_value`/`expected_regex_pattern`.\n"
+        "4. HTML MATCHER LAWS:\n"
+        "   - Form text/select controls (`textbox`, `textarea`, `input`, `select`, `combobox`, `spinbutton`): NEVER use `to_contain_text` or `to_have_text`; ALWAYS use `to_have_value` (never assert masked password values).\n"
+        "   - Checkboxes / radio buttons (`checkbox`, `radio`): ALWAYS use `to_be_checked` or `not_to_be_checked`.\n"
+        "   - Display elements (headings, paragraphs, alerts, status, cells): use `to_be_visible`, `not_to_be_visible`, `to_contain_text`, or `to_have_text`.\n"
+        "5. Use `to_contain_text` with `expected_regex_pattern` for dynamic prices/amounts and `to_have_url` for key route transitions. Never emit empty expected strings.\n"
         "6. TABLE/GRID CELLS: NEVER emit a single concatenated multi-column/multi-cell regex on `strategy='text'` (HTML/ARIA table cells are separate DOM nodes, so `getByText(/col1\\s+col2\\s+col3/)` fails). Assert an individual cell/text value (`strategy='role', role='cell'` or `strategy='text'` with a single cell value) instead.\n"
         "7. SELECT/COMBOBOX ACTIONS: Whenever a step performs `select_option` on a `<select>`/`combobox`, include a `to_have_value` checkpoint at that step (or verify the selected option/state) so skipping the select cannot silently survive ablation.\n\n"
         f"USER GOAL:\n{goal}\n\n"
@@ -690,6 +805,52 @@ def _validate_and_attach_checkpoints(
             ))
             continue
 
+        # 1b. Resolve Chrome-captured verified assertion anchor (if available) + deterministic node-text grounding
+        bound_anchor, anchor_rejected = _find_matching_anchor(cp, act, kind, exp_val, exp_rx, loc_spec)
+        if anchor_rejected:
+            continue
+
+        # 1c. Deterministic HTML Matcher Law: never emit to_contain_text / to_have_text on form controls
+        _target_role_low = str(
+            (bound_anchor.get("role") if bound_anchor else None)
+            or loc_spec.get("role")
+            or ""
+        ).strip().lower()
+        _target_tag_low = str((bound_anchor.get("tag_name") if bound_anchor else None) or "").strip().lower()
+        _is_form_text = (
+            _target_role_low in _FORM_TEXT_ROLES
+            or _target_tag_low in _FORM_TEXT_TAGS
+            or (bool(bound_anchor and bound_anchor.get("is_form_control")) and _target_role_low not in _CHECKABLE_ROLES)
+        )
+        _is_checkable = _target_role_low in _CHECKABLE_ROLES
+        if kind in (AssertionKind.TO_CONTAIN_TEXT, AssertionKind.TO_HAVE_TEXT):
+            if _is_form_text:
+                _pw_hint_form = " ".join(
+                    str(x or "") for x in (
+                        loc_spec.get("name"),
+                        loc_spec.get("value"),
+                        desc,
+                        (act.get("target") or {}).get("name"),
+                    )
+                )
+                if (bound_anchor and bound_anchor.get("is_password")) or _PASSWORD_TARGET_RE.search(_pw_hint_form) or (exp_val and exp_val.lower() in masked_or_overwritten):
+                    continue
+                kind = AssertionKind.TO_HAVE_VALUE
+                if bound_anchor and bound_anchor.get("observed_value") is not None:
+                    exp_val = str(bound_anchor.get("observed_value")).strip() or exp_val
+                exp_rx = None
+                if not exp_val:
+                    continue
+            elif _is_checkable:
+                if bound_anchor and bound_anchor.get("observed_checked") is False:
+                    kind = AssertionKind.NOT_TO_BE_CHECKED
+                    negated = True
+                else:
+                    kind = AssertionKind.TO_BE_CHECKED
+                    negated = False
+                exp_val = None
+                exp_rx = None
+
         # 2. Block empty text assertions, masked/overwritten passwords, & multi-cell concatenated getByText regexes
         if kind in (AssertionKind.TO_CONTAIN_TEXT, AssertionKind.TO_HAVE_TEXT):
             if not exp_val and not exp_rx:
@@ -753,7 +914,23 @@ def _validate_and_attach_checkpoints(
             continue
 
         step_extra = final_observed_lines if a_idx == len(actions) - 1 else None
-        if kind == AssertionKind.NOT_TO_BE_VISIBLE:
+        if bound_anchor is not None:
+            # Already live-verified in Chrome; verify text/value grounding directly against anchor
+            if kind in (AssertionKind.TO_CONTAIN_TEXT, AssertionKind.TO_HAVE_TEXT):
+                if not _anchor_text_matches(
+                    str(bound_anchor.get("observed_text") or ""),
+                    exp_val,
+                    exp_rx,
+                    exact=(kind == AssertionKind.TO_HAVE_TEXT),
+                ):
+                    continue
+            elif kind == AssertionKind.TO_HAVE_VALUE:
+                if bound_anchor.get("is_password"):
+                    continue
+                anc_val = bound_anchor.get("observed_value")
+                if anc_val is not None and exp_val and str(anc_val).strip() != exp_val:
+                    continue
+        elif kind == AssertionKind.NOT_TO_BE_VISIBLE:
             if not probe_text:
                 continue
             # Must have existed earlier and be absent in step a_idx's settled DOM
@@ -762,17 +939,45 @@ def _validate_and_attach_checkpoints(
             if _is_text_grounded_in_step(probe_text, act, extra_lines=step_extra):
                 continue
         else:
-            if exp_val and not _is_text_grounded_in_step(exp_val, act, extra_lines=step_extra):
-                continue
-            if l_val and not exp_rx and not _is_text_grounded_in_step(l_val, act, extra_lines=step_extra):
-                continue
-            if l_name and not _is_text_grounded_in_step(l_name, act, extra_lines=step_extra):
-                continue
-            if not exp_val and not exp_rx and not l_name and not l_val:
-                continue
+            if kind == AssertionKind.TO_HAVE_VALUE:
+                # For form-control to_have_value (including converted textbox/textarea assertions),
+                # verify the value was either typed/selected in the trace or present in control states.
+                _typed_match = any(
+                    str((a.get("action") or {}).get("text") or (a.get("action") or {}).get("option_value") or "").strip() == (exp_val or "")
+                    for a in actions[: a_idx + 1]
+                )
+                if exp_val and not _typed_match and not _is_text_grounded_in_step(exp_val, act, extra_lines=step_extra):
+                    continue
+            else:
+                if exp_val and not _is_text_grounded_in_step(exp_val, act, extra_lines=step_extra):
+                    continue
+                if l_val and not exp_rx and not _is_text_grounded_in_step(l_val, act, extra_lines=step_extra):
+                    continue
+                if l_name and not _is_text_grounded_in_step(l_name, act, extra_lines=step_extra):
+                    continue
+                if not exp_val and not exp_rx and not l_name and not l_val:
+                    continue
 
-        # Build clean LocatorChainIR for the assertion
-        if l_strat == "testid" and l_val:
+        # Build clean LocatorChainIR for the assertion (prefer Chrome-verified anchor locator!)
+        if bound_anchor is not None and isinstance(bound_anchor.get("verified_locator"), dict):
+            _seed = str(
+                bound_anchor.get("observed_text")
+                or (bound_anchor.get("verified_locator") or {}).get("name")
+                or desc
+            )[:40]
+            _suffix = str(bound_anchor.get("role") or bound_anchor.get("tag_name") or "el")
+            prop = _alloc_unique_prop(_to_camel(_seed, _suffix), used_props)
+            loc_ir = _locator_from_verified(
+                prop,
+                bound_anchor["verified_locator"],
+                {
+                    "role": bound_anchor.get("role") or "",
+                    "name": bound_anchor.get("observed_text") or (bound_anchor.get("verified_locator") or {}).get("name") or "",
+                },
+            )
+            if loc_ir is None:
+                continue
+        elif l_strat == "testid" and l_val:
             prop = _alloc_unique_prop(_to_camel(l_val, "el"), used_props)
             loc_ir = LocatorChainIR(
                 property_name=prop,

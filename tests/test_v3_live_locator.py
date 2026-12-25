@@ -227,3 +227,58 @@ def test_live_locator_unlabeled_select_never_emits_role_as_name():
     assert sel["strategy"] in ("form_attr", "role_unlabeled", "role_unlabeled_nth")
     if sel["strategy"] == "form_attr":
         assert sel["attr_selector"] in ('[name="acct"]', "#acct")
+
+
+def test_live_assertion_anchors_captures_new_paragraph_never_button_or_not_css():
+    """Real headless Chromium test: clicking 'Trigger notice' populates <p id='result'>Notice was accepted</p>.
+    `capture_live_assertion_anchors` must capture the <p> node with live_match_count === 1,
+    exact observed_text == 'Notice was accepted', NEVER matching the button and NEVER emitting `:not(`."""
+    from agents.explorer_v2.live_locator import (
+        build_dom_fingerprint_code,
+        build_live_assertion_anchors_code,
+    )
+
+    html = """
+    <html><body>
+      <button id="btn" onclick="document.getElementById('result').textContent = 'Notice was accepted';">Trigger notice</button>
+      <p id="result"></p>
+    </body></html>
+    """
+    fp_code = build_dom_fingerprint_code()
+    # Run inside real headless Chromium via Playwright Node driver
+    probe_runner = f"""
+    const {{ chromium }} = require('playwright');
+    (async () => {{
+      const browser = await chromium.launch({{ headless: true }});
+      const page = await browser.newPage();
+      await page.setContent({json.dumps(html)});
+      const getFp = {fp_code};
+      const beforeFp = JSON.parse(await getFp(page));
+      await page.click('#btn');
+      const getAnchors = {build_live_assertion_anchors_code({"url": "", "texts": ["Trigger notice"], "controls": {}}, max_anchors=12)};
+      const anchorsRes = JSON.parse(await getAnchors(page));
+      console.log(JSON.stringify({{ beforeFp, anchors: anchorsRes.anchors }}));
+      await browser.close();
+    }})();
+    """
+    proc = subprocess.run(
+        ["node", "-e", probe_runner],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"Chromium anchor probe failed: {proc.stderr}\n{proc.stdout}"
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    anchors = data["anchors"]
+    matching = [a for a in anchors if a.get("observed_text") == "Notice was accepted"]
+    assert len(matching) == 1, f"Expected exact <p> anchor 'Notice was accepted', got: {anchors}"
+    anc = matching[0]
+    assert anc["tag_name"] == "p"
+    assert anc["is_form_control"] is False
+    assert anc["live_match_count"] == 1
+    vl = anc["verified_locator"]
+    assert vl["verified_in_dom"] is True
+    assert vl["live_match_count"] == 1
+    assert ":not(" not in json.dumps(vl)
+    assert anc["observed_text"] != "Trigger notice"
