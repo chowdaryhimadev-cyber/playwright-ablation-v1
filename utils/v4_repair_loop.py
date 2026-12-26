@@ -91,7 +91,13 @@ def validate_repaired_spec_guardrails(
     # 2. Action-preservation guard (never delete user-goal actions to cheat ablation)
     orig_actions = count_spec_actions(original_code)
     cand_actions = count_spec_actions(candidate_code)
-    if trigger == "ablation_survived":
+    if trigger == "ast_fail":
+        task_instruction = (
+            "The generated Playwright `.spec.ts` failed the static AST gate before execution.\n"
+            "Your job: fix ONLY the reported AST violations (e.g. replace hardcoded credentials with `process.env.TEST_EMAIL || ''` / "
+            "`process.env.TEST_PASSWORD || ''`, or disambiguate naked/raw locators with semantic Playwright locators) while keeping all user actions and assertions intact.\n"
+        )
+    elif trigger == "ablation_survived":
         if cand_actions < orig_actions:
             errors.append(
                 f"Anti-cheat guardrail rejected repair: action count dropped from {orig_actions} to {cand_actions} during ablation tightening."
@@ -185,7 +191,13 @@ def _request_spec_repair(
     llm_callable: Callable[[str], str] | None = None,
 ) -> tuple[str, str]:
     """Ask reasoning-tier LLM for a surgical Playwright spec repair. Returns `(diagnosis, updated_spec)`."""
-    if trigger == "ablation_survived":
+    if trigger == "ast_fail":
+        task_instruction = (
+            "The generated Playwright `.spec.ts` failed the static AST gate before execution.\n"
+            "Your job: fix ONLY the reported AST violations (e.g. replace hardcoded credentials with `process.env.TEST_EMAIL || ''` / "
+            "`process.env.TEST_PASSWORD || ''`, or disambiguate naked/raw locators with semantic Playwright locators) while keeping all user actions and assertions intact.\n"
+        )
+    elif trigger == "ablation_survived":
         task_instruction = (
             "One or more user actions SURVIVED per-action ablation (neutralizing the action still let the test pass green).\n"
             "Your job: strengthen the assertions in the `.spec.ts` so every surviving user action is genuinely verified "
@@ -282,12 +294,13 @@ def run_v4_verify_and_repair_loop(
     reset_state_cmd: str | None,
     env_values: dict[str, str] | None,
     trace_payload: dict[str, Any] | None = None,
+    initial_ast_report: dict[str, Any] | None = None,
     max_repair_rounds: int = 2,
     repair_llm_callable: Callable[[str], str] | None = None,
     playwright_runner: Callable[[Path], dict[str, Any]] | None = None,
     ablation_runner: Callable[[Path], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run Live Playwright + Per-Action Ablation with bounded self-correction and Honesty Classifier."""
+    """Run AST Repair (if needed) + Live Playwright + Per-Action Ablation with bounded self-correction."""
     pw_run = playwright_runner or (
         lambda p: _run_playwright_spec(
             p, out_dir=out_dir, origin_url=origin_url, use_auth=use_auth, env_values=env_values
@@ -307,6 +320,79 @@ def run_v4_verify_and_repair_loop(
 
     repair_history: list[dict[str, Any]] = []
     trace_summary = _summarize_trace_for_repair(trace_payload)
+    rounds_used = 0
+    final_ast_report = initial_ast_report
+
+    # Phase 0: Route initial AST gate errors into the bounded Self-Correction Brain instead of hard-aborting
+    if initial_ast_report is not None and not initial_ast_report.get("passed"):
+        if max_repair_rounds <= 0:
+            return {
+                "exit_code": 2,
+                "verdict": "FAILED_AST",
+                "final_ast": final_ast_report,
+                "initial_playwright": None,
+                "final_playwright": None,
+                "initial_ablation": None,
+                "final_ablation": None,
+                "repair_rounds_used": 0,
+                "repair_history": repair_history,
+            }
+        rounds_used += 1
+        orig_bytes = spec_path.read_bytes()
+        orig_code = orig_bytes.decode("utf-8")
+        err_ctx = "Initial AST Gate violations:\n" + json.dumps(
+            initial_ast_report.get("violations") or [], indent=2, ensure_ascii=False
+        )
+        try:
+            diagnosis, cand_code = _request_spec_repair(
+                trigger="ast_fail",
+                current_spec=orig_code,
+                error_context=err_ctx,
+                trace_summary=trace_summary,
+                llm_callable=repair_llm_callable,
+            )
+            ok_guard, guard_errs, ast_after = validate_repaired_spec_guardrails(
+                orig_code, cand_code, spec_path, trigger="ast_fail", env_values=env_values
+            )
+        except Exception as llm_exc:
+            diagnosis, ok_guard, guard_errs, ast_after = f"Repair LLM error: {llm_exc}", False, [str(llm_exc)], initial_ast_report
+            cand_code = ""
+
+        if not ok_guard:
+            repair_history.append(
+                {
+                    "round": rounds_used,
+                    "trigger": "ast_fail",
+                    "classification": "TEST_BUG",
+                    "diagnosis": diagnosis,
+                    "accepted": False,
+                    "guardrail_errors": guard_errs,
+                }
+            )
+            return {
+                "exit_code": 2,
+                "verdict": "FAILED_AST",
+                "final_ast": ast_after,
+                "initial_playwright": None,
+                "final_playwright": None,
+                "initial_ablation": None,
+                "final_ablation": None,
+                "repair_rounds_used": rounds_used,
+                "repair_history": repair_history,
+            }
+
+        spec_path.write_text(cand_code, encoding="utf-8")
+        final_ast_report = ast_after
+        repair_history.append(
+            {
+                "round": rounds_used,
+                "trigger": "ast_fail",
+                "classification": "TEST_BUG",
+                "diagnosis": diagnosis,
+                "accepted": True,
+                "ast_passed_after": True,
+            }
+        )
 
     def _run_reset() -> None:
         if reset_state_cmd:
@@ -316,7 +402,6 @@ def run_v4_verify_and_repair_loop(
     initial_pw = dict(pw_res)
     initial_ab: dict[str, Any] | None = None
     ab_res: dict[str, Any] | None = None
-    rounds_used = 0
 
     while True:
         # Phase A: Handle Live Playwright failure

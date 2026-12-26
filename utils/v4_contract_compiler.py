@@ -993,7 +993,7 @@ async def run_v4_pipeline(
     summary["ast"] = ast_report
     summary["contract_audit"] = audit
 
-    if not ast_report["passed"] or not audit["passed"]:
+    if not audit["passed"] or (not ast_report["passed"] and (max_repair_rounds <= 0 or emit_style == "pom")):
         (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         return 2, summary
 
@@ -1015,8 +1015,11 @@ async def run_v4_pipeline(
         reset_state_cmd=eff_reset,
         env_values=env_values,
         trace_payload=trace_payload,
+        initial_ast_report=ast_report,
         max_repair_rounds=max(0, int(max_repair_rounds)),
     )
+    if loop_res.get("final_ast") is not None:
+        summary["ast"] = loop_res["final_ast"]
     summary["initial_playwright"] = loop_res["initial_playwright"]
     summary["baseline_replay"] = loop_res["final_playwright"]
     summary["initial_ablation"] = loop_res["initial_ablation"]

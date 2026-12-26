@@ -361,6 +361,16 @@ def _resolve_input_value(
         }
         return observed, raw_value, None, var_key
 
+    # Auto-bind env-backed login credentials (TEST_EMAIL / TEST_USERNAME / TEST_PASSWORD) if LLM emitted the literal
+    raw_stripped = raw_value.strip()
+    if raw_stripped:
+        for env_key in ("TEST_PASSWORD", "TEST_INVALID_PASSWORD", "TEST_EMAIL", "TEST_USERNAME"):
+            env_val = env_values.get(env_key)
+            if env_val is None:
+                env_val = os.environ.get(env_key)
+            if env_val and raw_stripped == env_val.strip():
+                return env_val, f"${{ENV:{env_key}}}", env_key, None
+
     return raw_value, raw_value, None, None
 
 

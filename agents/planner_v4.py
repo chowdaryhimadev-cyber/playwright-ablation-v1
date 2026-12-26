@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Callable
@@ -149,14 +150,21 @@ def _sanitize_planned_payload(
         sg["id"] = str(sg.get("id") or f"SG-{idx}").strip()
         sg["order"] = int(sg.get("order") or idx)
         sg_inputs = dict(sg.get("inputs") or {})
+        env_email = (os.getenv("TEST_EMAIL") or "").strip()
+        env_user = (os.getenv("TEST_USERNAME") or "").strip()
         for k, v in list(sg_inputs.items()):
+            v_str = str(v or "").strip()
             if _SECRET_KEY_RE.search(str(k)):
-                v_str = str(v or "").strip()
                 if not _ENV_PLACEHOLDER_RE.match(v_str):
                     if "invalid" in str(k).lower() or "wrong" in str(k).lower():
                         sg_inputs[k] = "${ENV:TEST_INVALID_PASSWORD}"
                     else:
                         sg_inputs[k] = "${ENV:TEST_PASSWORD}"
+            elif not _ENV_PLACEHOLDER_RE.match(v_str) and v_str:
+                if env_email and v_str == env_email:
+                    sg_inputs[k] = "${ENV:TEST_EMAIL}"
+                elif env_user and v_str == env_user:
+                    sg_inputs[k] = "${ENV:TEST_USERNAME}"
         sg["inputs"] = {str(k): str(v) for k, v in sg_inputs.items()}
         estimated_inputs = len(sg["inputs"])
         raw_max_actions = int(sg.get("max_actions") or 6)

@@ -20,15 +20,18 @@ def resolve_standalone_gate_cli() -> Optional[Path]:
     if env_override:
         p = Path(env_override)
         if p.exists():
-            return p
+            log.info("standalone_ablation_gate_cli_resolved", path=str(p.resolve()))
+            return p.resolve()
     candidates = [
-        REPO_ROOT.parent / "playwright-ablation-gate" / "dist" / "cli.js",
-        REPO_ROOT.parent.parent / "playwright-ablation-gate" / "dist" / "cli.js",
         Path(r"D:\Downloads\playwright-ablation-gate\dist\cli.js"),
+        REPO_ROOT.parent.parent / "playwright-ablation-gate" / "dist" / "cli.js",
+        REPO_ROOT.parent / "playwright-ablation-gate" / "dist" / "cli.js",
     ]
     for cand in candidates:
         if cand.exists():
-            return cand
+            resolved = cand.resolve()
+            log.info("standalone_ablation_gate_cli_resolved", path=str(resolved))
+            return resolved
     return None
 
 
