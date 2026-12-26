@@ -42,7 +42,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
 _BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
-_QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title)="(.*)"$')
+_QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text)="(.*)"$')
 
 
 def _sanitize_module_name(raw: str) -> str:
@@ -144,6 +144,7 @@ def _locator_ir_from_spec(
             "label": MatchMode.LABEL_EXACT,
             "placeholder": MatchMode.PLACEHOLDER_EXACT,
             "title": MatchMode.TITLE_EXACT,
+            "text": MatchMode.TEXT_EXACT,
         }
         return LocatorChainIR(
             property_name=prop_name,

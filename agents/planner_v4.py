@@ -24,6 +24,9 @@ _SECRET_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SYNTHETIC_SNAKE_SIGNAL_RE = re.compile(r"^[a-z0-9]+_[a-z0-9_]+$")
+_SYNTHETIC_COLON_CODE_RE = re.compile(r"^[a-z0-9_-]+:\d+$", re.IGNORECASE)
+
 _PLANNER_PROMPT_TEMPLATE = """You are a senior QA test architect decomposing a user workflow ONCE upfront into a strict JSON `TestContract`.
 Return ONLY valid JSON (no markdown fences, no commentary) matching this exact schema:
 {{
@@ -62,7 +65,9 @@ STRICT RULES:
 4. NEVER put raw plaintext passwords/tokens/secrets in `inputs`. Map any valid password to "${{ENV:TEST_PASSWORD}}" and any deliberately invalid password to "${{ENV:TEST_INVALID_PASSWORD}}" (or another `${{ENV:...}}` placeholder).
 5. When the workflow creates a new uniquely named entity (project/repo/item/account) that must survive repeat runs without collision, include "{{{{unique_slug}}}}" inside that input value (e.g., "item-{{{{unique_slug}}}}").
 6. Keep each SubGoal focused so it completes in <= 5 UI actions. If the goal requires reloading to verify persistence, emit a dedicated "reload_verify" SubGoal with an "entity_persisted" Postcondition.
-7. EPISTEMIC HONESTY: NEVER fabricate unseen URL paths (e.g., "/dashboard", "/home", "/projects") or unseen API endpoint paths in `expected_signals` unless that exact path literally appears in `raw_goal`. When the user asks for a login/navigation transition without naming an exact URL path, emit `kind="url_matches"` with `expected_signals=[]` so the runtime binds the actual observed destination URL live.
+7. EPISTEMIC HONESTY (ALL POSTCONDITIONS): NEVER fabricate unseen URL paths (e.g., "/dashboard", "/home", "/projects"), unseen API endpoint paths, synthetic snake_case identifiers (e.g., "login_error_visible", "email_field_filled", "dashboard_heading_visible"), colon-codes (e.g., "cart-badge:1"), or unseen exact UI text quotes in `expected_signals` unless that exact string literally appears in `raw_goal`. Use short plain semantic words or `[]` so the runtime binds the actual observed DOM/URL evidence live.
+8. INITIAL URL ALREADY LOADED: The browser ALREADY navigates to `start_url` before `SG-1` begins. Do NOT emit a redundant `SG-1` solely to navigate to `start_url` unless the user explicitly asks to visit a different URL.
+9. COHESIVE SUB-GOALS: Group cohesive form interactions (fill inputs + click submit) into ONE `SubGoal` whose postcondition verifies the real observable outcome (error banner, route change, created item, status change), rather than splitting "fill fields" and "click submit" into separate sub-goals.
 """
 
 
@@ -162,18 +167,22 @@ def _sanitize_planned_payload(
             pc = dict(raw_pc)
             pc["id"] = str(pc.get("id") or f"PC-{pc_counter}").strip()
             pc["immutable"] = True
-            if pc.get("kind") == "url_matches" and isinstance(pc.get("expected_signals"), list):
+            if isinstance(pc.get("expected_signals"), list):
                 raw_goal_lower = raw_goal.lower()
                 kept_signals: list[str] = []
                 for sig in pc["expected_signals"]:
                     s = str(sig or "").strip()
                     if not s:
                         continue
-                    if s.startswith(("/", "http://", "https://")):
+                    if pc.get("kind") == "url_matches" and s.startswith(("/", "http://", "https://")):
                         if s.lower() in raw_goal_lower:
                             kept_signals.append(s)
-                    else:
-                        kept_signals.append(s)
+                        continue
+                    if (_SYNTHETIC_SNAKE_SIGNAL_RE.match(s) or _SYNTHETIC_COLON_CODE_RE.match(s)) and (
+                        s.lower() not in raw_goal_lower
+                    ):
+                        continue
+                    kept_signals.append(s)
                 pc["expected_signals"] = kept_signals
             pc_counter += 1
             norm_pcs.append(pc)

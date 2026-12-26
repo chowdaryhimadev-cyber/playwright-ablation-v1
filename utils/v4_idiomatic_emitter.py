@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
 _BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
-_QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title)="(.*)"$')
+_QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text)="(.*)"$')
 
 
 def _sanitize_module_name(raw: str) -> str:
@@ -66,6 +66,8 @@ def _ts_locator_expr(locator_spec: str) -> str:
             return f"page.getByPlaceholder({_ts_str(val)}, {{ exact: true }})"
         if kind == "title":
             return f"page.getByTitle({_ts_str(val)}, {{ exact: true }})"
+        if kind == "text":
+            return f"page.getByText({_ts_str(val)}, {{ exact: true }})"
 
     if spec.startswith("css="):
         css_sel = spec[4:].strip()
@@ -188,6 +190,11 @@ def _build_dom_assertion_spec(
 
     obs_text = str(ev.get("observed_text") or "").strip()
     if obs_text:
+        if ev.get("name_source") == "aria":
+            return (
+                ("toHaveAccessibleName", loc_expr, obs_text),
+                f"await expect({loc_expr}).toHaveAccessibleName({_ts_str(obs_text)});",
+            )
         return ("toContainText", loc_expr, obs_text), f"await expect({loc_expr}).toContainText({_ts_str(obs_text)});"
 
     return ("toBeVisible", loc_expr, ""), f"await expect({loc_expr}).toBeVisible();"

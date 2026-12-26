@@ -32,7 +32,7 @@ from schemas.execution_plan import SubGoal, TestContract
 _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
 _BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
-_QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title)="(.*)"$')
+_QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text)="(.*)"$')
 
 
 class CachedStepEntry(BaseModel):
@@ -162,6 +162,8 @@ def _locator_from_cached_spec(page: Any, locator_spec: str) -> Any:
             return page.get_by_placeholder(val, exact=True)
         if kind == "title":
             return page.get_by_title(val, exact=True)
+        if kind == "text":
+            return page.get_by_text(val, exact=True)
     if spec.startswith("css="):
         return page.locator(spec[4:].strip())
     raise ValueError(f"Unsupported cached locator_spec: {locator_spec!r}")

@@ -477,3 +477,133 @@ async def test_v4_flight_recorder_writes_trace_on_failure_and_redacts_secrets(tm
         app.close()
 
 
+# ======================================================================
+# 6. v4.1 Universal Fixes: Text Landmarks, Initial-Load url_matches, Snake-Case Sanitization
+# ======================================================================
+
+
+@pytest.mark.asyncio
+async def test_v4_xray_captures_non_heading_titles_and_flash_banners_with_semantic_locators():
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot, resolve_xray_locator
+
+    html = """<!DOCTYPE html>
+    <html>
+    <head><title>Non-Heading Content Fixture</title></head>
+    <body style="padding:24px;font-family:sans-serif;">
+      <header>
+        <span class="title" data-test="page-title">Order Information</span>
+      </header>
+      <main>
+        <div class="flash-error">Invalid password provided</div>
+        <button>Continue</button>
+      </main>
+    </body>
+    </html>"""
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        snap = await capture_xray_snapshot(page)
+        by_name = {el.name: el for el in snap.elements}
+
+        assert "Order Information" in by_name
+        title_el = by_name["Order Information"]
+        assert title_el.role == "text"
+        assert not title_el.states.get("editable")
+        _, title_spec = await resolve_xray_locator(page, title_el)
+        assert title_spec == 'css=[data-test="page-title"]'
+
+        assert "Invalid password provided" in by_name
+        flash_el = by_name["Invalid password provided"]
+        assert flash_el.role == "text"
+        _, flash_spec = await resolve_xray_locator(page, flash_el)
+        assert flash_spec == 'text="Invalid password provided"'
+
+
+@pytest.mark.asyncio
+async def test_v4_initial_load_navigate_url_matches_and_synthetic_signal_sanitization():
+    from agents.explorer_v2.tao_runner import _bind_postcondition_evidence
+    from agents.explorer_v2.xray_observer import XRayElement, XRaySnapshot
+    from agents.planner_v4 import plan_contract_from_goal
+    from schemas.execution_plan import Postcondition
+
+    # 1. Synthetic snake_case and colon-code signals stripped by _sanitize_planned_payload
+    synthetic_plan = {
+        "contract_id": "CT-SYNTH-01",
+        "title": "Sanitize synthetic signals",
+        "start_url": "http://127.0.0.1:8000/",
+        "raw_goal": "Log in with invalid password and confirm error banner appears.",
+        "subgoals": [
+            {
+                "id": "SG-1",
+                "order": 1,
+                "kind": "act",
+                "intent": "Submit invalid login",
+                "inputs": {"password": "${ENV:TEST_INVALID_PASSWORD}"},
+                "postconditions": [
+                    {
+                        "id": "PC-1",
+                        "kind": "error_displayed",
+                        "description": "Error banner appears",
+                        "expected_signals": ["login_error_visible", "cart-badge:1", "invalid"],
+                        "required": True,
+                        "immutable": True,
+                    }
+                ],
+            }
+        ],
+    }
+    planned = plan_contract_from_goal(
+        synthetic_plan["raw_goal"],
+        synthetic_plan["start_url"],
+        llm_callable=lambda _p: json.dumps(synthetic_plan),
+    )
+    assert planned.subgoals[0].postconditions[0].expected_signals == ["invalid"]
+
+    # 2. SG-1 (kind="navigate", steps_recorded=0) succeeds when start_url auto-redirected to /_/#/login
+    pc_nav = Postcondition(id="PC-1", kind="url_matches", description="On login page", expected_signals=[])
+    snap_login = XRaySnapshot(
+        url="http://127.0.0.1:8090/_/#/login",
+        title="Login",
+        viewport=(1280, 720),
+        elements=[
+            XRayElement(
+                node_id="x1",
+                role="button",
+                name="Login",
+                tag="button",
+                zone="main",
+                bbox=(10, 10, 80, 30),
+            )
+        ],
+    )
+    ev_nav = await _bind_postcondition_evidence(
+        None,
+        pc_nav,
+        snap_login,
+        [],
+        [],
+        {},
+        subgoal_start_url="http://127.0.0.1:8090/_/#/login",
+        subgoal_kind="navigate",
+        steps_recorded=0,
+        initial_requested_url="http://127.0.0.1:8090/_/",
+    )
+    assert ev_nav is not None
+    assert ev_nav["url"] == "http://127.0.0.1:8090/_/#/login"
+
+    # 3. An auth sub-goal that stays stuck on /_/#/login MUST still fail closed!
+    ev_stuck_auth = await _bind_postcondition_evidence(
+        None,
+        pc_nav,
+        snap_login,
+        [],
+        [],
+        {},
+        subgoal_start_url="http://127.0.0.1:8090/_/#/login",
+        subgoal_kind="auth",
+        steps_recorded=3,
+        initial_requested_url="http://127.0.0.1:8090/_/",
+    )
+    assert ev_stuck_auth is None
+
+
+

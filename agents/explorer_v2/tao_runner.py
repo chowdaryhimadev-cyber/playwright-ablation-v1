@@ -43,6 +43,7 @@ TAOActionType = Literal[
 _ENV_TOKEN_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
 _UNIQUE_SLUG_TOKEN = "{{unique_slug}}"
 _EDITABLE_ROLES: frozenset[str] = frozenset({"textbox", "searchbox", "spinbutton", "combobox"})
+_CONTENT_EVIDENCE_ROLES: frozenset[str] = frozenset({"text", "heading", "alert", "status"})
 
 
 class TAOAction(BaseModel):
@@ -304,6 +305,10 @@ async def _bind_postcondition_evidence(
     runtime_vars: dict[str, dict[str, Any]],
     *,
     subgoal_start_url: str = "",
+    subgoal_kind: str = "act",
+    steps_recorded: int = 0,
+    initial_requested_url: str = "",
+    subgoal_added_keys: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """Verify and bind live DOM/URL/network evidence for a single Postcondition."""
     by_id: dict[str, XRayElement] = {el.node_id: el for el in snapshot.elements}
@@ -327,6 +332,10 @@ async def _bind_postcondition_evidence(
                     ok = True
                     break
             if not ok:
+                return None
+        elif subgoal_kind == "navigate" and steps_recorded == 0:
+            # Initial-load navigate subgoal: already navigated to start_url (possibly auto-redirected).
+            if not snapshot.url or (snapshot.url == initial_requested_url and len(snapshot.elements) == 0):
                 return None
         elif subgoal_start_url:
             start_parts = urlsplit(subgoal_start_url)
@@ -388,22 +397,46 @@ async def _bind_postcondition_evidence(
         return ev
 
     # DOM-backed postconditions: text_visible, error_displayed, entity_persisted, element_state, dialog_handled
+    cited_ids = set(evidence_node_ids)
+    added_keys = subgoal_added_keys or set()
     cited_elements = [by_id[nid] for nid in evidence_node_ids if nid in by_id]
-    candidate_pool = cited_elements + [el for el in snapshot.elements if el.node_id not in set(evidence_node_ids)]
+    diff_added_elements = [
+        el for el in snapshot.elements if el.stable_key in added_keys and el.node_id not in cited_ids
+    ]
+    seen_ids = cited_ids | {el.node_id for el in diff_added_elements}
+    candidate_pool = cited_elements + diff_added_elements + [el for el in snapshot.elements if el.node_id not in seen_ids]
 
     best_el: XRayElement | None = None
     best_score = -1
     for idx, el in enumerate(candidate_pool):
-        score = _match_signal_score(el.name, pc.expected_signals, runtime_vars)
+        if not (el.name or "").strip():
+            continue
+        is_cited = el.node_id in cited_ids
+        is_diff_added = el.stable_key in added_keys
+        is_content = el.role in _CONTENT_EVIDENCE_ROLES
+
+        # Reject bare non-content action controls (e.g. generic buttons/links) for error/text assertions
+        # unless their label explicitly matches expected_signals.
+        sig_score = _match_signal_score(el.name, pc.expected_signals, runtime_vars)
+        if pc.kind in ("error_displayed", "text_visible") and not is_content and sig_score == 0:
+            continue
+
+        score = sig_score
         if pc.kind == "error_displayed" and el.role in ("alert", "status"):
-            score += 3
-        if idx < len(cited_elements):
+            score += 4
+        elif is_content:
+            score += 2
+        if is_cited:
             score += 1
-        if pc.expected_signals and score <= (1 if idx < len(cited_elements) else 0):
-            # Require at least one signal match when expected_signals are specified,
-            # unless the element is an explicit alert for error_displayed.
-            if not (pc.kind == "error_displayed" and el.role == "alert"):
+        if is_diff_added:
+            score += 1
+
+        if pc.expected_signals and sig_score == 0:
+            # Allow semantic content fallback when signals are unseen/non-matching ONLY on cited or newly
+            # appeared content nodes (alert/status/heading/text), never on unrelated bare buttons.
+            if not (is_content and (is_cited or is_diff_added or (pc.kind == "error_displayed" and el.role == "alert"))):
                 continue
+
         if score > best_score:
             best_score = score
             best_el = el
@@ -653,11 +686,14 @@ class TAORunner:
                 subgoal_start_url = page.url
                 actions_taken_in_sg: list[str] = []
                 subgoal_responses: list[NetworkResponseEvent] = []
+                subgoal_added_keys: set[str] = set()
                 zero_delta_counts: dict[tuple[str, str], int] = {}
                 blocked_zero_delta_sigs: set[tuple[str, str]] = set()
                 last_diff: XRayDiff | None = None
                 last_telemetry: StepTelemetry | None = None
                 recoverable_feedback = ""
+                consecutive_same_done = 0
+                last_done_sig: str | None = None
                 executed_count = 0
                 turn_guard = 0
                 max_turns = sg.max_actions + 4
@@ -760,6 +796,7 @@ class TAORunner:
 
                     if decision.action == "subgoal_done":
                         missing_required: list[str] = []
+                        missing_details: list[str] = []
                         for pc in sg.postconditions:
                             ev = await _bind_postcondition_evidence(
                                 page,
@@ -769,11 +806,18 @@ class TAORunner:
                                 subgoal_responses,
                                 runtime_vars,
                                 subgoal_start_url=subgoal_start_url,
+                                subgoal_kind=sg.kind,
+                                steps_recorded=executed_count,
+                                initial_requested_url=working.start_url,
+                                subgoal_added_keys=subgoal_added_keys,
                             )
                             if ev is not None:
                                 pc.verified_evidence = ev
                             elif pc.required:
                                 missing_required.append(pc.id)
+                                missing_details.append(
+                                    f"{pc.id} ({pc.kind}: {pc.description}; signals={pc.expected_signals})"
+                                )
 
                         if not missing_required:
                             _append_turn(
@@ -799,7 +843,28 @@ class TAORunner:
                             )
                             break
 
-                        msg = f"Cannot finish {sg.id}: required postconditions lack live evidence: {missing_required}"
+                        done_sig = f"{before.url}|{sorted(decision.evidence_node_ids)}|{missing_required}"
+                        if done_sig == last_done_sig:
+                            consecutive_same_done += 1
+                        else:
+                            consecutive_same_done = 1
+                            last_done_sig = done_sig
+
+                        cand_nodes = [
+                            f'{el.node_id} [{el.role}] "{el.name}"'
+                            for el in before.elements
+                            if el.role in _CONTENT_EVIDENCE_ROLES and (el.name or "").strip()
+                        ][:6]
+                        msg = (
+                            f"Cannot finish {sg.id}: required postconditions lack live evidence: {missing_required}. "
+                            f"Details: {'; '.join(missing_details)}. "
+                            f"Visible content candidates: {cand_nodes}."
+                        )
+                        if consecutive_same_done >= 2:
+                            msg += (
+                                " WARNING: You repeated the exact same failing subgoal_done twice; "
+                                "cite one of the visible content node_ids above or perform a corrective action."
+                            )
                         _append_turn(
                             sg_obj=sg,
                             t_idx=turn_guard,
@@ -1073,6 +1138,15 @@ class TAORunner:
                     step_tel = tracker.drain_step_telemetry()
                     subgoal_responses.extend(step_tel.responses)
                     diff = compute_xray_diff(before, after, step_tel)
+                    for added_el in diff.added:
+                        subgoal_added_keys.add(added_el.stable_key)
+                    for ch_mut in diff.changed:
+                        for a_el in after.elements:
+                            if a_el.node_id == ch_mut.node_id:
+                                subgoal_added_keys.add(a_el.stable_key)
+                                break
+                    consecutive_same_done = 0
+                    last_done_sig = None
                     last_diff = diff
                     last_telemetry = step_tel
                     executed_count += 1

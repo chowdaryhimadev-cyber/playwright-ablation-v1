@@ -151,8 +151,12 @@ _XRAY_CAPTURE_JS = r"""
     '[role="button"]', '[role="link"]', '[role="textbox"]', '[role="combobox"]',
     '[role="menuitem"]', '[role="tab"]', '[role="checkbox"]', '[role="radio"]',
     '[role="switch"]', '[role="alert"]', '[role="status"]', '[aria-live]',
-    'h1', 'h2', 'h3'
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', '[role="heading"]'
   ].join(', ');
+
+  const CONTENT_TEXT_SELECTOR = 'div, span, p, li, strong, small, label';
+  const INTERACTIVE_ANCESTOR_SELECTOR = 'a, button, input, select, textarea, [role="button"], [role="link"], [role="menuitem"], [role="tab"]';
+  const CONTENT_CLASS_TOKEN_RE = /(?:^|[^a-z0-9])(?:status|title|banner|message|msg|error|err|alert|badge|heading|toast|flash|confirm|notice|feedback|success|warning)(?:[^a-z0-9]|$)/i;
 
   const ICON_PREFIX_RE = /^(?:icons?|lucide|fa[srblt]?|bi|mdi|ri|ti|ph|octicons?|heroicons?|glyphicons?)[-_](.+)$/i;
   const ICON_NOISE_TOKENS = new Set([
@@ -255,7 +259,7 @@ _XRAY_CAPTURE_JS = r"""
     if (tag === 'select') {
       return (el.multiple || (el.size && el.size > 1)) ? 'listbox' : 'combobox';
     }
-    if (tag === 'h1' || tag === 'h2' || tag === 'h3') return 'heading';
+    if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') return 'heading';
     if (tag === 'input') {
       const t = (el.getAttribute('type') || 'text').toLowerCase();
       if (t === 'button' || t === 'submit' || t === 'reset') return 'button';
@@ -598,6 +602,14 @@ _XRAY_CAPTURE_JS = r"""
         testIdAttr: '',
       };
     }
+    if (role === 'text' && name) {
+      return {
+        locatorHint: `text=${JSON.stringify(name)}`,
+        baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|text:${name}`,
+        testId: '',
+        testIdAttr: '',
+      };
+    }
     if (name && (source === 'aria' || source === 'text' || source === 'svg_title')) {
       return {
         locatorHint: `role=${role}[name=${JSON.stringify(name)}]`,
@@ -623,6 +635,8 @@ _XRAY_CAPTURE_JS = r"""
   }
 
   const candidates = Array.from(document.querySelectorAll(CANDIDATE_SELECTOR));
+  const collectedSet = new Set();
+  const collectedTextKeys = new Set();
   let hiddenCount = 0;
   let occludedCount = 0;
   const rawVisible = [];
@@ -682,6 +696,9 @@ _XRAY_CAPTURE_JS = r"""
     keyCounts.set(baseKey, seen);
     const stableKey = seen === 1 ? baseKey : `${baseKey}#${seen}`;
 
+    collectedSet.add(el);
+    if (name) collectedTextKeys.add(`${zone}|${name.toLowerCase()}`);
+
     rawVisible.push({
       role,
       name,
@@ -698,6 +715,103 @@ _XRAY_CAPTURE_JS = r"""
       test_id_attr: testIdAttr,
       tooltip_attr: nameInfo.tooltipAttr || '',
       tooltip_val: nameInfo.tooltipVal || '',
+    });
+  }
+
+  // Second pass: collect visible hit-tested leaf content/status/title text elements
+  const textCandidates = Array.from(document.querySelectorAll(CONTENT_TEXT_SELECTOR));
+  for (const el of textCandidates) {
+    if (collectedSet.has(el)) continue;
+    if (el.closest(INTERACTIVE_ANCESTOR_SELECTOR)) continue;
+    if (el.querySelector(INTERACTIVE_ANCESTOR_SELECTOR)) continue;
+    if (el.tagName.toLowerCase() === 'label' && (el.htmlFor || el.querySelector('input, select, textarea'))) {
+      continue;
+    }
+    if (isHiddenInAncestry(el)) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+
+    const visText = visibleTextExcludingSvg(el);
+    if (visText.length < 2 || visText.length > 160) continue;
+
+    // Leaf check: skip if any direct/nested child element holds the exact same text (avoid parent+child dupes)
+    let hasSameTextChild = false;
+    for (const child of el.children) {
+      if (visibleTextExcludingSvg(child) === visText) {
+        hasSameTextChild = true;
+        break;
+      }
+    }
+    if (hasSameTextChild) continue;
+
+    const hasSemanticAttr = Boolean(
+      el.getAttribute('data-test') ||
+      el.getAttribute('data-testid') ||
+      el.getAttribute('data-cy') ||
+      el.getAttribute('data-qa') ||
+      el.getAttribute('role') === 'alert' ||
+      el.getAttribute('role') === 'status' ||
+      el.hasAttribute('aria-live')
+    );
+    const clsAndId = `${typeof el.className === 'string' ? el.className : ''} ${el.id || ''}`;
+    const parentClsAndId = el.parentElement
+      ? `${typeof el.parentElement.className === 'string' ? el.parentElement.className : ''} ${el.parentElement.id || ''}`
+      : '';
+    const hasStatusClassOrId = CONTENT_CLASS_TOKEN_RE.test(clsAndId) || CONTENT_CLASS_TOKEN_RE.test(parentClsAndId);
+    const st = window.getComputedStyle(el);
+    const fontSize = parseFloat(st.fontSize) || 14;
+    const inProminentRegion = Boolean(el.closest('main, header, dialog, [role="dialog"], [role="main"]'));
+    const isProminentLeaf = inProminentRegion && (fontSize >= 16 || (el.children.length === 0 && st.display === 'block'));
+
+    if (!hasSemanticAttr && !hasStatusClassOrId && !isProminentLeaf) continue;
+    if (!passesVisualHitTest(el, rect)) continue;
+
+    const zone = resolveZone(el);
+    const textDedupKey = `${zone}|${visText.toLowerCase()}`;
+    if (collectedTextKeys.has(textDedupKey)) continue;
+    collectedTextKeys.add(textDedupKey);
+
+    const role = (el.getAttribute('role') || '').trim().toLowerCase() === 'alert'
+      ? 'alert'
+      : ((el.getAttribute('role') || '').trim().toLowerCase() === 'status' ? 'status' : 'text');
+    const tag = el.tagName.toLowerCase();
+    const domPath = computeDomPath(el);
+    const cssFallback = computeUniqueCssFallback(el, tag, '', false, '', '', domPath);
+    const { locatorHint, baseKey, testId, testIdAttr } = buildLocatorHintAndBaseKey(
+      el,
+      role,
+      visText,
+      'text',
+      zone,
+      cssFallback,
+      '',
+      ''
+    );
+    const seen = (keyCounts.get(baseKey) || 0) + 1;
+    keyCounts.set(baseKey, seen);
+    const stableKey = seen === 1 ? baseKey : `${baseKey}#${seen}`;
+
+    rawVisible.push({
+      role,
+      name: visText,
+      tag,
+      zone,
+      bbox: [
+        Math.round(rect.left),
+        Math.round(rect.top),
+        Math.round(rect.width),
+        Math.round(rect.height),
+      ],
+      states: {},
+      stable_key: stableKey,
+      locator_hint: locatorHint,
+      dom_path: domPath,
+      name_source: 'text',
+      css_fallback: cssFallback,
+      test_id: testId,
+      test_id_attr: testIdAttr,
+      tooltip_attr: '',
+      tooltip_val: '',
     });
   }
 
@@ -773,7 +887,9 @@ async def resolve_xray_locator(page: Any, element: XRayElement) -> tuple[Any, st
             sel = f'[{element.test_id_attr}="{element.test_id}"]'
             candidates.append((page.locator(sel), f"css={sel}"))
 
-    if element.name_source in _ARIA_ACCESSIBLE_NAME_SOURCES and element.name:
+    if element.role == "text" and element.name:
+        candidates.append((page.get_by_text(element.name, exact=True), f'text="{element.name}"'))
+    elif element.name_source in _ARIA_ACCESSIBLE_NAME_SOURCES and element.name:
         if element.name_source == "label":
             candidates.append((page.get_by_label(element.name, exact=True), f'label="{element.name}"'))
         candidates.append(
