@@ -621,9 +621,37 @@ _XRAY_CAPTURE_JS = r"""
     return '';
   }
 
+  function extractInlineCheckableLabel(el) {
+    if (!isNativeCheckable(el)) return '';
+    let sib = el.nextSibling;
+    while (sib) {
+      if (sib.nodeType === 3) {
+        const t = cleanText(sib.nodeValue);
+        if (t) return t.slice(0, 80);
+      } else if (sib.nodeType === 1) {
+        const stag = sib.tagName.toLowerCase();
+        if (stag === 'input' || stag === 'br' || stag === 'select' || stag === 'textarea' || stag === 'button') break;
+        const t = visibleTextExcludingSvg(sib);
+        if (t) return t.slice(0, 80);
+      }
+      sib = sib.nextSibling;
+    }
+    let prev = el.previousSibling;
+    while (prev) {
+      if (prev.nodeType === 3) {
+        const t = cleanText(prev.nodeValue);
+        if (t) return t.slice(0, 80);
+      } else if (prev.nodeType === 1) {
+        break;
+      }
+      prev = prev.previousSibling;
+    }
+    return cleanText(el.getAttribute('value')).slice(0, 80);
+  }
+
   function extractContainerScope(el) {
     const scopeEl = el.closest(
-      'li, [role="listitem"], tr, [role="row"], article, [role="article"], section[aria-label], [role="region"], dialog[open], [role="dialog"]'
+      'li, [role="listitem"], tr, [role="row"], article, [role="article"], fieldset, [role="group"], section[aria-label], [role="region"], dialog[open], [role="dialog"]'
     );
     if (!scopeEl || scopeEl === el) return { containerRole: '', containerText: '' };
     const tag = scopeEl.tagName.toLowerCase();
@@ -632,6 +660,7 @@ _XRAY_CAPTURE_JS = r"""
     if (tag === 'li' || explicit === 'listitem') containerRole = 'listitem';
     else if (tag === 'tr' || explicit === 'row') containerRole = 'row';
     else if (tag === 'article' || explicit === 'article') containerRole = 'article';
+    else if (tag === 'fieldset' || explicit === 'group') containerRole = 'group';
     else if (tag === 'dialog' || explicit === 'dialog') containerRole = 'dialog';
     else if (tag === 'section' || explicit === 'region') containerRole = 'region';
     if (!containerRole) return { containerRole: '', containerText: '' };
@@ -786,7 +815,15 @@ _XRAY_CAPTURE_JS = r"""
     const { name, source } = nameInfo;
     const states = extractStates(el, role);
     const scopeInfo = extractContainerScope(el);
-    if ((role === 'checkbox' || role === 'radio' || role === 'spinbutton') && !name && scopeInfo.containerText) {
+    if (role === 'checkbox' || role === 'radio') {
+      const lacksAccessibleName = !name || source === 'attr' || source === 'none';
+      const inlineLbl = lacksAccessibleName ? extractInlineCheckableLabel(el) : '';
+      if (inlineLbl) {
+        states.context = inlineLbl;
+      } else if (lacksAccessibleName && scopeInfo.containerText) {
+        states.context = scopeInfo.containerText;
+      }
+    } else if (role === 'spinbutton' && (!name || source === 'attr' || source === 'none') && scopeInfo.containerText) {
       states.context = scopeInfo.containerText;
     }
     const bbox = [
@@ -1158,23 +1195,20 @@ async def resolve_xray_locator(page: Any, element: XRayElement) -> tuple[Any, st
         candidates.append((page.get_by_text(element.name, exact=True), f'text="{element.name}"'))
 
     # Priority 5: Scoped semantic container disambiguation (ZERO raw CSS!)
+    scoped_group_candidates: list[tuple[Any, str]] = []
     if element.container_role and element.container_text:
         c_role = element.container_role
         c_text = element.container_text
         if element.role != "text" and element.name and element.name_source in _ARIA_ACCESSIBLE_NAME_SOURCES:
-            candidates.append(
-                (
-                    page.get_by_role(c_role).filter(has_text=c_text).get_by_role(element.role, name=element.name, exact=True),
-                    f'role={c_role}[filter="{c_text}"]>>role={element.role}[name="{element.name}"]',
-                )
-            )
+            g_loc = page.get_by_role(c_role).filter(has_text=c_text).get_by_role(element.role, name=element.name, exact=True)
+            g_spec = f'role={c_role}[filter="{c_text}"]>>role={element.role}[name="{element.name}"]'
+            candidates.append((g_loc, g_spec))
+            scoped_group_candidates.append((g_loc, g_spec))
         if element.role != "text":
-            candidates.append(
-                (
-                    page.get_by_role(c_role).filter(has_text=c_text).get_by_role(element.role),
-                    f'role={c_role}[filter="{c_text}"]>>role={element.role}',
-                )
-            )
+            g_loc2 = page.get_by_role(c_role).filter(has_text=c_text).get_by_role(element.role)
+            g_spec2 = f'role={c_role}[filter="{c_text}"]>>role={element.role}'
+            candidates.append((g_loc2, g_spec2))
+            scoped_group_candidates.append((g_loc2, g_spec2))
         if element.name:
             candidates.append(
                 (
@@ -1183,17 +1217,43 @@ async def resolve_xray_locator(page: Any, element: XRayElement) -> tuple[Any, st
                 )
             )
 
-    # Priority 6: Last-resort CSS fallback (only if ALL semantic locators Priorities 1-5 failed)
+    # First evaluate all semantic Priorities 1-5 strictly before trying scoped .nth(idx) or CSS fallback
+    for loc, spec in candidates:
+        try:
+            if await loc.count() == 1:
+                return loc, spec
+        except Exception:
+            continue
+
+    # Priority 5b: Scoped semantic container .nth(idx) when multiple identical-role controls share one container
+    if element.css_fallback and scoped_group_candidates:
+        for g_loc, g_spec in scoped_group_candidates:
+            try:
+                cnt = await g_loc.count()
+                if cnt > 1:
+                    matched_idx = await g_loc.evaluate_all(
+                        "(els, sel) => { const t = document.querySelector(sel); return t ? els.indexOf(t) : -1; }",
+                        element.css_fallback,
+                    )
+                    if isinstance(matched_idx, int) and 0 <= matched_idx < cnt:
+                        nth_loc = g_loc.nth(matched_idx)
+                        if await nth_loc.count() == 1:
+                            return nth_loc, f"{g_spec}>>nth={matched_idx}"
+            except Exception:
+                continue
+
+    # Priority 6: Last-resort CSS fallback (only if ALL semantic locators Priorities 1-5b failed)
+    fallback_candidates: list[tuple[Any, str]] = []
     if element.name_source == "tooltip" and element.tooltip_attr and element.tooltip_val and element.tooltip_attr != "title":
         sel = f'{element.tag}[{element.tooltip_attr}="{element.tooltip_val}"]'
-        candidates.append((page.locator(sel), f"css={sel}"))
+        fallback_candidates.append((page.locator(sel), f"css={sel}"))
     if element.test_id and element.test_id_attr and element.test_id_attr != "data-testid":
         sel = f'[{element.test_id_attr}="{element.test_id}"]'
-        candidates.append((page.locator(sel), f"css={sel}"))
+        fallback_candidates.append((page.locator(sel), f"css={sel}"))
     if element.css_fallback:
-        candidates.append((page.locator(element.css_fallback), f"css={element.css_fallback}"))
+        fallback_candidates.append((page.locator(element.css_fallback), f"css={element.css_fallback}"))
 
-    for loc, spec in candidates:
+    for loc, spec in fallback_candidates:
         try:
             if await loc.count() == 1:
                 return loc, spec

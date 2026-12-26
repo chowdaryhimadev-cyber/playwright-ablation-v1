@@ -33,8 +33,8 @@ _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
 _ROLE_FILTER_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]$')
 _BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
-_FILTER_ROLE_NAME_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
-_FILTER_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)$')
+_FILTER_ROLE_NAME_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)\[name="(.*)"\](?:>>nth=(\d+))?$')
+_FILTER_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)(?:>>nth=(\d+))?$')
 _FILTER_TEXT_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>text="(.*)"$')
 _QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text)="(.*)"$')
 
@@ -148,14 +148,16 @@ def _locator_from_cached_spec(page: Any, locator_spec: str) -> Any:
     spec = (locator_spec or "").strip()
     m_frn = _FILTER_ROLE_NAME_SPEC_RE.match(spec)
     if m_frn:
-        return (
+        loc = (
             page.get_by_role(m_frn.group(1))
             .filter(has_text=m_frn.group(2))
             .get_by_role(m_frn.group(3), name=m_frn.group(4), exact=True)
         )
+        return loc.nth(int(m_frn.group(5))) if m_frn.group(5) is not None else loc
     m_fbr = _FILTER_BARE_ROLE_SPEC_RE.match(spec)
     if m_fbr:
-        return page.get_by_role(m_fbr.group(1)).filter(has_text=m_fbr.group(2)).get_by_role(m_fbr.group(3))
+        loc = page.get_by_role(m_fbr.group(1)).filter(has_text=m_fbr.group(2)).get_by_role(m_fbr.group(3))
+        return loc.nth(int(m_fbr.group(4))) if m_fbr.group(4) is not None else loc
     m_ft = _FILTER_TEXT_SPEC_RE.match(spec)
     if m_ft:
         return page.get_by_role(m_ft.group(1)).filter(has_text=m_ft.group(2)).get_by_text(m_ft.group(3), exact=True)

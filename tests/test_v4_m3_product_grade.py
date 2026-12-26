@@ -374,7 +374,7 @@ async def test_v4_epistemic_url_matches_binding_and_planner_sanitization():
         hallucinated_plan["start_url"],
         llm_callable=lambda _p: json.dumps(hallucinated_plan),
     )
-    assert planned.subgoals[0].postconditions[0].expected_signals == ["loaded"]
+    assert planned.subgoals[0].postconditions[0].expected_signals == []
     assert planned.subgoals[0].postconditions[1].expected_signals == ["/checkout"]
 
     # (a) Empty or semantic expected_signals passes when /login redirects to /
@@ -1221,6 +1221,325 @@ async def test_v4_spinbutton_quantity_binds_to_have_value_not_price_cell():
         _, stmt = _build_dom_assertion_spec(pc_qty, {})
         assert '.toHaveValue("1")' in stmt
         assert "$14.15" not in stmt
+
+
+@pytest.mark.asyncio
+async def test_v4_same_url_drawer_satisfies_open_view_without_route_change():
+    from agents.planner_v4 import _sanitize_planned_payload
+    from schemas.execution_plan import Postcondition, SubGoal, TestContract
+
+    # 1. Verify _sanitize_planned_payload strips guessed non-URL keywords from url_matches
+    raw_payload = {
+        "contract_id": "CT-DRAWER-01",
+        "title": "Open drawer",
+        "subgoals": [
+            {
+                "id": "SG-1",
+                "order": 1,
+                "kind": "navigate",
+                "intent": "Open the basket drawer",
+                "inputs": {},
+                "postconditions": [
+                    {
+                        "id": "PC-1",
+                        "kind": "url_matches",
+                        "description": "Basket view is open",
+                        "expected_signals": ["cart", "/guessed-route"],
+                        "required": True,
+                        "immutable": True,
+                    }
+                ],
+                "max_actions": 6,
+            }
+        ],
+    }
+    sanitized = _sanitize_planned_payload(
+        raw_payload,
+        raw_goal="Open the basket and proceed to checkout.",
+        start_url="http://127.0.0.1:8000/",
+        auth_profile=None,
+        reset_state_cmd=None,
+    )
+    assert sanitized["subgoals"][0]["postconditions"][0]["expected_signals"] == []
+
+    # 2. Local SPA where clicking "Basket" opens a same-URL drawer revealing heading + checkout button
+    html = """<!DOCTYPE html>
+    <html><head><title>Drawer SPA</title></head>
+    <body style="padding:24px;">
+      <header>
+        <button id="open-drawer" type="button" onclick="document.getElementById('drawer').style.display='block'">Basket</button>
+      </header>
+      <main>
+        <div id="drawer" style="display:none;">
+          <h2>Selected Items</h2>
+          <div>Item Alpha</div>
+          <button type="button">Proceed to Checkout</button>
+        </div>
+      </main>
+    </body></html>"""
+
+    import http.server
+    import threading
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        contract = TestContract(
+            contract_id="CT-DRAWER-SPA",
+            title="Same-URL drawer",
+            start_url=f"http://127.0.0.1:{port}/",
+            raw_goal="Open the basket.",
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="navigate",
+                    intent="Open the basket",
+                    inputs={},
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="url_matches",
+                            description="Basket view opens",
+                            expected_signals=[],
+                            required=True,
+                            immutable=True,
+                        )
+                    ],
+                    max_actions=4,
+                )
+            ],
+        ).validate_contract()
+
+        calls = {"n": 0}
+
+        def _decider(ctx: TAODeciderContext) -> TAOAction:
+            calls["n"] += 1
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            if calls["n"] == 1:
+                return TAOAction(action="click", node_id=by_name["Basket"].node_id)
+            return TAOAction(
+                action="subgoal_done",
+                evidence_node_ids=[by_name["Selected Items"].node_id, by_name["Proceed to Checkout"].node_id],
+                reasoning="Drawer opened",
+            )
+
+        runner = TAORunner(decider=_decider, quiet_ms=100)
+        async with _chromium_page() as page:
+            trace = await runner.run(page, contract)
+
+        assert trace.all_passed is True
+        ev = trace.contract.subgoals[0].postconditions[0].verified_evidence or {}
+        assert ev.get("in_page_drawer_fallback") is True
+        assert ev.get("observed_text") in ("Selected Items", "Proceed to Checkout")
+
+        # 3. Verify an `auth` subgoal stuck on the same URL STILL fails closed even if DOM elements appear
+        auth_contract = TestContract(
+            contract_id="CT-AUTH-STRICT",
+            title="Auth still strict",
+            start_url=f"http://127.0.0.1:{port}/login",
+            raw_goal="Sign in.",
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="auth",
+                    intent="Sign in",
+                    inputs={},
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="url_matches",
+                            description="Navigates away from login",
+                            expected_signals=[],
+                            required=True,
+                            immutable=True,
+                        )
+                    ],
+                    max_actions=2,
+                )
+            ],
+        ).validate_contract()
+
+        auth_calls = {"n": 0}
+
+        def _auth_decider(ctx: TAODeciderContext) -> TAOAction:
+            auth_calls["n"] += 1
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            if auth_calls["n"] == 1:
+                return TAOAction(action="click", node_id=by_name["Basket"].node_id)
+            return TAOAction(action="subgoal_done", evidence_node_ids=[by_name["Selected Items"].node_id], reasoning="Done")
+
+        runner_auth = TAORunner(decider=_auth_decider, quiet_ms=100)
+        async with _chromium_page() as page:
+            auth_trace = await runner_auth.run(page, auth_contract)
+        assert auth_trace.all_passed is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_v4_strict_postcondition_rejects_unrelated_cross_binding():
+    from agents.explorer_v2.tao_runner import _bind_postcondition_evidence
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot
+    from schemas.execution_plan import Postcondition
+
+    html = """<!DOCTYPE html>
+    <html><head><title>Submitted Results</title></head>
+    <body style="padding:24px;">
+      <main>
+        <h1>Submission Summary</h1>
+        <p id="u">alex_qa</p>
+        <p id="c">Routine QA check</p>
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        snap = await capture_xray_snapshot(page)
+        by_name = {el.name: el for el in snap.elements}
+        cited = [by_name["alex_qa"].node_id, by_name["Routine QA check"].node_id]
+
+        claimed: set[str] = set()
+        pc_comment = Postcondition(
+            id="PC-3",
+            kind="text_visible",
+            description="Submitted comment is visible",
+            expected_signals=["Routine QA check"],
+            required=True,
+            immutable=True,
+        )
+        ev_comment = await _bind_postcondition_evidence(
+            page, pc_comment, snap, cited, [], {}, claimed_node_ids=claimed
+        )
+        assert ev_comment is not None
+        assert ev_comment["observed_text"] == "Routine QA check"
+        claimed.add(ev_comment["node_id"])
+
+        pc_missing_radio = Postcondition(
+            id="PC-5",
+            kind="text_visible",
+            description="Option 1 selection is visible",
+            expected_signals=["opt1"],
+            required=True,
+            immutable=True,
+        )
+        ev_missing = await _bind_postcondition_evidence(
+            page, pc_missing_radio, snap, cited, [], {}, claimed_node_ids=claimed
+        )
+        # Must fail closed (None) instead of stealing "Routine QA check"
+        assert ev_missing is None
+
+
+@pytest.mark.asyncio
+async def test_v4_adjacent_text_checkbox_radio_and_scoped_nth_locator():
+    import shutil
+    import subprocess
+    import uuid
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot, format_for_llm, resolve_xray_locator
+    from utils.v4_idiomatic_emitter import _ts_locator_expr
+
+    html = """<!DOCTYPE html>
+    <html><head><title>Table Form Controls</title></head>
+    <body style="padding:24px;">
+      <main>
+        <table>
+          <tbody>
+            <tr>
+              <td>
+                Check Options:<br/>
+                <input type="checkbox" name="chk[]" value="optA" />Option A
+                <input type="checkbox" name="chk[]" value="optB" />Option B
+                <input type="checkbox" name="chk[]" value="optC" />Option C
+              </td>
+            </tr>
+            <tr>
+              <td>
+                Radio Choices:<br/>
+                <input type="radio" name="rad" value="r1" />Choice 1
+                <input type="radio" name="rad" value="r2" />Choice 2
+                <input type="radio" name="rad" value="r3" />Choice 3
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        snap = await capture_xray_snapshot(page)
+        cbs = [el for el in snap.elements if el.role == "checkbox"]
+        rads = [el for el in snap.elements if el.role == "radio"]
+        assert [el.states.get("context") for el in cbs] == ["Option A", "Option B", "Option C"]
+        assert [el.states.get("context") for el in rads] == ["Choice 1", "Choice 2", "Choice 3"]
+
+        rendered = format_for_llm(snap)
+        assert 'context="Option A"' in rendered
+        assert 'context="Choice 1"' in rendered
+
+        cb_loc, cb_spec = await resolve_xray_locator(page, cbs[0])
+        rad_loc, rad_spec = await resolve_xray_locator(page, rads[0])
+        assert await cb_loc.count() == 1
+        assert await rad_loc.count() == 1
+        assert ">>nth=0" in cb_spec
+        assert ">>nth=0" in rad_spec
+        assert not cb_spec.startswith("css=")
+        assert not rad_spec.startswith("css=")
+
+        ts_cb = _ts_locator_expr(cb_spec)
+        ts_rad = _ts_locator_expr(rad_spec)
+        assert '.getByRole("checkbox").nth(0)' in ts_cb
+        assert '.getByRole("radio").nth(0)' in ts_rad
+
+        await cb_loc.click()
+        await rad_loc.click()
+        assert await cb_loc.is_checked() is True
+        assert await rad_loc.is_checked() is True
+
+    # Verify frozen standalone gate AST passes with 0 violations
+    gate_cli = Path(r"D:\Downloads\playwright-ablation-gate\dist\cli.js")
+    if gate_cli.is_file():
+        tmp_dir = REPO_ROOT / "qa-artifacts" / f"_pytest_nth_gate_{uuid.uuid4().hex[:8]}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            spec_file = tmp_dir / "scoped_nth.spec.ts"
+            spec_file.write_text(
+                "import { test, expect } from '@playwright/test';\n"
+                "test('scoped nth semantic locators', async ({ page }) => {\n"
+                "  await page.goto('/');\n"
+                f"  await {ts_cb}.click();\n"
+                f"  await {ts_rad}.click();\n"
+                f"  await expect({ts_cb}).toBeChecked();\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["node", str(gate_cli), str(spec_file), "--ast-only", "--json"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert proc.returncode == 0, f"Gate AST failed:\n{proc.stdout}\n{proc.stderr}"
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 
 

@@ -24,8 +24,8 @@ _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
 _ROLE_FILTER_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]$')
 _BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
-_FILTER_ROLE_NAME_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
-_FILTER_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)$')
+_FILTER_ROLE_NAME_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)\[name="(.*)"\](?:>>nth=(\d+))?$')
+_FILTER_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)(?:>>nth=(\d+))?$')
 _FILTER_TEXT_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>text="(.*)"$')
 _QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text)="(.*)"$')
 
@@ -47,16 +47,18 @@ def _ts_locator_expr(locator_spec: str) -> str:
 
     m_frn = _FILTER_ROLE_NAME_SPEC_RE.match(spec)
     if m_frn:
-        c_role, c_text, role, name = m_frn.group(1), m_frn.group(2), m_frn.group(3), m_frn.group(4)
-        return (
+        c_role, c_text, role, name, nth_s = m_frn.group(1), m_frn.group(2), m_frn.group(3), m_frn.group(4), m_frn.group(5)
+        expr = (
             f"page.getByRole({_ts_str(c_role)}).filter({{ hasText: {_ts_str(c_text)} }})"
             f".getByRole({_ts_str(role)}, {{ name: {_ts_str(name)}, exact: true }})"
         )
+        return f"{expr}.nth({int(nth_s)})" if nth_s is not None else expr
 
     m_fbr = _FILTER_BARE_ROLE_SPEC_RE.match(spec)
     if m_fbr:
-        c_role, c_text, role = m_fbr.group(1), m_fbr.group(2), m_fbr.group(3)
-        return f"page.getByRole({_ts_str(c_role)}).filter({{ hasText: {_ts_str(c_text)} }}).getByRole({_ts_str(role)})"
+        c_role, c_text, role, nth_s = m_fbr.group(1), m_fbr.group(2), m_fbr.group(3), m_fbr.group(4)
+        expr = f"page.getByRole({_ts_str(c_role)}).filter({{ hasText: {_ts_str(c_text)} }}).getByRole({_ts_str(role)})"
+        return f"{expr}.nth({int(nth_s)})" if nth_s is not None else expr
 
     m_ft = _FILTER_TEXT_SPEC_RE.match(spec)
     if m_ft:
@@ -179,7 +181,7 @@ def _build_dom_assertion_spec(
 ) -> tuple[tuple[str, str, str], str]:
     """Return `(dedup_key, ts_expect_statement)` for a non-network postcondition."""
     ev = pc.verified_evidence or {}
-    if pc.kind == "url_matches":
+    if pc.kind == "url_matches" and not ev.get("in_page_drawer_fallback"):
         rx = _build_anchored_url_regex_literal(str(ev.get("url") or "/"), runtime_vars)
         return ("toHaveURL", "page", rx), f"await expect(page).toHaveURL({rx});"
 
@@ -215,6 +217,13 @@ def _build_dom_assertion_spec(
         return ("toContainText", loc_expr, var_nm), f"await expect({loc_expr}).toContainText({var_nm});"
 
     loc_expr = _ts_locator_expr(loc_spec)
+    env_var = str(ev.get("env_var") or "").strip()
+    if env_var:
+        env_expr = f"process.env.{env_var} || ''"
+        if ev.get("assertion_kind") == "value":
+            return ("toHaveValue", loc_expr, env_expr), f"await expect({loc_expr}).toHaveValue({env_expr});"
+        return ("toContainText", loc_expr, env_expr), f"await expect({loc_expr}).toContainText({env_expr});"
+
     if ev.get("assertion_kind") == "value":
         obs_val = str(ev.get("observed_value") or ev.get("observed_text") or "").strip()
         return ("toHaveValue", loc_expr, obs_val), f"await expect({loc_expr}).toHaveValue({_ts_str(obs_val)});"

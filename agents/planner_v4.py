@@ -68,6 +68,8 @@ STRICT RULES:
 7. EPISTEMIC HONESTY (ALL POSTCONDITIONS): NEVER fabricate unseen URL paths (e.g., "/dashboard", "/home", "/projects"), unseen API endpoint paths, synthetic snake_case identifiers (e.g., "login_error_visible", "email_field_filled", "dashboard_heading_visible"), colon-codes (e.g., "cart-badge:1"), or unseen exact UI text quotes in `expected_signals` unless that exact string literally appears in `raw_goal`. Use short plain semantic words or `[]` so the runtime binds the actual observed DOM/URL evidence live.
 8. INITIAL URL ALREADY LOADED: The browser ALREADY navigates to `start_url` before `SG-1` begins. Do NOT emit a redundant `SG-1` solely to navigate to `start_url` unless the user explicitly asks to visit a different URL.
 9. COHESIVE SUB-GOALS: Group cohesive form interactions (fill inputs + click submit) into ONE `SubGoal` whose postcondition verifies the real observable outcome (error banner, route change, created item, status change), rather than splitting "fill fields" and "click submit" into separate sub-goals.
+10. SAME-URL DRAWERS & MODALS: NEVER emit `kind="url_matches"` with guessed keywords (e.g., "cart", "checkout", "profile", "settings") when `raw_goal` only asks to "open X" without naming an explicit URL path (`/` or `http`). Opening a cart, menu, filter panel, or settings view on a modern SPA often renders a same-URL drawer/modal/popover — prefer `kind="element_state"` or `kind="text_visible"` verifying the revealed view/controls.
+11. COMPLETE RESULT VERIFICATION: When `raw_goal` asks to fill multiple specific inputs and confirm the submitted values appear on a results page, include verifiable postconditions for every explicitly requested submitted value (using "${{ENV:...}}" placeholders for any env-backed secret field when echoed).
 """
 
 
@@ -177,8 +179,8 @@ def _sanitize_planned_payload(
                     s = str(sig or "").strip()
                     if not s:
                         continue
-                    if pc.get("kind") == "url_matches" and s.startswith(("/", "http://", "https://")):
-                        if s.lower() in raw_goal_lower:
+                    if pc.get("kind") == "url_matches":
+                        if s.startswith(("/", "http://", "https://")) and s.lower() in raw_goal_lower:
                             kept_signals.append(s)
                         continue
                     if (_SYNTHETIC_SNAKE_SIGNAL_RE.match(s) or _SYNTHETIC_COLON_CODE_RE.match(s)) and (

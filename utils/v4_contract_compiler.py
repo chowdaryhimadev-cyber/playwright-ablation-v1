@@ -43,8 +43,8 @@ _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
 _ROLE_FILTER_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]$')
 _BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
-_FILTER_ROLE_NAME_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
-_FILTER_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)$')
+_FILTER_ROLE_NAME_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)\[name="(.*)"\](?:>>nth=(\d+))?$')
+_FILTER_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)(?:>>nth=(\d+))?$')
 _FILTER_TEXT_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>text="(.*)"$')
 _QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text)="(.*)"$')
 
@@ -104,7 +104,7 @@ def _locator_ir_from_spec(
 
     m_frn = _FILTER_ROLE_NAME_SPEC_RE.match(spec)
     if m_frn:
-        c_role, c_text, role, name = m_frn.group(1), m_frn.group(2), m_frn.group(3), m_frn.group(4)
+        c_role, c_text, role, name, nth_s = m_frn.group(1), m_frn.group(2), m_frn.group(3), m_frn.group(4), m_frn.group(5)
         return LocatorChainIR(
             property_name=prop_name,
             container=ContainerScopeIR(role=c_role, match_mode=MatchMode.NONE, has_text=c_text),
@@ -113,18 +113,20 @@ def _locator_ir_from_spec(
             match_mode=MatchMode.EXACT,
             value=name,
             exact=True,
+            nth_index=int(nth_s) if nth_s is not None else None,
             locator_source="live_captured",
         )
 
     m_fbr = _FILTER_BARE_ROLE_SPEC_RE.match(spec)
     if m_fbr:
-        c_role, c_text, role = m_fbr.group(1), m_fbr.group(2), m_fbr.group(3)
+        c_role, c_text, role, nth_s = m_fbr.group(1), m_fbr.group(2), m_fbr.group(3), m_fbr.group(4)
         return LocatorChainIR(
             property_name=prop_name,
             container=ContainerScopeIR(role=c_role, match_mode=MatchMode.NONE, has_text=c_text),
             role=role,
             observed_role=observed_role or role,
             match_mode=MatchMode.NONE,
+            nth_index=int(nth_s) if nth_s is not None else None,
             locator_source="live_captured",
         )
 
@@ -265,7 +267,7 @@ def _build_assertion_for_postcondition(
         category=CheckpointCategory.WORKFLOW_OUTCOME,
     )
 
-    if pc.kind == "url_matches":
+    if pc.kind == "url_matches" and not ev.get("in_page_drawer_fallback"):
         pattern = _build_anchored_url_regex(str(ev.get("url") or "/"), runtime_vars)
         return AssertionIR(
             obligation_id="O1",

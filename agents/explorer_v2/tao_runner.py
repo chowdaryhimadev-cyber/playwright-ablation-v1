@@ -357,13 +357,45 @@ def _signal_matches_text(text: str, signal: str) -> bool:
     return sig.lower() in text.lower()
 
 
-def _match_signal_score(text: str, signals: list[str], runtime_vars: dict[str, dict[str, Any]]) -> int:
+def _is_concrete_value_signal(sig: str) -> bool:
+    """Return True when a signal represents a concrete value/code rather than a generic English hint."""
+    s = (sig or "").strip()
+    if not s:
+        return False
+    if _ENV_TOKEN_RE.match(s) or _UNIQUE_SLUG_TOKEN in s:
+        return True
+    if any(ch.isdigit() for ch in s):
+        return True
+    if "_" in s or " " in s:
+        return True
+    if any(ch.isupper() for ch in s):
+        return True
+    if len(s) <= 4:
+        return True
+    return False
+
+
+def _match_signal_score(
+    text: str,
+    signals: list[str],
+    runtime_vars: dict[str, dict[str, Any]],
+    env_values: dict[str, str] | None = None,
+) -> int:
     if not text:
         return 0
     low = text.lower()
     score = 0
     for sig in signals:
         expanded = sig
+        m_env = _ENV_TOKEN_RE.match(expanded.strip())
+        if m_env:
+            var_name = m_env.group(1)
+            env_val = (env_values or {}).get(var_name)
+            if env_val is None:
+                env_val = os.environ.get(var_name, "")
+            expanded = env_val
+            if not expanded:
+                continue
         if _UNIQUE_SLUG_TOKEN in expanded and "unique_slug" in runtime_vars:
             expanded = expanded.replace(_UNIQUE_SLUG_TOKEN, str(runtime_vars["unique_slug"]["run_slug"]))
         if _signal_matches_text(text, expanded):
@@ -401,6 +433,8 @@ async def _bind_postcondition_evidence(
     steps_recorded: int = 0,
     initial_requested_url: str = "",
     subgoal_added_keys: set[str] | None = None,
+    claimed_node_ids: set[str] | None = None,
+    env_values: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Verify and bind live DOM/URL/network evidence for a single Postcondition."""
     by_id: dict[str, XRayElement] = {el.node_id: el for el in snapshot.elements}
@@ -437,6 +471,41 @@ async def _bind_postcondition_evidence(
                 start_parts.query,
                 start_parts.fragment,
             ):
+                # Keep strict route-change enforcement for auth sub-goals (failed logins stay on /login).
+                if subgoal_kind == "auth":
+                    return None
+                # Same-URL SPA drawer/modal/popover fallback: if opening a view revealed >= 2 new elements
+                # including an interactive control or heading/dialog, bind the revealed DOM view instead.
+                added_keys = subgoal_added_keys or set()
+                added_els = [el for el in snapshot.elements if el.stable_key in added_keys]
+                prominent_roles = ("dialog", "alertdialog", "heading", "button", "link", "textbox", "combobox")
+                prominent_added = [el for el in added_els if el.role in prominent_roles and (el.name or "").strip()]
+                if len(added_els) >= 2 and prominent_added:
+                    cited_set = set(evidence_node_ids)
+                    prominent_added.sort(
+                        key=lambda e: (
+                            0 if e.node_id in cited_set else 1,
+                            0 if e.role in ("dialog", "alertdialog", "heading") else (1 if e.role == "button" else 2),
+                        )
+                    )
+                    for chosen_el in prominent_added:
+                        try:
+                            _, loc_spec = await resolve_xray_locator(page, chosen_el)
+                            return {
+                                "kind": "element_state",
+                                "node_id": chosen_el.node_id,
+                                "locator_spec": loc_spec,
+                                "role": chosen_el.role,
+                                "name": chosen_el.name,
+                                "zone": chosen_el.zone,
+                                "name_source": chosen_el.name_source,
+                                "observed_text": chosen_el.name,
+                                "states": dict(chosen_el.states),
+                                "url": snapshot.url,
+                                "in_page_drawer_fallback": True,
+                            }
+                        except Exception:
+                            continue
                 return None
         return {
             "kind": "url_matches",
@@ -501,11 +570,14 @@ async def _bind_postcondition_evidence(
     best_el: XRayElement | None = None
     best_score = -1
     best_is_value_match = False
+    claimed = claimed_node_ids or set()
     value_signals = list(pc.expected_signals or [])
     if not value_signals and pc.description:
         # Extract standalone numeric value hints from description if expected_signals is empty
         num_hits = re.findall(r"\b(\d+(?:\.\d+)?)\b", pc.description)
         value_signals.extend(num_hits)
+
+    has_concrete_signal = any(_is_concrete_value_signal(s) for s in (pc.expected_signals or []))
 
     for idx, el in enumerate(candidate_pool):
         curr_val = str(el.states.get("current_value") or "").strip()
@@ -521,14 +593,19 @@ async def _bind_postcondition_evidence(
         is_diff_added = el.stable_key in added_keys
         is_content = el.role in _CONTENT_EVIDENCE_ROLES
 
-        name_sig_score = _match_signal_score(el.name, pc.expected_signals, runtime_vars)
+        name_sig_score = _match_signal_score(el.name, pc.expected_signals, runtime_vars, env_values=env_values)
         val_sig_score = (
-            _match_signal_score(curr_val, value_signals, runtime_vars)
+            _match_signal_score(curr_val, value_signals, runtime_vars, env_values=env_values)
             if (is_value_input and pc.kind in ("element_state", "text_visible", "entity_persisted"))
             else 0
         )
         matched_via_value = is_value_input and val_sig_score > 0 and val_sig_score >= name_sig_score
         sig_score = val_sig_score if matched_via_value else name_sig_score
+
+        # Anti-cross-binding: NEVER reuse a node already claimed by another postcondition unless
+        # this postcondition's signals explicitly match that node's text/value.
+        if el.node_id in claimed and sig_score == 0:
+            continue
 
         # Reject bare non-content action controls (e.g. generic buttons/links) for error/text assertions
         # unless their label or input value explicitly matches expected_signals.
@@ -548,13 +625,11 @@ async def _bind_postcondition_evidence(
             score += 1
 
         if pc.expected_signals and sig_score == 0:
-            # If expected_signals asks for a concrete standalone numeric value, never fall back to an
-            # unrelated cell/text node that doesn't match that numeric signal.
-            has_numeric_signal = any(re.fullmatch(r"\d+(?:\.\d+)?", s.strip()) for s in pc.expected_signals if s)
-            if has_numeric_signal:
+            # Concrete value/code signals (numbers, codes, proper nouns, quoted phrases, env tokens)
+            # must genuinely match — never fall back to an unrelated visible text node.
+            if has_concrete_signal and pc.kind in ("text_visible", "entity_persisted", "element_state"):
                 continue
-            # Allow semantic content fallback when signals are unseen/non-matching ONLY on cited or newly
-            # appeared content nodes (alert/status/heading/text), never on unrelated bare buttons.
+            # Allow semantic content fallback for abstract hints ONLY on unclaimed cited/newly-added nodes.
             if not (
                 (is_content and (is_cited or is_diff_added or (pc.kind == "error_displayed" and el.role == "alert")))
                 or (pc.kind == "element_state" and is_checkable and is_cited)
@@ -581,15 +656,23 @@ async def _bind_postcondition_evidence(
         if obs_slug_val and obs_slug_val.lower() in obs_str.lower():
             matched_rv_name = str(runtime_vars["unique_slug"]["var_name"])
 
+    matched_env_var: str | None = None
+    if obs_str and env_values:
+        for ek, ev_val in env_values.items():
+            if ev_val and len(ev_val) >= 4 and (ev_val == obs_str or ev_val in obs_str):
+                matched_env_var = ek
+                break
+
+    safe_obs_str = f"${{ENV:{matched_env_var}}}" if matched_env_var else obs_str
     ev_out: dict[str, Any] = {
         "kind": pc.kind,
         "node_id": best_el.node_id,
         "locator_spec": loc_spec,
         "role": best_el.role,
-        "name": best_el.name,
+        "name": f"${{ENV:{matched_env_var}}}" if matched_env_var else best_el.name,
         "zone": best_el.zone,
         "name_source": best_el.name_source,
-        "observed_text": obs_str,
+        "observed_text": safe_obs_str,
         "states": dict(best_el.states),
         "url": snapshot.url,
         "test_id": best_el.test_id,
@@ -598,9 +681,11 @@ async def _bind_postcondition_evidence(
         "uses_runtime_var": bool(matched_rv_name),
         "runtime_var_name": matched_rv_name,
     }
+    if matched_env_var:
+        ev_out["env_var"] = matched_env_var
     if best_is_value_match:
         ev_out["assertion_kind"] = "value"
-        ev_out["observed_value"] = obs_str
+        ev_out["observed_value"] = safe_obs_str
     return ev_out
 
 
@@ -939,6 +1024,7 @@ class TAORunner:
                     if decision.action == "subgoal_done":
                         missing_required: list[str] = []
                         missing_details: list[str] = []
+                        claimed_node_ids: set[str] = set()
                         for pc in sg.postconditions:
                             ev = await _bind_postcondition_evidence(
                                 page,
@@ -952,9 +1038,13 @@ class TAORunner:
                                 steps_recorded=executed_count,
                                 initial_requested_url=working.start_url,
                                 subgoal_added_keys=subgoal_added_keys,
+                                claimed_node_ids=claimed_node_ids,
+                                env_values=self._env_values,
                             )
                             if ev is not None:
                                 pc.verified_evidence = ev
+                                if ev.get("node_id"):
+                                    claimed_node_ids.add(str(ev["node_id"]))
                             elif pc.required:
                                 missing_required.append(pc.id)
                                 missing_details.append(
