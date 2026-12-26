@@ -78,6 +78,11 @@ def _ts_locator_expr(locator_spec: str) -> str:
         role, name = m_r.group(1), m_r.group(2)
         return f"page.getByRole({_ts_str(role)}, {{ name: {_ts_str(name)}, exact: true }})"
 
+    m_r_nth = re.match(r'^role=([a-zA-Z0-9_-]+)\[name="((?:[^"\\]|\\.)*)"\]>>nth=(\d+)$', spec)
+    if m_r_nth:
+        role, name, nth_s = m_r_nth.group(1), m_r_nth.group(2), m_r_nth.group(3)
+        return f"page.getByRole({_ts_str(role)}, {{ name: {_ts_str(name)}, exact: true }}).nth({int(nth_s)})"
+
     m_rf = _ROLE_FILTER_SPEC_RE.match(spec)
     if m_rf:
         role, txt = m_rf.group(1), m_rf.group(2)
@@ -135,6 +140,8 @@ def _step_action_expr(step: ExecutedTAOStep) -> str:
         return "page.goBack({ waitUntil: 'domcontentloaded' })"
     if step.action == "press":
         return f"page.keyboard.press({_ts_str(step.key or 'Enter')})"
+    if step.action == "click_xy":
+        return "page.keyboard.press('Escape')"
     if step.action == "navigate":
         return f"page.goto({_ts_str(step.url or '/')}, {{ waitUntil: 'domcontentloaded' }})"
 

@@ -130,6 +130,33 @@ def validate_repaired_spec_guardrails(
     if cand_expects == 0:
         errors.append("Repaired spec has zero expect() assertions.")
 
+    # 3b. Anti-tautology guard on ablation tightening: forbid newly added pre-submit self-echo expect(sameInput).toHaveValue(...)
+    if trigger == "ablation_survived":
+        orig_have_val_lines = {
+            re.sub(r"\s+", " ", ln.strip())
+            for ln in (original_code or "").splitlines()
+            if ".toHaveValue(" in ln
+        }
+        cand_lines = (candidate_code or "").splitlines()
+        for idx_ln, ln in enumerate(cand_lines):
+            norm_ln = re.sub(r"\s+", " ", ln.strip())
+            if ".toHaveValue(" not in norm_ln or norm_ln in orig_have_val_lines:
+                continue
+            m_exp = re.search(r"expect\s*\((.+?)\)\s*\.toHaveValue\s*\(", norm_ln)
+            if not m_exp:
+                continue
+            target_loc = m_exp.group(1).strip()
+            preceding = "\n".join(cand_lines[:idx_ln])
+            following = "\n".join(cand_lines[idx_ln + 1 :])
+            filled_before = f"{target_loc}.fill(" in preceding
+            submitted_after = bool(re.search(r"\.\s*(?:click|press)\s*\(", following))
+            if filled_before and submitted_after:
+                errors.append(
+                    "Anti-cheat guardrail rejected repair: pre-submit self-echo `expect(sameInput).toHaveValue(...)` "
+                    "is forbidden for killing a surviving `.fill()` mutant. Verify a post-action outcome instead."
+                )
+                break
+
     # 4. Single AST Gate verification (waitForTimeout, networkidle, force:true, conditional expect, etc.)
     tmp_path = candidate_path.with_name(f".repair_cand_{candidate_path.name}")
     try:
@@ -238,8 +265,10 @@ def _request_spec_repair(
         task_instruction = (
             "One or more user actions SURVIVED per-action ablation (neutralizing the action still let the test pass green).\n"
             "Your job: strengthen the assertions in the `.spec.ts` so every surviving user action is genuinely verified "
-            "against observable page/DOM/URL/API state from the trace.\n"
+            "against observable POST-ACTION page/DOM/URL/API state from the trace.\n"
             "- NEVER delete user actions to inflate the ablation score.\n"
+            "- NEVER add a pre-submit self-echo `expect(sameInput).toHaveValue(...)` immediately after `.fill(...)` before form submission "
+            "(that only tests Playwright's `.fill()`, not the application). Only assert post-action outcomes (echoed confirmation text, updated DOM state, API status/payload, or validation error).\n"
             "- NEVER hardcode plaintext secrets; if an env-backed field (e.g. process.env.TEST_PASSWORD) is echoed on the results page, "
             "assert with `process.env.TEST_PASSWORD || ''`.\n"
             "- If a field's value is displayed on the page after submission, add an awaited web-first `expect(...)` checking it.\n"

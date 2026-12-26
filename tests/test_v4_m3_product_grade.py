@@ -1932,6 +1932,165 @@ async def test_v521_generic_entity_postcondition_binding_and_402_token_parser():
         srv.server_close()
 
 
+@pytest.mark.asyncio
+async def test_v522_duplicate_aria_buttons_resolve_via_nth_and_separate_headings_from_links():
+    """Verify duplicate same-name ARIA buttons resolve cleanly via `.nth(idx)` (and emit valid TS),
+    and `format_for_llm` separates INTERACTIVE CONTROLS from VISIBLE TEXT & CONTENT."""
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot, format_for_llm, resolve_xray_locator
+    from utils.v4_idiomatic_emitter import _ts_locator_expr
+
+    html = """<!doctype html><html><body>
+      <main>
+        <div>
+          <button type="button" id="tab-submit">Submit</button>
+        </div>
+        <form onsubmit="document.getElementById('msg').textContent='Form Submitted'; return false;">
+          <h4><a href="#item">Widget Alpha</a></h4>
+          <button type="submit" id="form-submit">Submit</button>
+        </form>
+        <p id="msg"></p>
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        snap = await capture_xray_snapshot(page)
+        submit_btns = [el for el in snap.elements if el.role == "button" and el.name == "Submit"]
+        assert len(submit_btns) == 2
+
+        loc0, spec0 = await resolve_xray_locator(page, submit_btns[0])
+        loc1, spec1 = await resolve_xray_locator(page, submit_btns[1])
+        assert spec0 == 'role=button[name="Submit"]>>nth=0'
+        assert spec1 == 'role=button[name="Submit"]>>nth=1'
+        assert _ts_locator_expr(spec1) == 'page.getByRole("button", { name: "Submit", exact: true }).nth(1)'
+
+        await loc1.click()
+        assert await page.locator("#msg").text_content() == "Form Submitted"
+
+        rendered = format_for_llm(snap)
+        assert "INTERACTIVE CONTROLS (use for click/fill/select):" in rendered
+        assert "VISIBLE TEXT & CONTENT (read-only evidence" in rendered
+        idx_int = rendered.index("INTERACTIVE CONTROLS")
+        idx_txt = rendered.index("VISIBLE TEXT & CONTENT")
+        assert rendered.index('[link] "Widget Alpha"') > idx_int
+        assert rendered.index('[link] "Widget Alpha"') < idx_txt
+        assert rendered.index('[heading] "Widget Alpha"') > idx_txt
+
+
+@pytest.mark.asyncio
+async def test_v522_vision_handoff_injects_recovery_context_and_blocks_repeat_zero_delta(tmp_path):
+    """Verify Vision recovery injects LAST_VISION_RECOVERY + blocked_actions into the next text turn,
+    grants bonus budget, and verify pre-submit self-echo toHaveValue guardrail."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from schemas.execution_plan import TestContract
+    from utils.v4_repair_loop import validate_repaired_spec_guardrails
+
+    # 1. Verify pre-submit self-echo toHaveValue guardrail rejects tautology
+    orig_spec = """import { test, expect } from '@playwright/test';
+test('login', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('textbox', { name: 'User', exact: true }).fill('alice');
+  await page.getByRole('button', { name: 'Go', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Welcome', exact: true })).toBeVisible();
+});
+"""
+    tautology_spec = """import { test, expect } from '@playwright/test';
+test('login', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('textbox', { name: 'User', exact: true }).fill('alice');
+  await expect(page.getByRole('textbox', { name: 'User', exact: true })).toHaveValue('alice');
+  await page.getByRole('button', { name: 'Go', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Welcome', exact: true })).toBeVisible();
+});
+"""
+    ok_g, errs_g, _ = validate_repaired_spec_guardrails(
+        orig_spec, tautology_spec, tmp_path / "login.spec.ts", trigger="ablation_survived"
+    )
+    assert ok_g is False
+    assert any("pre-submit self-echo" in e for e in errs_g)
+
+    # 2. Verify Vision handoff memory + blocked_actions in live Chromium TAO
+    html = """<!doctype html><html><body>
+      <main>
+        <button id="noop" type="button">Noop</button>
+        <button id="finish" type="button" onclick="document.getElementById('out').textContent='All Clear';">Finish</button>
+        <div id="out" role="status"></div>
+      </main>
+    </body></html>"""
+
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode("utf-8"))
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        contract = TestContract.from_dict(
+            {
+                "contract_id": "CT-V522-HANDOFF",
+                "title": "Vision handoff memory check",
+                "raw_goal": "Complete action and see All Clear.",
+                "start_url": f"http://127.0.0.1:{port}/",
+                "subgoals": [
+                    {
+                        "id": "SG-1",
+                        "order": 1,
+                        "kind": "act",
+                        "intent": "Finish workflow",
+                        "inputs": {},
+                        "postconditions": [
+                            {
+                                "id": "PC-1",
+                                "kind": "text_visible",
+                                "description": "All Clear status visible",
+                                "expected_signals": ["All Clear"],
+                                "required": True,
+                                "immutable": True,
+                            }
+                        ],
+                        "max_actions": 4,
+                    }
+                ],
+            }
+        )
+        seen_handoff = {"recovery": "", "blocked": []}
+
+        def _decider(ctx: TAODeciderContext) -> TAOAction:
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            if ctx.last_vision_recovery:
+                seen_handoff["recovery"] = ctx.last_vision_recovery
+                seen_handoff["blocked"] = list(ctx.blocked_actions)
+                return TAOAction(action="click", node_id=by_name["Finish"].node_id)
+            if "All Clear" in by_name:
+                return TAOAction(action="subgoal_done", evidence_node_ids=[by_name["All Clear"].node_id])
+            return TAOAction(action="click", node_id=by_name["Noop"].node_id)
+
+        def _vision(prompt: str, img_b64: str) -> str:
+            return json.dumps({"action": "press", "key": "Escape"})
+
+        runner = TAORunner(decider=_decider, vision_decider=_vision, quiet_ms=50)
+        async with _chromium_page() as page:
+            tr = await runner.run(page, contract)
+
+        assert tr.all_passed is True
+        assert tr.vision_fallbacks_used == 1
+        assert "pressed Escape" in seen_handoff["recovery"]
+        assert len(seen_handoff["blocked"]) >= 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 

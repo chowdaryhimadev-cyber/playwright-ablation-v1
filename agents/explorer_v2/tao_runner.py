@@ -176,6 +176,8 @@ class TAODeciderContext:
     step_in_subgoal: int = 0
     remaining_actions: int = 5
     recoverable_feedback: str = ""
+    last_vision_recovery: str = ""
+    blocked_actions: list[str] = field(default_factory=list)
     raw_goal: str = ""
 
 
@@ -295,6 +297,12 @@ class LLMTAODecider:
             f"REMAINING ACTION BUDGET: {ctx.remaining_actions}\n"
             f"COMPLETED PRIOR SUBGOALS: {json.dumps(ctx.completed_subgoals, ensure_ascii=False)}\n"
             f"ACTIONS TAKEN IN THIS SUBGOAL: {json.dumps(ctx.subgoal_actions_taken, ensure_ascii=False)}\n"
+            + (f"LAST_VISION_RECOVERY: {ctx.last_vision_recovery}\n" if ctx.last_vision_recovery else "")
+            + (
+                f"BLOCKED (already caused zero-delta or already filled — do NOT repeat): {json.dumps(ctx.blocked_actions, ensure_ascii=False)}\n"
+                if ctx.blocked_actions
+                else ""
+            )
             + (f"CORRECTIVE FEEDBACK: {ctx.recoverable_feedback}\n" if ctx.recoverable_feedback else "")
             + "\nCURRENT X-RAY OBSERVATION:\n"
             + ctx.formatted_observation
@@ -1036,12 +1044,15 @@ class TAORunner:
                 last_diff: XRayDiff | None = None
                 last_telemetry: StepTelemetry | None = None
                 recoverable_feedback = ""
+                last_vision_recovery = ""
                 consecutive_same_done = 0
                 last_done_sig: str | None = None
                 executed_count = 0
                 turn_guard = 0
-                max_turns = sg.max_actions + 4
+                eff_max_actions = sg.max_actions
+                max_turns = eff_max_actions + 4
                 vision_fallbacks_in_sg = 0
+                vision_bonus_applied = False
                 consecutive_zero_delta_turns = 0
                 total_errors_or_missing_in_sg = 0
                 pending_vision_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning"] | None = None
@@ -1053,8 +1064,8 @@ class TAORunner:
                     if (
                         pending_vision_trigger is None
                         and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal
-                        and turn_guard >= max(4, sg.max_actions - 2)
-                        and executed_count >= max(3, sg.max_actions - 2)
+                        and turn_guard >= max(4, eff_max_actions - 2)
+                        and executed_count >= max(3, eff_max_actions - 2)
                     ):
                         pending_vision_trigger = "budget_warning"
                     before = await capture_xray_snapshot(page)
@@ -1075,12 +1086,15 @@ class TAORunner:
                         completed_subgoals=list(completed_summary),
                         subgoal_actions_taken=list(actions_taken_in_sg),
                         step_in_subgoal=executed_count,
-                        remaining_actions=max(0, sg.max_actions - executed_count),
+                        remaining_actions=max(0, eff_max_actions - executed_count),
                         recoverable_feedback=recoverable_feedback,
+                        last_vision_recovery=last_vision_recovery,
+                        blocked_actions=[sig for _, sig in sorted(blocked_zero_delta_sigs)],
                         raw_goal=working.raw_goal,
                     )
                     prev_feedback_for_vision = recoverable_feedback
                     recoverable_feedback = ""
+                    last_vision_recovery = ""
                     decision: TAOAction | None = None
                     if (
                         pending_vision_trigger is not None
@@ -1118,6 +1132,23 @@ class TAORunner:
                             vision_fallbacks_in_sg += 1
                             total_vision_fallbacks += 1
                             self.last_vision_fallbacks_used = total_vision_fallbacks
+                            if not vision_bonus_applied:
+                                vision_bonus_applied = True
+                                eff_max_actions = max(eff_max_actions, max(8, sg.max_actions + 2))
+                                max_turns = eff_max_actions + 4
+                            vis_act_desc = (
+                                f"pressed {decision.key or 'Enter'}"
+                                if decision.action == "press"
+                                else (
+                                    f"clicked coordinates ({decision.x}, {decision.y})"
+                                    if decision.action == "click_xy"
+                                    else f"{decision.action}({decision.node_id or ''})"
+                                )
+                            )
+                            last_vision_recovery = (
+                                f"Vision recovery (trigger={fired_trigger}) executed: {vis_act_desc}. "
+                                "Do NOT repeat the previously blocked/zero-delta action; inspect the updated field values and advance to the next remaining step."
+                            )
                         except Exception:
                             decision = None
 
@@ -1295,7 +1326,7 @@ class TAORunner:
                         total_errors_or_missing_in_sg += 1
                         if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
                             pending_vision_trigger = pending_vision_trigger or "repeated_error"
-                        if executed_count >= sg.max_actions:
+                        if executed_count >= eff_max_actions:
                             sg.status = "failed"
                             subgoal_statuses[sg.id] = "failed"
                             subgoal_outcomes.append(
@@ -1317,11 +1348,13 @@ class TAORunner:
                                 recoverable_errors=recoverable_errors,
                                 turn_records=turn_records,
                                 subgoal_outcomes=subgoal_outcomes,
+                                subgoal_aria_snapshots=subgoal_aria_snapshots,
+                                vision_fallbacks_used=total_vision_fallbacks,
                             )
                         continue
 
-                    if executed_count >= sg.max_actions:
-                        budget_msg = f"SubGoal {sg.id} exceeded max_actions={sg.max_actions}"
+                    if executed_count >= eff_max_actions:
+                        budget_msg = f"SubGoal {sg.id} exceeded max_actions={eff_max_actions}"
                         _append_turn(
                             sg_obj=sg,
                             t_idx=turn_guard,
@@ -1354,6 +1387,8 @@ class TAORunner:
                             recoverable_errors=recoverable_errors,
                             turn_records=turn_records,
                             subgoal_outcomes=subgoal_outcomes,
+                            subgoal_aria_snapshots=subgoal_aria_snapshots,
+                            vision_fallbacks_used=total_vision_fallbacks,
                         )
 
                     # Execute browser or DOM action
@@ -1385,6 +1420,67 @@ class TAORunner:
                                 pending_vision_trigger = pending_vision_trigger or "repeated_error"
                             continue
                         elem = before_by_id[decision.node_id]
+
+                        # Guide clicks on read-only headings/text directly to a matching interactive link/button in the same snapshot
+                        if decision.action == "click" and elem.role in ("heading", "text", "cell", "columnheader") and (elem.name or "").strip():
+                            el_low = elem.name.strip().lower()
+                            matching_interactive = next(
+                                (
+                                    cand
+                                    for cand in before.elements
+                                    if cand.role in ("link", "button")
+                                    and (cand.name or "").strip().lower() == el_low
+                                ),
+                                None,
+                            )
+                            if matching_interactive is not None:
+                                msg = (
+                                    f"Node {elem.node_id} [{elem.role}] \"{elem.name}\" is read-only content. "
+                                    f"Click the interactive [{matching_interactive.role}] {matching_interactive.node_id} "
+                                    f"\"{matching_interactive.name}\" instead."
+                                )
+                                _append_turn(
+                                    sg_obj=sg,
+                                    t_idx=turn_guard,
+                                    snap_before=before,
+                                    decision_obj=decision,
+                                    elem_obj=elem,
+                                    resolved_loc=None,
+                                    outcome="recoverable_error",
+                                    err_detail=msg,
+                                    url_after=before.url,
+                                    vision_used=turn_vision_used,
+                                    vis_trigger=turn_vision_trigger,
+                                )
+                                recoverable_errors.append(msg)
+                                recoverable_feedback = msg
+                                continue
+
+                        # Deterministic already-filled guard: warn instead of re-filling an input that already holds target value
+                        if decision.action == "fill":
+                            curr_v = str(elem.states.get("current_value") or "").strip()
+                            target_v_raw = (decision.value or "").strip()
+                            if curr_v and curr_v != "[REDACTED]" and target_v_raw and not _ENV_TOKEN_RE.match(target_v_raw) and curr_v == target_v_raw:
+                                msg = (
+                                    f"Field {elem.node_id} \"{elem.name or elem.role}\" already has value=\"{curr_v}\". "
+                                    "Do NOT re-fill it; advance to the remaining fields or submit button."
+                                )
+                                _append_turn(
+                                    sg_obj=sg,
+                                    t_idx=turn_guard,
+                                    snap_before=before,
+                                    decision_obj=decision,
+                                    elem_obj=elem,
+                                    resolved_loc=None,
+                                    outcome="recoverable_error",
+                                    err_detail=msg,
+                                    url_after=before.url,
+                                    vision_used=turn_vision_used,
+                                    vis_trigger=turn_vision_trigger,
+                                )
+                                recoverable_errors.append(msg)
+                                recoverable_feedback = msg
+                                continue
 
                         # Deterministic non-editable guard before touching the page
                         if decision.action == "fill":
@@ -1451,6 +1547,8 @@ class TAORunner:
                                 recoverable_errors=recoverable_errors,
                                 turn_records=turn_records,
                                 subgoal_outcomes=subgoal_outcomes,
+                                subgoal_aria_snapshots=subgoal_aria_snapshots,
+                                vision_fallbacks_used=total_vision_fallbacks,
                             )
 
                         try:
@@ -1569,6 +1667,8 @@ class TAORunner:
                                 recoverable_errors=recoverable_errors,
                                 turn_records=turn_records,
                                 subgoal_outcomes=subgoal_outcomes,
+                                subgoal_aria_snapshots=subgoal_aria_snapshots,
+                                vision_fallbacks_used=total_vision_fallbacks,
                             )
                         nav_action_err: str | None = None
                         try:

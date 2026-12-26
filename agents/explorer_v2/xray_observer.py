@@ -1127,7 +1127,24 @@ async def resolve_xray_locator(page: Any, element: XRayElement) -> tuple[Any, st
             except Exception:
                 continue
 
-    # Priority 6: Last-resort CSS fallback (only if ALL semantic locators Priorities 1-5b failed)
+    # Priority 5c: Duplicate ARIA role+name disambiguation via live DOM occurrence index `.nth(idx)`
+    if match_sel and element.role != "text" and element.name and element.name_source in _ARIA_ACCESSIBLE_NAME_SOURCES:
+        role_loc = page.get_by_role(element.role, name=element.name, exact=True)
+        try:
+            cnt = await role_loc.count()
+            if cnt > 1:
+                matched_idx = await role_loc.evaluate_all(
+                    "(els, sel) => { const t = document.querySelector(sel); return t ? els.indexOf(t) : -1; }",
+                    match_sel,
+                )
+                if isinstance(matched_idx, int) and 0 <= matched_idx < cnt:
+                    nth_loc = role_loc.nth(matched_idx)
+                    if await nth_loc.count() == 1:
+                        return nth_loc, f'role={element.role}[name="{element.name}"]>>nth={matched_idx}'
+        except Exception:
+            pass
+
+    # Priority 6: Last-resort CSS fallback (only if ALL semantic locators Priorities 1-5c failed)
     fallback_candidates: list[tuple[Any, str]] = []
     if element.name_source == "tooltip" and element.tooltip_attr and element.tooltip_val and element.tooltip_attr != "title":
         sel = f'{element.tag}[{element.tooltip_attr}="{element.tooltip_val}"]'
@@ -1567,13 +1584,39 @@ def format_for_llm(
             else:
                 omitted_by_zone[el.zone] = omitted_by_zone.get(el.zone, 0) + 1
 
-    by_zone: dict[ScreenZone, list[XRayElement]] = {z: [] for z in _ZONE_DISPLAY_ORDER}
+    _INTERACTIVE_DISPLAY_ROLES: frozenset[str] = frozenset(
+        {"button", "link", "textbox", "searchbox", "combobox", "listbox", "checkbox", "radio", "switch", "spinbutton", "tab", "menuitem"}
+    )
+    interactive_by_zone: dict[ScreenZone, list[XRayElement]] = {z: [] for z in _ZONE_DISPLAY_ORDER}
+    content_by_zone: dict[ScreenZone, list[XRayElement]] = {z: [] for z in _ZONE_DISPLAY_ORDER}
     for el in selected_elements:
-        by_zone.setdefault(el.zone, []).append(el)
+        if el.role in _INTERACTIVE_DISPLAY_ROLES:
+            interactive_by_zone.setdefault(el.zone, []).append(el)
+        else:
+            content_by_zone.setdefault(el.zone, []).append(el)
 
     lines.append("[ZONES]")
+    lines.append("  INTERACTIVE CONTROLS (use for click/fill/select):")
+    has_any_interactive = False
     for zone in _ZONE_DISPLAY_ORDER:
-        z_items = by_zone.get(zone) or []
+        z_items = interactive_by_zone.get(zone) or []
+        if not z_items:
+            continue
+        has_any_interactive = True
+        lines.append(f"  [{zone.upper()}]")
+        for el in z_items:
+            x, y, w, h = el.bbox
+            state_str = _format_states(el.states, offscreen=el.offscreen)
+            lines.append(
+                f'    {el.node_id} [{el.role}] "{el.name}"{state_str} '
+                f"[{x},{y},{w},{h}] {el.locator_hint}"
+            )
+    if not has_any_interactive:
+        lines.append("    (none)")
+
+    lines.append("  VISIBLE TEXT & CONTENT (read-only evidence — do NOT click unless no interactive link/button exists):")
+    for zone in _ZONE_DISPLAY_ORDER:
+        z_items = content_by_zone.get(zone) or []
         omitted = omitted_by_zone.get(zone, 0)
         if not z_items and not omitted:
             continue
