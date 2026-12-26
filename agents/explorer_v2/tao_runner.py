@@ -31,6 +31,7 @@ from schemas.execution_plan import Postcondition, SubGoal, TestContract
 
 TAOActionType = Literal[
     "click",
+    "click_xy",
     "fill",
     "select",
     "press",
@@ -149,6 +150,8 @@ class TAOAction(BaseModel):
     node_id: str | None = None
     value: str | None = None
     key: str | None = None
+    x: int | None = None
+    y: int | None = None
     direction: Literal["down", "up", "top", "bottom"] | None = None
     url: str | None = None
     evidence_node_ids: list[str] = Field(default_factory=list)
@@ -183,7 +186,7 @@ class ExecutedTAOStep(BaseModel):
 
     step_index: int = Field(ge=1)
     subgoal_id: str
-    action: Literal["click", "fill", "select", "press", "scroll", "reload", "go_back", "navigate"]
+    action: Literal["click", "click_xy", "fill", "select", "press", "scroll", "reload", "go_back", "navigate"]
     locator_spec: str | None = None
     element_role: str | None = None
     element_name: str | None = None
@@ -238,6 +241,7 @@ class TAOTurnRecord(BaseModel):
     diff_summary: dict[str, Any] = Field(default_factory=dict)
     telemetry_summary: dict[str, Any] = Field(default_factory=dict)
     vision_fallback_used: bool = False
+    vision_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning"] | None = None
 
 
 class TAOExecutionTrace(BaseModel):
@@ -934,7 +938,10 @@ class TAORunner:
             e_i = t.rfind("}")
             if s_i >= 0 and e_i > s_i:
                 t = t[s_i : e_i + 1]
-            return TAOAction.model_validate(json.loads(t))
+            parsed = json.loads(t)
+            if isinstance(parsed, dict) and parsed.get("action") == "press_key":
+                parsed["action"] = "press"
+            return TAOAction.model_validate(parsed)
 
         def _append_turn(
             *,
@@ -950,6 +957,7 @@ class TAORunner:
             diff_obj: XRayDiff | None = None,
             tel_obj: StepTelemetry | None = None,
             vision_used: bool = False,
+            vis_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning"] | None = None,
         ) -> None:
             turn_records.append(
                 TAOTurnRecord(
@@ -972,6 +980,7 @@ class TAORunner:
                     diff_summary=_summarize_diff(diff_obj),
                     telemetry_summary=_summarize_telemetry(tel_obj),
                     vision_fallback_used=vision_used,
+                    vision_trigger=vis_trigger,
                 )
             )
 
@@ -1001,12 +1010,20 @@ class TAORunner:
                 max_turns = sg.max_actions + 4
                 vision_fallbacks_in_sg = 0
                 consecutive_zero_delta_turns = 0
-                consecutive_errors_or_missing = 0
-                pending_vision_recovery = False
+                total_errors_or_missing_in_sg = 0
+                pending_vision_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning"] | None = None
 
                 while turn_guard < max_turns:
                     turn_guard += 1
                     turn_vision_used = False
+                    turn_vision_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning"] | None = None
+                    if (
+                        pending_vision_trigger is None
+                        and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal
+                        and turn_guard >= max(4, sg.max_actions - 2)
+                        and executed_count >= max(3, sg.max_actions - 2)
+                    ):
+                        pending_vision_trigger = "budget_warning"
                     before = await capture_xray_snapshot(page)
                     if before.aria_snapshot:
                         subgoal_aria_snapshots[sg.id] = before.aria_snapshot[:3000]
@@ -1033,24 +1050,27 @@ class TAORunner:
                     recoverable_feedback = ""
                     decision: TAOAction | None = None
                     if (
-                        pending_vision_recovery
+                        pending_vision_trigger is not None
                         and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal
                         and (self._vision_decider is not None or isinstance(self._decider, LLMTAODecider))
                     ):
-                        pending_vision_recovery = False
+                        fired_trigger = pending_vision_trigger
+                        pending_vision_trigger = None
                         try:
                             som_b64 = await capture_som_screenshot_base64(page, before.elements)
                             vis_prompt = (
-                                "You are recovering a STALLED QA browser agent using this Set-of-Marks numbered screenshot.\n"
+                                f"You are recovering a STALLED QA browser agent (trigger={fired_trigger}) using this Set-of-Marks numbered screenshot.\n"
                                 f"SUBGOAL: {sg.id} ({sg.kind}) — {sg.intent}\n"
                                 f"INPUTS: {json.dumps(sg.inputs, ensure_ascii=False)}\n"
                                 f"STALL FEEDBACK: {prev_feedback_for_vision}\n"
                                 f"ACTIONS TAKEN SO FAR: {json.dumps(actions_taken_in_sg, ensure_ascii=False)}\n"
                                 f"NUMBERED ELEMENTS:\n{formatted[:3500]}\n\n"
                                 "Inspect the screenshot for overlays (datepickers, modals, cookie banners), obstructed controls, or unlabeled icons.\n"
-                                "Return ONLY ONE JSON action object (e.g. {\"action\":\"press\",\"key\":\"Escape\"}, "
-                                "{\"action\":\"click\",\"node_id\":\"x5\"}, {\"action\":\"fill\",\"node_id\":\"x2\",\"value\":\"...\"}, "
-                                "or {\"action\":\"subgoal_done\",\"evidence_node_ids\":[\"x1\"],\"reasoning\":\"...\"})."
+                                "Return ONLY ONE JSON action object:\n"
+                                "- Dismiss overlay: {\"action\":\"press\",\"key\":\"Escape\"} (or \"Tab\" / \"Enter\")\n"
+                                "- Act on SoM badge: {\"action\":\"click\",\"node_id\":\"x5\"} or {\"action\":\"fill\",\"node_id\":\"x2\",\"value\":\"...\"} or {\"action\":\"select\",\"node_id\":\"x3\",\"value\":\"...\"}\n"
+                                "- Coordinate click (ONLY if an obstructing overlay has no ARIA node): {\"action\":\"click_xy\",\"x\":640,\"y\":200}\n"
+                                "- Finish if postconditions are visible: {\"action\":\"subgoal_done\",\"evidence_node_ids\":[\"x1\"],\"reasoning\":\"...\"}."
                             )
                             if self._vision_decider is not None:
                                 raw_vis = self._vision_decider(vis_prompt, som_b64)
@@ -1061,6 +1081,7 @@ class TAORunner:
                                 raw_vis = call_multimodal_llm(vis_prompt, som_b64, model=vis_model)
                             decision = _parse_action_json(raw_vis)
                             turn_vision_used = True
+                            turn_vision_trigger = fired_trigger
                             vision_fallbacks_in_sg += 1
                             total_vision_fallbacks += 1
                             self.last_vision_fallbacks_used = total_vision_fallbacks
@@ -1185,6 +1206,7 @@ class TAORunner:
                                 outcome="subgoal_done",
                                 url_after=before.url,
                                 vision_used=turn_vision_used,
+                                vis_trigger=turn_vision_trigger,
                             )
                             sg.status = "passed"
                             subgoal_statuses[sg.id] = "passed"
@@ -1232,12 +1254,13 @@ class TAORunner:
                             err_detail=msg,
                             url_after=before.url,
                             vision_used=turn_vision_used,
+                            vis_trigger=turn_vision_trigger,
                         )
                         recoverable_errors.append(msg)
                         recoverable_feedback = msg
-                        consecutive_errors_or_missing += 1
-                        if consecutive_errors_or_missing >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
-                            pending_vision_recovery = True
+                        total_errors_or_missing_in_sg += 1
+                        if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                            pending_vision_trigger = pending_vision_trigger or "repeated_error"
                         if executed_count >= sg.max_actions:
                             sg.status = "failed"
                             subgoal_statuses[sg.id] = "failed"
@@ -1323,6 +1346,9 @@ class TAORunner:
                             )
                             recoverable_errors.append(msg)
                             recoverable_feedback = msg
+                            total_errors_or_missing_in_sg += 1
+                            if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                                pending_vision_trigger = pending_vision_trigger or "repeated_error"
                             continue
                         elem = before_by_id[decision.node_id]
 
@@ -1351,6 +1377,9 @@ class TAORunner:
                                 )
                                 recoverable_errors.append(msg)
                                 recoverable_feedback = msg
+                                total_errors_or_missing_in_sg += 1
+                                if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                                    pending_vision_trigger = pending_vision_trigger or "repeated_error"
                                 continue
 
                         action_sig = f"{decision.action}:{elem.stable_key}:{decision.value or ''}"
@@ -1407,6 +1436,9 @@ class TAORunner:
                             )
                             recoverable_errors.append(msg)
                             recoverable_feedback = msg
+                            total_errors_or_missing_in_sg += 1
+                            if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                                pending_vision_trigger = pending_vision_trigger or "repeated_error"
                             continue
 
                         action_err: str | None = None
@@ -1453,12 +1485,13 @@ class TAORunner:
                                 err_detail=action_err,
                                 url_after=before.url,
                                 vision_used=turn_vision_used,
+                                vis_trigger=turn_vision_trigger,
                             )
                             recoverable_errors.append(action_err)
                             recoverable_feedback = action_err
-                            consecutive_errors_or_missing += 1
-                            if consecutive_errors_or_missing >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
-                                pending_vision_recovery = True
+                            total_errors_or_missing_in_sg += 1
+                            if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                                pending_vision_trigger = pending_vision_trigger or "repeated_error"
                             continue
                     else:
                         action_sig = f"{decision.action}:{decision.key or decision.direction or decision.url or ''}"
@@ -1501,6 +1534,11 @@ class TAORunner:
                         try:
                             if decision.action == "press":
                                 await page.keyboard.press(decision.key or "Enter")
+                            elif decision.action == "click_xy":
+                                if decision.x is None or decision.y is None:
+                                    nav_action_err = "click_xy action requires integer x and y coordinates."
+                                else:
+                                    await page.mouse.click(int(decision.x), int(decision.y))
                             elif decision.action == "scroll":
                                 sc_dir = (decision.direction or "down").lower()
                                 if sc_dir == "up":
@@ -1591,11 +1629,11 @@ class TAORunner:
                         turn_outcome = "loop_broken"
                         turn_err = msg
                         if vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
-                            pending_vision_recovery = True
+                            pending_vision_trigger = "loop_broken"
                     elif not diff.has_meaningful_delta:
                         consecutive_zero_delta_turns += 1
                         if consecutive_zero_delta_turns >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
-                            pending_vision_recovery = True
+                            pending_vision_trigger = pending_vision_trigger or "zero_delta"
                         zero_delta_counts[sig_key] = zero_delta_counts.get(sig_key, 0) + 1
                         if zero_delta_counts[sig_key] >= 2:
                             loop_breaker_triggered = True
@@ -1608,10 +1646,11 @@ class TAORunner:
                             recoverable_feedback = msg
                             turn_outcome = "loop_broken"
                             turn_err = msg
+                            if vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                                pending_vision_trigger = "loop_broken"
                     else:
                         zero_delta_counts.pop(sig_key, None)
                         consecutive_zero_delta_turns = 0
-                        consecutive_errors_or_missing = 0
 
                     # Universal same-form empty-input hint when submit click/Enter stays on the exact same URL
                     # (skip when subgoal expects an error banner on the same page and a real delta occurred).
@@ -1655,6 +1694,7 @@ class TAORunner:
                         diff_obj=diff,
                         tel_obj=step_tel,
                         vision_used=turn_vision_used,
+                        vis_trigger=turn_vision_trigger,
                     )
 
                     executed_steps.append(
@@ -1713,6 +1753,8 @@ class TAORunner:
                         recoverable_errors=recoverable_errors,
                         turn_records=turn_records,
                         subgoal_outcomes=subgoal_outcomes,
+                        subgoal_aria_snapshots=subgoal_aria_snapshots,
+                        vision_fallbacks_used=total_vision_fallbacks,
                     )
 
             return TAOExecutionTrace(

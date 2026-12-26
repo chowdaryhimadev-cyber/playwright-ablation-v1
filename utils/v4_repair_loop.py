@@ -69,6 +69,27 @@ def count_spec_expects(code: str) -> int:
     return len(_EXPECT_CALL_RE.findall(code or ""))
 
 
+def extract_spec_action_lines(code: str) -> list[str]:
+    """Extract executable user action statements in order for mechanical action-preservation checks."""
+    out: list[str] = []
+    for line in (code or "").splitlines():
+        s = line.strip()
+        if not s or s.startswith("//") or s.startswith("*"):
+            continue
+        if _ACTION_CALL_RE.search(s):
+            out.append(s)
+    return out
+
+
+def _describe_dropped_actions(original_code: str, candidate_code: str) -> str:
+    orig_lines = extract_spec_action_lines(original_code)
+    cand_norm = {re.sub(r"\s+", " ", ln) for ln in extract_spec_action_lines(candidate_code)}
+    missing = [ln for ln in orig_lines if re.sub(r"\s+", " ", ln) not in cand_norm]
+    if missing:
+        return "; ".join(missing[:3])
+    return f"{len(orig_lines) - len(extract_spec_action_lines(candidate_code))} executable action(s)"
+
+
 def validate_repaired_spec_guardrails(
     original_code: str,
     candidate_code: str,
@@ -88,25 +109,16 @@ def validate_repaired_spec_guardrails(
             if v in candidate_code:
                 errors.append(f"Plaintext secret from env var '{k}' leaked into repaired spec.")
 
-    # 2. Action-preservation guard (never delete user-goal actions to cheat ablation)
+    # 2. Strict action-preservation guard on EVERY repair round (including ast_fail, playwright_fail, ablation_survived)
     orig_actions = count_spec_actions(original_code)
     cand_actions = count_spec_actions(candidate_code)
-    if trigger == "ast_fail":
-        task_instruction = (
-            "The generated Playwright `.spec.ts` failed the static AST gate before execution.\n"
-            "Your job: fix ONLY the reported AST violations (e.g. replace hardcoded credentials with `process.env.TEST_EMAIL || ''` / "
-            "`process.env.TEST_PASSWORD || ''`, or disambiguate naked/raw locators with semantic Playwright locators) while keeping all user actions and assertions intact.\n"
+    if cand_actions < orig_actions:
+        missing_desc = _describe_dropped_actions(original_code, candidate_code)
+        errors.append(
+            f"Anti-cheat guardrail rejected repair: action count dropped from {orig_actions} to {cand_actions} "
+            f"during {trigger} repair. You dropped an executable action ({missing_desc}). "
+            "Preserve every user action while fixing only the broken locator/assertion."
         )
-    elif trigger == "ablation_survived":
-        if cand_actions < orig_actions:
-            errors.append(
-                f"Anti-cheat guardrail rejected repair: action count dropped from {orig_actions} to {cand_actions} during ablation tightening."
-            )
-    else:
-        if cand_actions < max(1, orig_actions - 1):
-            errors.append(
-                f"Anti-cheat guardrail rejected repair: action count dropped excessively from {orig_actions} to {cand_actions}."
-            )
 
     # 3. Assertion-preservation guard
     orig_expects = count_spec_expects(original_code)
@@ -345,10 +357,11 @@ def run_v4_verify_and_repair_loop(
 
     repair_history: list[dict[str, Any]] = []
     trace_summary = _summarize_trace_for_repair(trace_payload)
-    rounds_used = 0
+    ast_rounds_used = 0
+    runtime_rounds_used = 0
     final_ast_report = initial_ast_report
 
-    # Phase 0: Route initial AST gate errors into the bounded Self-Correction Brain instead of hard-aborting
+    # Phase 0: Separate pre-replay AST repair budget (up to 1 round; does NOT steal runtime Playwright/Ablation repair rounds)
     if initial_ast_report is not None and not initial_ast_report.get("passed"):
         if max_repair_rounds <= 0:
             return {
@@ -362,31 +375,42 @@ def run_v4_verify_and_repair_loop(
                 "repair_rounds_used": 0,
                 "repair_history": repair_history,
             }
-        rounds_used += 1
+        ast_rounds_used += 1
         orig_bytes = spec_path.read_bytes()
         orig_code = orig_bytes.decode("utf-8")
         err_ctx = "Initial AST Gate violations:\n" + json.dumps(
             initial_ast_report.get("violations") or [], indent=2, ensure_ascii=False
         )
-        try:
-            diagnosis, cand_code = _request_spec_repair(
-                trigger="ast_fail",
-                current_spec=orig_code,
-                error_context=err_ctx,
-                trace_summary=trace_summary,
-                llm_callable=repair_llm_callable,
-            )
-            ok_guard, guard_errs, ast_after = validate_repaired_spec_guardrails(
-                orig_code, cand_code, spec_path, trigger="ast_fail", env_values=env_values
-            )
-        except Exception as llm_exc:
-            diagnosis, ok_guard, guard_errs, ast_after = f"Repair LLM error: {llm_exc}", False, [str(llm_exc)], initial_ast_report
-            cand_code = ""
+        ok_guard = False
+        guard_errs: list[str] = []
+        ast_after: dict[str, Any] = initial_ast_report
+        diagnosis = ""
+        cand_code = ""
+        for _guard_attempt in range(2):
+            try:
+                diagnosis, cand_code = _request_spec_repair(
+                    trigger="ast_fail",
+                    current_spec=orig_code,
+                    error_context=err_ctx,
+                    trace_summary=trace_summary,
+                    llm_callable=repair_llm_callable,
+                )
+                ok_guard, guard_errs, ast_after = validate_repaired_spec_guardrails(
+                    orig_code, cand_code, spec_path, trigger="ast_fail", env_values=env_values
+                )
+            except Exception as llm_exc:
+                diagnosis, ok_guard, guard_errs, ast_after = f"Repair LLM error: {llm_exc}", False, [str(llm_exc)], initial_ast_report
+                cand_code = ""
+                break
+            if ok_guard:
+                break
+            # Immediate retry with explicit guardrail feedback if an action was dropped or AST violation remained
+            err_ctx = err_ctx + "\n\nPREVIOUS PATCH REJECTED BY GUARDRAIL:\n" + "\n".join(guard_errs)
 
         if not ok_guard:
             repair_history.append(
                 {
-                    "round": rounds_used,
+                    "round": ast_rounds_used,
                     "trigger": "ast_fail",
                     "classification": "TEST_BUG",
                     "diagnosis": diagnosis,
@@ -402,7 +426,7 @@ def run_v4_verify_and_repair_loop(
                 "final_playwright": None,
                 "initial_ablation": None,
                 "final_ablation": None,
-                "repair_rounds_used": rounds_used,
+                "repair_rounds_used": ast_rounds_used,
                 "repair_history": repair_history,
             }
 
@@ -410,7 +434,7 @@ def run_v4_verify_and_repair_loop(
         final_ast_report = ast_after
         repair_history.append(
             {
-                "round": rounds_used,
+                "round": ast_rounds_used,
                 "trigger": "ast_fail",
                 "classification": "TEST_BUG",
                 "diagnosis": diagnosis,
@@ -439,7 +463,7 @@ def run_v4_verify_and_repair_loop(
             if cls == "APP_BUG":
                 repair_history.append(
                     {
-                        "round": rounds_used + 1,
+                        "round": ast_rounds_used + runtime_rounds_used + 1,
                         "trigger": "playwright_fail",
                         "classification": "APP_BUG",
                         "reason": cls_reason,
@@ -455,11 +479,11 @@ def run_v4_verify_and_repair_loop(
                     "final_playwright": pw_res,
                     "initial_ablation": initial_ab,
                     "final_ablation": ab_res,
-                    "repair_rounds_used": rounds_used,
+                    "repair_rounds_used": ast_rounds_used + runtime_rounds_used,
                     "repair_history": repair_history,
                 }
 
-            if rounds_used >= max_repair_rounds:
+            if runtime_rounds_used >= max_repair_rounds:
                 return {
                     "exit_code": 1,
                     "verdict": "FAILED_PLAYWRIGHT",
@@ -467,33 +491,45 @@ def run_v4_verify_and_repair_loop(
                     "final_playwright": pw_res,
                     "initial_ablation": initial_ab,
                     "final_ablation": ab_res,
-                    "repair_rounds_used": rounds_used,
+                    "repair_rounds_used": ast_rounds_used + runtime_rounds_used,
                     "repair_history": repair_history,
                 }
 
-            rounds_used += 1
+            runtime_rounds_used += 1
+            total_round_idx = ast_rounds_used + runtime_rounds_used
             orig_bytes = spec_path.read_bytes()
             orig_code = orig_bytes.decode("utf-8")
             err_ctx = f"Playwright failed (rc={pw_res.get('returncode')}):\n{pw_res.get('stdout', '')}\n{pw_res.get('stderr', '')}"
             eff_trace_summary = trace_summary
-            if repair_llm_callable is None and ("waiting for" in err_ctx.lower() or "timeout" in err_ctx.lower()):
+            if repair_llm_callable is None:
                 live_aria = _capture_live_aria_snapshot_sync(
                     str((trace_payload or {}).get("start_url") or origin_url)
                 )
                 if live_aria:
                     eff_trace_summary = f"{trace_summary}\n\nLIVE CHROMIUM ARIA SNAPSHOT:\n{live_aria}"
+            ok_guard = False
+            guard_errs = []
+            diagnosis = ""
+            cand_code = ""
             try:
-                diagnosis, cand_code = _request_spec_repair(
-                    trigger="playwright_fail",
-                    current_spec=orig_code,
-                    error_context=err_ctx,
-                    trace_summary=eff_trace_summary,
-                    llm_callable=repair_llm_callable,
-                )
+                for _guard_attempt in range(2):
+                    diagnosis, cand_code = _request_spec_repair(
+                        trigger="playwright_fail",
+                        current_spec=orig_code,
+                        error_context=err_ctx,
+                        trace_summary=eff_trace_summary,
+                        llm_callable=repair_llm_callable,
+                    )
+                    ok_guard, guard_errs, _ = validate_repaired_spec_guardrails(
+                        orig_code, cand_code, spec_path, trigger="playwright_fail", env_values=env_values
+                    )
+                    if ok_guard:
+                        break
+                    err_ctx = err_ctx + "\n\nPREVIOUS PATCH REJECTED BY GUARDRAIL:\n" + "\n".join(guard_errs)
             except Exception as llm_exc:
                 repair_history.append(
                     {
-                        "round": rounds_used,
+                        "round": total_round_idx,
                         "trigger": "playwright_fail",
                         "classification": "TEST_BUG",
                         "diagnosis": f"Repair LLM error: {llm_exc}",
@@ -507,17 +543,14 @@ def run_v4_verify_and_repair_loop(
                     "final_playwright": pw_res,
                     "initial_ablation": initial_ab,
                     "final_ablation": ab_res,
-                    "repair_rounds_used": rounds_used,
+                    "repair_rounds_used": total_round_idx,
                     "repair_history": repair_history,
                 }
 
-            ok_guard, guard_errs, _ = validate_repaired_spec_guardrails(
-                orig_code, cand_code, spec_path, trigger="playwright_fail", env_values=env_values
-            )
             if not ok_guard:
                 repair_history.append(
                     {
-                        "round": rounds_used,
+                        "round": total_round_idx,
                         "trigger": "playwright_fail",
                         "classification": "TEST_BUG",
                         "diagnosis": diagnosis,
@@ -531,10 +564,9 @@ def run_v4_verify_and_repair_loop(
             _run_reset()
             next_pw = pw_run(spec_path)
             if not next_pw.get("passed"):
-                # Keep candidate only if it made progress? No — keep original byte-exact if candidate still fails on last round.
                 repair_history.append(
                     {
-                        "round": rounds_used,
+                        "round": total_round_idx,
                         "trigger": "playwright_fail",
                         "classification": "TEST_BUG",
                         "diagnosis": diagnosis,
@@ -543,13 +575,13 @@ def run_v4_verify_and_repair_loop(
                     }
                 )
                 pw_res = next_pw
-                if rounds_used >= max_repair_rounds:
+                if runtime_rounds_used >= max_repair_rounds:
                     spec_path.write_bytes(orig_bytes)
                 continue
 
             repair_history.append(
                 {
-                    "round": rounds_used,
+                    "round": total_round_idx,
                     "trigger": "playwright_fail",
                     "classification": "TEST_BUG",
                     "diagnosis": diagnosis,
@@ -569,7 +601,7 @@ def run_v4_verify_and_repair_loop(
                 "final_playwright": pw_res,
                 "initial_ablation": initial_ab,
                 "final_ablation": ab_res,
-                "repair_rounds_used": rounds_used,
+                "repair_rounds_used": ast_rounds_used + runtime_rounds_used,
                 "repair_history": repair_history,
             }
 
@@ -587,11 +619,11 @@ def run_v4_verify_and_repair_loop(
                 "final_playwright": pw_res,
                 "initial_ablation": initial_ab,
                 "final_ablation": ab_res,
-                "repair_rounds_used": rounds_used,
+                "repair_rounds_used": ast_rounds_used + runtime_rounds_used,
                 "repair_history": repair_history,
             }
 
-        if rounds_used >= max_repair_rounds or verdict_up not in ("SURVIVED",):
+        if runtime_rounds_used >= max_repair_rounds or verdict_up not in ("SURVIVED",):
             return {
                 "exit_code": 1,
                 "verdict": verdict_up or "FAILED_ABLATION",
@@ -599,12 +631,13 @@ def run_v4_verify_and_repair_loop(
                 "final_playwright": pw_res,
                 "initial_ablation": initial_ab,
                 "final_ablation": ab_res,
-                "repair_rounds_used": rounds_used,
+                "repair_rounds_used": ast_rounds_used + runtime_rounds_used,
                 "repair_history": repair_history,
             }
 
         # Bounded Ablation Tightening Repair
-        rounds_used += 1
+        runtime_rounds_used += 1
+        total_round_idx = ast_rounds_used + runtime_rounds_used
         orig_bytes = spec_path.read_bytes()
         orig_code = orig_bytes.decode("utf-8")
         surv = ab_res.get("survived_mutations") or []
@@ -624,7 +657,7 @@ def run_v4_verify_and_repair_loop(
         except Exception as llm_exc:
             repair_history.append(
                 {
-                    "round": rounds_used,
+                    "round": total_round_idx,
                     "trigger": "ablation_survived",
                     "classification": "TEST_BUG",
                     "diagnosis": f"Repair LLM error: {llm_exc}",
@@ -638,7 +671,7 @@ def run_v4_verify_and_repair_loop(
                 "final_playwright": pw_res,
                 "initial_ablation": initial_ab,
                 "final_ablation": ab_res,
-                "repair_rounds_used": rounds_used,
+                "repair_rounds_used": total_round_idx,
                 "repair_history": repair_history,
             }
 
@@ -648,7 +681,7 @@ def run_v4_verify_and_repair_loop(
         if not ok_guard:
             repair_history.append(
                 {
-                    "round": rounds_used,
+                    "round": total_round_idx,
                     "trigger": "ablation_survived",
                     "classification": "TEST_BUG",
                     "diagnosis": diagnosis,
@@ -663,7 +696,7 @@ def run_v4_verify_and_repair_loop(
                 "final_playwright": pw_res,
                 "initial_ablation": initial_ab,
                 "final_ablation": ab_res,
-                "repair_rounds_used": rounds_used,
+                "repair_rounds_used": total_round_idx,
                 "repair_history": repair_history,
             }
 
@@ -675,7 +708,7 @@ def run_v4_verify_and_repair_loop(
             spec_path.write_bytes(orig_bytes)
             repair_history.append(
                 {
-                    "round": rounds_used,
+                    "round": total_round_idx,
                     "trigger": "ablation_survived",
                     "classification": "TEST_BUG",
                     "diagnosis": diagnosis,
@@ -691,14 +724,14 @@ def run_v4_verify_and_repair_loop(
                 "final_playwright": pw_res,
                 "initial_ablation": initial_ab,
                 "final_ablation": ab_res,
-                "repair_rounds_used": rounds_used,
+                "repair_rounds_used": total_round_idx,
                 "repair_history": repair_history,
             }
 
         pw_res = recheck_pw
         repair_history.append(
             {
-                "round": rounds_used,
+                "round": total_round_idx,
                 "trigger": "ablation_survived",
                 "classification": "TEST_BUG",
                 "diagnosis": diagnosis,

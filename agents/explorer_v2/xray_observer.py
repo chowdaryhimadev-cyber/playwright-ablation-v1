@@ -155,843 +155,372 @@ class XRayDiff:
     has_meaningful_delta: bool = False
 
 
-_XRAY_CAPTURE_JS = r"""
+_XRAY_METADATA_PROBE_JS = r"""
 () => {
-  const CANDIDATE_SELECTOR = [
+  const PROBE_SELECTOR = [
     'a', 'button', 'input', 'select', 'textarea',
-    '[role="button"]', '[role="link"]', '[role="textbox"]', '[role="combobox"]',
-    '[role="menuitem"]', '[role="tab"]', '[role="checkbox"]', '[role="radio"]',
-    '[role="switch"]', '[role="alert"]', '[role="status"]', '[aria-live]',
-    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', '[role="heading"]'
+    '[role="button"]', '[role="link"]', '[role="textbox"]', '[role="searchbox"]',
+    '[role="combobox"]', '[role="listbox"]', '[role="menuitem"]', '[role="tab"]',
+    '[role="checkbox"]', '[role="radio"]', '[role="switch"]', '[role="spinbutton"]',
+    '[role="alert"]', '[role="status"]', '[aria-live]',
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', '[role="heading"]',
+    'td', 'th', '[role="cell"]', '[role="gridcell"]', '[role="columnheader"]'
   ].join(', ');
 
-  const TABLE_CELL_SELECTOR = 'td, th, [role="cell"], [role="gridcell"], [role="columnheader"]';
-  const INTERACTIVE_ANCESTOR_SELECTOR = 'a, button, input, select, textarea, [role="button"], [role="link"], [role="menuitem"], [role="tab"]';
-
   const ICON_PREFIX_RE = /^(?:icons?|lucide|fa[srblt]?|bi|mdi|ri|ti|ph|octicons?|heroicons?|glyphicons?)[-_](.+)$/i;
-  const ICON_NOISE_TOKENS = new Set([
-    'fill', 'filled', 'outline', 'outlined', 'solid', 'regular', 'light', 'thin',
-    'duotone', 'sharp', 'sm', 'md', 'lg', 'xl', 'xs', 'fw', 'spin', 'pulse',
-    '1x', '2x', '3x', '4x', 'icon', 'btn'
-  ]);
+  const ICON_NOISE = new Set(['fill','filled','outline','outlined','solid','regular','light','thin','duotone','sharp','sm','md','lg','xl','xs','fw','spin','pulse','1x','2x','3x','4x','icon','btn']);
+  const MODAL_SEL = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+  const NON_TEXT_INPUTS = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden']);
 
   const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1280);
   const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 720);
+  const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const isCheckable = (el) => el && el.tagName && el.tagName.toLowerCase() === 'input' && ['checkbox', 'radio'].includes((el.getAttribute('type') || '').toLowerCase());
 
-  function cleanText(raw) {
-    return (raw || '').replace(/\s+/g, ' ').trim();
-  }
-
-  function isNativeCheckable(el) {
-    if (!el || el.nodeType !== 1) return false;
-    if (el.tagName.toLowerCase() !== 'input') return false;
-    const t = (el.getAttribute('type') || '').toLowerCase();
-    return t === 'checkbox' || t === 'radio';
-  }
-
-  function isHiddenInAncestry(el) {
-    const checkable = isNativeCheckable(el);
+  function isHidden(el) {
+    const chk = isCheckable(el);
     let cur = el;
     while (cur && cur.nodeType === 1) {
       const tag = cur.tagName.toLowerCase();
-      if (cur.hidden) return true;
-      if (cur.hasAttribute('inert')) return true;
-      if (cur.getAttribute('aria-hidden') === 'true') return true;
+      if (cur.hidden || cur.hasAttribute('inert') || cur.getAttribute('aria-hidden') === 'true') return true;
       if (tag === 'dialog' && !cur.hasAttribute('open')) return true;
       if (tag === 'details' && !cur.hasAttribute('open') && cur !== el) {
-        const summary = cur.querySelector(':scope > summary');
-        if (!summary || !summary.contains(el)) return true;
+        const sum = cur.querySelector(':scope > summary');
+        if (!sum || !sum.contains(el)) return true;
       }
       const st = window.getComputedStyle(cur);
-      if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') {
-        return true;
-      }
-      if (parseFloat(st.opacity) === 0 && !(cur === el && checkable)) return true;
+      if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return true;
+      if (parseFloat(st.opacity) === 0 && !(cur === el && chk)) return true;
       cur = cur.parentElement;
     }
     return false;
   }
 
-  function isHitAccepted(hit, el) {
+  const hasOpenModal = Array.from(document.querySelectorAll(MODAL_SEL)).some(m => {
+    if (isHidden(m)) return false;
+    const r = m.getBoundingClientRect();
+    return r.width >= 2 && r.height >= 2;
+  });
+
+  function isHitOk(hit, el) {
     if (!hit) return false;
     if (hit === el || el.contains(hit)) return true;
     if (hit !== document.body && hit !== document.documentElement && hit.contains(el)) {
-      const elStyle = window.getComputedStyle(el);
-      if (elStyle.pointerEvents !== 'none') return true;
+      if (window.getComputedStyle(el).pointerEvents !== 'none') return true;
     }
-    // Custom-styled opacity:0 checkbox/radio covered by its associated label or sibling visual wrapper
-    if (isNativeCheckable(el) && !(hasOpenModal && !el.closest(MODAL_SELECTOR))) {
-      const hitTag = hit.tagName ? hit.tagName.toLowerCase() : '';
-      if (hitTag === 'label' && el.id && hit.getAttribute('for') === el.id) return true;
+    if (isCheckable(el) && !(hasOpenModal && !el.closest(MODAL_SEL))) {
+      const ht = hit.tagName ? hit.tagName.toLowerCase() : '';
+      if (ht === 'label' && el.id && hit.getAttribute('for') === el.id) return true;
       if (el.parentElement && (hit === el.parentElement || el.parentElement.contains(hit))) return true;
     }
     return false;
   }
 
-  const MODAL_SELECTOR = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
-  const hasOpenModal = Array.from(document.querySelectorAll(MODAL_SELECTOR)).some(m => {
-    if (isHiddenInAncestry(m)) return false;
-    const mr = m.getBoundingClientRect();
-    return mr.width >= 2 && mr.height >= 2;
-  });
-
-  function classifyVisibility(el, rect) {
-    const ix0 = Math.max(0, rect.left);
-    const iy0 = Math.max(0, rect.top);
-    const ix1 = Math.min(vw, rect.right);
-    const iy1 = Math.min(vh, rect.bottom);
-    const iw = ix1 - ix0;
-    const ih = iy1 - iy0;
-
+  function classifyVis(el, rect) {
+    const ix0 = Math.max(0, rect.left), iy0 = Math.max(0, rect.top);
+    const ix1 = Math.min(vw, rect.right), iy1 = Math.min(vh, rect.bottom);
+    const iw = ix1 - ix0, ih = iy1 - iy0;
     if (iw >= 2 && ih >= 2) {
-      const samplePoints = [
-        [ix0 + iw * 0.5, iy0 + ih * 0.5],
-        [ix0 + iw * 0.25, iy0 + ih * 0.25],
-        [ix0 + iw * 0.75, iy0 + ih * 0.25],
-        [ix0 + iw * 0.25, iy0 + ih * 0.75],
-        [ix0 + iw * 0.75, iy0 + ih * 0.75],
-      ];
-      for (const [px, py] of samplePoints) {
-        const clampedX = Math.min(vw - 1, Math.max(0, px));
-        const clampedY = Math.min(vh - 1, Math.max(0, py));
-        const hit = document.elementFromPoint(clampedX, clampedY);
-        if (isHitAccepted(hit, el)) {
-          return { status: 'visible', offscreen: null };
-        }
+      const pts = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+      for (const [fx, fy] of pts) {
+        const hit = document.elementFromPoint(Math.min(vw - 1, Math.max(0, ix0 + iw * fx)), Math.min(vh - 1, Math.max(0, iy0 + ih * fy)));
+        if (isHitOk(hit, el)) return { status: 'visible', offscreen: null };
       }
       return { status: 'occluded', offscreen: null };
     }
-
-    // Outside current viewport: separate true horizontal sr-only/hidden vs below/above the fold
-    if (rect.right <= 0 || rect.left >= vw) {
-      return { status: 'hidden', offscreen: null };
-    }
-    if (hasOpenModal && !el.closest(MODAL_SELECTOR)) {
-      return { status: 'occluded', offscreen: null };
-    }
-    const cy = rect.top + rect.height * 0.5;
-    return { status: 'offscreen', offscreen: cy < 0 ? 'above' : 'below' };
+    if (rect.right <= 0 || rect.left >= vw) return { status: 'hidden', offscreen: null };
+    if (hasOpenModal && !el.closest(MODAL_SEL)) return { status: 'occluded', offscreen: null };
+    return { status: 'offscreen', offscreen: (rect.top + rect.height * 0.5) < 0 ? 'above' : 'below' };
   }
 
   function resolveZone(el) {
-    if (el.closest('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')) {
-      return 'modal';
-    }
+    if (el.closest(MODAL_SEL)) return 'modal';
     if (el.closest('header, [role="banner"]')) return 'header';
     if (el.closest('aside, [role="complementary"]')) return 'sidebar';
     if (el.closest('footer, [role="contentinfo"]')) return 'footer';
-    const navEl = el.closest('nav, [role="navigation"]');
-    if (navEl) {
-      const nr = navEl.getBoundingClientRect();
-      if (nr.height > nr.width * 1.1 && nr.left <= vw * 0.25 && nr.right <= vw * 0.45) {
-        return 'sidebar';
-      }
-      if (nr.top <= 160) {
-        return 'header';
-      }
+    const nav = el.closest('nav, [role="navigation"]');
+    if (nav) {
+      const nr = nav.getBoundingClientRect();
+      if (nr.height > nr.width * 1.1 && nr.left <= vw * 0.25 && nr.right <= vw * 0.45) return 'sidebar';
+      if (nr.top <= 160) return 'header';
     }
     return 'main';
   }
 
   function resolveRole(el) {
-    const explicit = cleanText(el.getAttribute('role')).split(/\s+/)[0].toLowerCase();
-    if (explicit) return explicit;
+    const exp = clean(el.getAttribute('role')).split(/\s+/)[0].toLowerCase();
+    if (exp) return exp;
     const tag = el.tagName.toLowerCase();
     if (tag === 'a') return el.hasAttribute('href') ? 'link' : 'generic';
     if (tag === 'button') return 'button';
     if (tag === 'textarea') return 'textbox';
-    if (tag === 'select') {
-      return (el.multiple || (el.size && el.size > 1)) ? 'listbox' : 'combobox';
-    }
-    if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') return 'heading';
+    if (tag === 'select') return (el.multiple || (el.size && el.size > 1)) ? 'listbox' : 'combobox';
+    if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (tag === 'th') return 'columnheader';
+    if (tag === 'td') return 'cell';
     if (tag === 'input') {
       const t = (el.getAttribute('type') || 'text').toLowerCase();
       if (t === 'button' || t === 'submit' || t === 'reset') return 'button';
-      if (t === 'checkbox') return 'checkbox';
-      if (t === 'radio') return 'radio';
+      if (t === 'checkbox' || t === 'radio') return t;
       if (t === 'search') return 'searchbox';
       if (t === 'number') return 'spinbutton';
-      if (t === 'range') return 'slider';
       return 'textbox';
     }
-    const live = cleanText(el.getAttribute('aria-live')).toLowerCase();
-    if (live === 'assertive') return 'alert';
-    if (live) return 'status';
-    return tag;
+    const live = clean(el.getAttribute('aria-live')).toLowerCase();
+    return live === 'assertive' ? 'alert' : (live ? 'status' : tag);
   }
 
-  function visibleTextExcludingSvg(root) {
-    const parts = [];
-    function walk(node) {
-      if (!node) return;
-      if (node.nodeType === 3) {
-        const t = node.nodeValue;
-        if (t) parts.push(t);
-        return;
-      }
-      if (node.nodeType !== 1) return;
-      const tag = node.tagName.toLowerCase();
-      if (tag === 'svg' || tag === 'script' || tag === 'style' || tag === 'noscript') return;
-      if (node.hidden || node.getAttribute('aria-hidden') === 'true') return;
-      const st = window.getComputedStyle(node);
-      if (st.display === 'none' || st.visibility === 'hidden') return;
-      for (const child of node.childNodes) walk(child);
+  function visText(el) {
+    const clone = el.cloneNode(true);
+    if (clone.querySelectorAll) {
+      for (const bad of clone.querySelectorAll('svg, script, style, noscript')) bad.remove();
     }
-    walk(root);
-    return cleanText(parts.join(' '));
+    return clean(clone.textContent).slice(0, 140);
   }
 
-  function extractIconClassToken(el) {
-    const nodes = [el, ...el.querySelectorAll('svg, i, span')];
-    for (const node of nodes) {
-      const clsAttr = typeof node.className === 'string'
-        ? node.className
-        : (node.getAttribute && node.getAttribute('class')) || '';
-      if (!clsAttr) continue;
-      for (const rawTok of clsAttr.split(/\s+/)) {
-        const m = rawTok.match(ICON_PREFIX_RE);
+  function extractIcon(el) {
+    for (const node of [el, ...el.querySelectorAll('svg, i, span')]) {
+      const cls = typeof node.className === 'string' ? node.className : (node.getAttribute && node.getAttribute('class')) || '';
+      for (const tok of cls.split(/\s+/)) {
+        const m = tok.match(ICON_PREFIX_RE);
         if (!m) continue;
-        const subTokens = m[1]
-          .split(/[-_]+/)
-          .map(s => s.toLowerCase())
-          .filter(s => s && !ICON_NOISE_TOKENS.has(s) && !/^\d+$/.test(s));
-        if (subTokens.length > 0) {
-          return { label: subTokens.join(' '), rawClass: rawTok, onSelf: node === el };
-        }
+        const sub = m[1].split(/[-_]+/).map(s => s.toLowerCase()).filter(s => s && !ICON_NOISE.has(s) && !/^\d+$/.test(s));
+        if (sub.length) return { label: sub.join(' '), rawClass: tok, onSelf: node === el };
       }
     }
     return { label: '', rawClass: '', onSelf: false };
-  }
-
-  function extractAssociatedLabel(el) {
-    if (el.labels && el.labels.length > 0) {
-      const txt = Array.from(el.labels).map(l => visibleTextExcludingSvg(l)).filter(Boolean).join(' ');
-      if (txt) return txt;
-    }
-    const id = el.getAttribute('id');
-    if (id) {
-      try {
-        const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
-        if (lbl) {
-          const txt = visibleTextExcludingSvg(lbl);
-          if (txt) return txt;
-        }
-      } catch (_) {}
-    }
-    return '';
-  }
-
-  function resolveNameAndSource(el, role) {
-    const tag = el.tagName.toLowerCase();
-    const ariaLabel = cleanText(el.getAttribute('aria-label'));
-    if (ariaLabel) return { name: ariaLabel, source: 'aria', iconClass: '', tooltipAttr: '', tooltipVal: '' };
-
-    const labelledBy = cleanText(el.getAttribute('aria-labelledby'));
-    if (labelledBy) {
-      const joined = labelledBy
-        .split(/\s+/)
-        .map(id => document.getElementById(id))
-        .filter(Boolean)
-        .map(n => cleanText(n.textContent))
-        .filter(Boolean)
-        .join(' ');
-      if (joined) return { name: joined, source: 'aria', iconClass: '', tooltipAttr: '', tooltipVal: '' };
-    }
-
-    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-      const assoc = extractAssociatedLabel(el);
-      if (assoc) return { name: assoc, source: 'label', iconClass: '', tooltipAttr: '', tooltipVal: '' };
-      const itype = (el.getAttribute('type') || 'text').toLowerCase();
-      if ((itype === 'submit' || itype === 'button' || itype === 'reset') && cleanText(el.value)) {
-        return { name: cleanText(el.value), source: 'text', iconClass: '', tooltipAttr: '', tooltipVal: '' };
-      }
-    } else {
-      const visText = visibleTextExcludingSvg(el);
-      if (visText) return { name: visText.slice(0, 140), source: 'text', iconClass: '', tooltipAttr: '', tooltipVal: '' };
-    }
-
-    const titleAttr = cleanText(el.getAttribute('title'));
-    if (titleAttr) return { name: titleAttr, source: 'tooltip', iconClass: '', tooltipAttr: 'title', tooltipVal: titleAttr };
-
-    const dataTooltip = cleanText(el.getAttribute('data-tooltip'));
-    if (dataTooltip) return { name: dataTooltip, source: 'tooltip', iconClass: '', tooltipAttr: 'data-tooltip', tooltipVal: dataTooltip };
-
-    const origTitle = cleanText(el.getAttribute('data-original-title'));
-    if (origTitle) return { name: origTitle, source: 'tooltip', iconClass: '', tooltipAttr: 'data-original-title', tooltipVal: origTitle };
-
-    const svgTitleNode = el.querySelector('svg title');
-    if (svgTitleNode && cleanText(svgTitleNode.textContent)) {
-      return { name: cleanText(svgTitleNode.textContent), source: 'svg_title', iconClass: '', tooltipAttr: '', tooltipVal: '' };
-    }
-    const svgAria = el.querySelector('svg[aria-label]');
-    if (svgAria && cleanText(svgAria.getAttribute('aria-label'))) {
-      return { name: cleanText(svgAria.getAttribute('aria-label')), source: 'svg_title', iconClass: '', tooltipAttr: '', tooltipVal: '' };
-    }
-
-    const imgAlt = el.querySelector('img[alt]');
-    if (imgAlt && cleanText(imgAlt.getAttribute('alt'))) {
-      return { name: cleanText(imgAlt.getAttribute('alt')), source: 'aria', iconClass: '', tooltipAttr: '', tooltipVal: '' };
-    }
-
-    const iconInfo = extractIconClassToken(el);
-    if (iconInfo.label) {
-      return {
-        name: iconInfo.label,
-        source: 'icon_class',
-        iconClass: iconInfo.rawClass,
-        iconOnSelf: iconInfo.onSelf,
-        tooltipAttr: '',
-        tooltipVal: '',
-      };
-    }
-
-    if (tag === 'input' || tag === 'textarea') {
-      const ph = cleanText(el.getAttribute('placeholder'));
-      if (ph) return { name: ph, source: 'placeholder', iconClass: '', tooltipAttr: '', tooltipVal: '' };
-    }
-
-    const nameAttr = cleanText(el.getAttribute('name'));
-    if (nameAttr) return { name: nameAttr, source: 'attr', iconClass: '', tooltipAttr: '', tooltipVal: '' };
-
-    if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'password') {
-      return { name: 'password', source: 'attr', iconClass: '', tooltipAttr: '', tooltipVal: '' };
-    }
-
-    return { name: '', source: 'none', iconClass: '', tooltipAttr: '', tooltipVal: '' };
   }
 
   function extractStates(el, role) {
     const tag = el.tagName.toLowerCase();
     const itype = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
     const states = {};
-
-    if (el.hasAttribute('aria-expanded')) {
-      states.expanded = el.getAttribute('aria-expanded') === 'true';
-    }
+    if (el.hasAttribute('aria-expanded')) states.expanded = el.getAttribute('aria-expanded') === 'true';
     if (el.hasAttribute('aria-haspopup')) {
-      const hp = cleanText(el.getAttribute('aria-haspopup')).toLowerCase();
-      if (hp && hp !== 'false') {
-        states.haspopup = hp === 'true' ? true : hp;
-      }
+      const hp = clean(el.getAttribute('aria-haspopup')).toLowerCase();
+      if (hp && hp !== 'false') states.haspopup = hp === 'true' ? true : hp;
     }
-    const isDisabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
-    if (isDisabled) states.disabled = true;
-
-    const isReadonly = Boolean(el.readOnly) || el.getAttribute('aria-readonly') === 'true';
-    if (isReadonly) states.readonly = true;
-
+    const disabled = Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true';
+    if (disabled) states.disabled = true;
+    const readonly = Boolean(el.readOnly) || el.getAttribute('aria-readonly') === 'true';
+    if (readonly) states.readonly = true;
     if (role === 'checkbox' || role === 'radio' || role === 'switch' || el.hasAttribute('aria-checked')) {
-      if (el.indeterminate || el.getAttribute('aria-checked') === 'mixed') {
-        states.checked = 'mixed';
-      } else if (typeof el.checked === 'boolean' && (tag === 'input')) {
-        states.checked = Boolean(el.checked);
-      } else {
-        states.checked = el.getAttribute('aria-checked') === 'true';
-      }
+      if (el.indeterminate || el.getAttribute('aria-checked') === 'mixed') states.checked = 'mixed';
+      else if (typeof el.checked === 'boolean' && tag === 'input') states.checked = Boolean(el.checked);
+      else states.checked = el.getAttribute('aria-checked') === 'true';
     }
-
-    if (el.hasAttribute('aria-selected')) {
-      states.selected = el.getAttribute('aria-selected') === 'true';
-    }
-
-    if (Boolean(el.required) || el.getAttribute('aria-required') === 'true') {
-      states.required = true;
-    }
-
-    const ariaInvalid = cleanText(el.getAttribute('aria-invalid')).toLowerCase();
-    if (ariaInvalid && ariaInvalid !== 'false') {
-      states.invalid = true;
-    }
-
-    const nonTextInputs = new Set(['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'hidden']);
-    const isEditableControl =
-      (!isDisabled && !isReadonly) &&
-      (tag === 'textarea' ||
-       tag === 'select' ||
-       (tag === 'input' && !nonTextInputs.has(itype)) ||
-       el.isContentEditable);
-    if (isEditableControl) {
-      states.editable = true;
-    }
-
-    if (tag === 'input' && !nonTextInputs.has(itype)) {
-      const rawVal = el.value || '';
-      if (itype === 'password') {
-        states.current_value = rawVal.length > 0 ? '[REDACTED]' : '';
-      } else {
-        states.current_value = rawVal.slice(0, 120);
-      }
+    if (el.hasAttribute('aria-selected')) states.selected = el.getAttribute('aria-selected') === 'true';
+    if (Boolean(el.required) || el.getAttribute('aria-required') === 'true') states.required = true;
+    const inv = clean(el.getAttribute('aria-invalid')).toLowerCase();
+    if (inv && inv !== 'false') states.invalid = true;
+    const editable = (!disabled && !readonly) && (tag === 'textarea' || tag === 'select' || (tag === 'input' && !NON_TEXT_INPUTS.has(itype)) || el.isContentEditable);
+    if (editable) states.editable = true;
+    if (tag === 'input' && !NON_TEXT_INPUTS.has(itype)) {
+      const v = el.value || '';
+      states.current_value = itype === 'password' ? (v.length > 0 ? '[REDACTED]' : '') : v.slice(0, 120);
     } else if (tag === 'textarea') {
-      const rawVal = el.value || '';
-      states.current_value = rawVal.slice(0, 120);
+      states.current_value = (el.value || '').slice(0, 120);
     } else if (tag === 'select') {
-      const idx = el.selectedIndex;
-      const opt = idx >= 0 && el.options ? el.options[idx] : null;
-      const val = cleanText(opt ? (opt.text || opt.value) : el.value);
-      states.current_value = val ? val.slice(0, 120) : '';
-      if (el.options && el.options.length > 0) {
-        const optList = [];
-        let totalVisibleOpts = 0;
-        for (const o of Array.from(el.options)) {
-          if (o.hidden || (o.disabled && !o.selected)) continue;
-          const oStyle = window.getComputedStyle(o);
-          if (oStyle && oStyle.display === 'none') continue;
-          const lbl = cleanText(o.text || o.label || '');
-          const oval = cleanText(o.value || '');
-          if (!lbl && !oval) continue;
-          totalVisibleOpts += 1;
-          if (optList.length < 25) {
-            optList.push((lbl || oval).slice(0, 80));
-          }
-        }
-        if (totalVisibleOpts > 25) {
-          optList.push(`... (+${totalVisibleOpts - 25} more)`);
-        }
-        if (optList.length > 0) {
-          states.options = optList;
-        }
+      const opt = el.selectedIndex >= 0 && el.options ? el.options[el.selectedIndex] : null;
+      states.current_value = clean(opt ? (opt.text || opt.value) : el.value).slice(0, 120);
+      const opts = [];
+      for (const o of Array.from(el.options || [])) {
+        if (o.hidden || (o.disabled && !o.selected)) continue;
+        const lbl = clean(o.text || o.label || o.value);
+        if (lbl && opts.length < 25) opts.push(lbl.slice(0, 80));
       }
-    } else if (isEditableControl && (role === 'textbox' || role === 'searchbox' || role === 'spinbutton' || role === 'combobox')) {
-      states.current_value = cleanText(el.textContent).slice(0, 120);
+      if (opts.length) states.options = opts;
+    } else if (editable && ['textbox', 'searchbox', 'spinbutton', 'combobox'].includes(role)) {
+      states.current_value = clean(el.textContent).slice(0, 120);
     }
-
     return states;
+  }
+
+  function extractScope(el) {
+    const sc = el.closest('li, [role="listitem"], tr, [role="row"], article, [role="article"], fieldset, [role="group"], section[aria-label], [role="region"], dialog[open], [role="dialog"]');
+    if (!sc || sc === el) return { role: '', text: '' };
+    const t = sc.tagName.toLowerCase();
+    const exp = clean(sc.getAttribute('role')).split(/\s+/)[0].toLowerCase();
+    const role = (t === 'li' || exp === 'listitem') ? 'listitem'
+      : (t === 'tr' || exp === 'row') ? 'row'
+      : (t === 'article' || exp === 'article') ? 'article'
+      : (t === 'fieldset' || exp === 'group') ? 'group'
+      : (t === 'dialog' || exp === 'dialog') ? 'dialog'
+      : (t === 'section' || exp === 'region') ? 'region' : '';
+    if (!role) return { role: '', text: '' };
+    let text = '';
+    if (role === 'row') {
+      for (const c of sc.querySelectorAll('td, th, [role="cell"], [role="gridcell"]')) {
+        const ct = visText(c);
+        if (ct && ct.length >= 2 && !/^\$?\d+(?:[.,]\d+)?$/.test(ct)) { text = ct.slice(0, 80); break; }
+      }
+    } else if (['article', 'region', 'dialog'].includes(role)) {
+      const h = sc.querySelector('h1, h2, h3, h4, h5, h6, [role="heading"]');
+      if (h) text = visText(h).slice(0, 80);
+    }
+    return { role, text: text || visText(sc).slice(0, 80) };
   }
 
   function computeDomPath(el) {
     const segs = [];
     let cur = el;
     while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
-      const tag = cur.tagName.toLowerCase();
-      if (cur === document.body) {
-        segs.push('body');
-        break;
-      }
-      let idx = 1;
-      let sib = cur.previousElementSibling;
-      while (sib) {
-        if (sib.tagName === cur.tagName) idx += 1;
-        sib = sib.previousElementSibling;
-      }
-      segs.push(`${tag}:${idx}`);
+      if (cur === document.body) { segs.push('body'); break; }
+      let idx = 1, sib = cur.previousElementSibling;
+      while (sib) { if (sib.tagName === cur.tagName) idx++; sib = sib.previousElementSibling; }
+      segs.push(`${cur.tagName.toLowerCase()}:${idx}`);
       cur = cur.parentElement;
     }
     return segs.reverse().join('>');
   }
 
-  function computeUniqueCssFallback(el, tag, iconClass, iconOnSelf, tooltipAttr, tooltipVal, domPath) {
-    const testAttrs = ['data-testid', 'data-test', 'data-cy', 'data-qa'];
-    for (const ta of testAttrs) {
-      const tv = cleanText(el.getAttribute(ta));
+  function stableCssFallback(el, tag, iconInfo, tipAttr, tipVal) {
+    for (const ta of ['data-testid', 'data-test', 'data-cy', 'data-qa']) {
+      const tv = clean(el.getAttribute(ta));
       if (tv) {
         const sel = `[${ta}=${JSON.stringify(tv)}]`;
         try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
       }
     }
-    const elId = cleanText(el.getAttribute('id'));
+    const elId = clean(el.getAttribute('id'));
     if (elId && !/\d{5,}/.test(elId)) {
       const sel = `#${CSS.escape(elId)}`;
       try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
     }
-    if (tooltipAttr && tooltipVal) {
-      const sel = `${tag}[${tooltipAttr}=${JSON.stringify(tooltipVal)}]`;
+    if (tipAttr && tipVal) {
+      const sel = `${tag}[${tipAttr}=${JSON.stringify(tipVal)}]`;
       try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
     }
-    if (iconClass) {
-      const sel = iconOnSelf
-        ? `${tag}.${CSS.escape(iconClass)}`
-        : `${tag}:has(.${CSS.escape(iconClass)})`;
+    if (iconInfo.rawClass) {
+      const sel = iconInfo.onSelf ? `${tag}.${CSS.escape(iconInfo.rawClass)}` : `${tag}:has(.${CSS.escape(iconInfo.rawClass)})`;
       try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
     }
-    const nameAttr = cleanText(el.getAttribute('name'));
+    const nameAttr = clean(el.getAttribute('name'));
     if (nameAttr) {
       const sel = `${tag}[name=${JSON.stringify(nameAttr)}]`;
       try { if (document.querySelectorAll(sel).length === 1) return sel; } catch (_) {}
     }
-    if (domPath) {
-      const cssFromPath = domPath
-        .split('>')
-        .map(seg => {
-          if (seg === 'body') return 'body';
-          const parts = seg.split(':');
-          return parts.length === 2 ? `${parts[0]}:nth-of-type(${parts[1]})` : seg;
-        })
-        .join(' > ');
-      try { if (document.querySelectorAll(cssFromPath).length === 1) return cssFromPath; } catch (_) {}
-    }
     return '';
   }
 
-  function extractInlineCheckableLabel(el) {
-    if (!isNativeCheckable(el)) return '';
-    let sib = el.nextSibling;
-    while (sib) {
-      if (sib.nodeType === 3) {
-        const t = cleanText(sib.nodeValue);
-        if (t) return t.slice(0, 80);
-      } else if (sib.nodeType === 1) {
-        const stag = sib.tagName.toLowerCase();
-        if (stag === 'input' || stag === 'br' || stag === 'select' || stag === 'textarea' || stag === 'button') break;
-        const t = visibleTextExcludingSvg(sib);
-        if (t) return t.slice(0, 80);
-      }
-      sib = sib.nextSibling;
+  function probeNameHint(el, role, iconInfo) {
+    const tag = el.tagName.toLowerCase();
+    const aria = clean(el.getAttribute('aria-label'));
+    if (aria) return { name: aria, source: 'aria', tipAttr: '', tipVal: '' };
+    const lblBy = clean(el.getAttribute('aria-labelledby'));
+    if (lblBy) {
+      const joined = lblBy.split(/\s+/).map(id => document.getElementById(id)).filter(Boolean).map(n => clean(n.textContent)).filter(Boolean).join(' ');
+      if (joined) return { name: joined, source: 'aria', tipAttr: '', tipVal: '' };
     }
-    let prev = el.previousSibling;
-    while (prev) {
-      if (prev.nodeType === 3) {
-        const t = cleanText(prev.nodeValue);
-        if (t) return t.slice(0, 80);
-      } else if (prev.nodeType === 1) {
-        break;
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+      if (el.labels && el.labels.length) {
+        const ltxt = Array.from(el.labels).map(l => visText(l)).filter(Boolean).join(' ');
+        if (ltxt) return { name: ltxt, source: 'label', tipAttr: '', tipVal: '' };
       }
-      prev = prev.previousSibling;
+      const itype = (el.getAttribute('type') || 'text').toLowerCase();
+      if (['submit', 'button', 'reset'].includes(itype) && clean(el.value)) return { name: clean(el.value), source: 'text', tipAttr: '', tipVal: '' };
+    } else {
+      const vt = visText(el);
+      if (vt) return { name: vt, source: 'text', tipAttr: '', tipVal: '' };
     }
-    return cleanText(el.getAttribute('value')).slice(0, 80);
+    for (const ta of ['title', 'data-tooltip', 'data-original-title']) {
+      const tv = clean(el.getAttribute(ta));
+      if (tv) return { name: tv, source: 'tooltip', tipAttr: ta, tipVal: tv };
+    }
+    const svgT = el.querySelector('svg title');
+    if (svgT && clean(svgT.textContent)) return { name: clean(svgT.textContent), source: 'svg_title', tipAttr: '', tipVal: '' };
+    const svgA = el.querySelector('svg[aria-label]');
+    if (svgA && clean(svgA.getAttribute('aria-label'))) return { name: clean(svgA.getAttribute('aria-label')), source: 'svg_title', tipAttr: '', tipVal: '' };
+    const imgAlt = el.querySelector('img[alt]');
+    if (imgAlt && clean(imgAlt.getAttribute('alt'))) return { name: clean(imgAlt.getAttribute('alt')), source: 'aria', tipAttr: '', tipVal: '' };
+    if (iconInfo.label) return { name: iconInfo.label, source: 'icon_class', tipAttr: '', tipVal: '' };
+    if (tag === 'input' || tag === 'textarea') {
+      const ph = clean(el.getAttribute('placeholder'));
+      if (ph) return { name: ph, source: 'placeholder', tipAttr: '', tipVal: '' };
+    }
+    const na = clean(el.getAttribute('name'));
+    if (na) return { name: na, source: 'attr', tipAttr: '', tipVal: '' };
+    if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'password') return { name: 'password', source: 'attr', tipAttr: '', tipVal: '' };
+    return { name: '', source: 'none', tipAttr: '', tipVal: '' };
   }
 
-  function extractContainerScope(el) {
-    const scopeEl = el.closest(
-      'li, [role="listitem"], tr, [role="row"], article, [role="article"], fieldset, [role="group"], section[aria-label], [role="region"], dialog[open], [role="dialog"]'
-    );
-    if (!scopeEl || scopeEl === el) return { containerRole: '', containerText: '' };
-    const tag = scopeEl.tagName.toLowerCase();
-    const explicit = cleanText(scopeEl.getAttribute('role')).split(/\s+/)[0].toLowerCase();
-    let containerRole = '';
-    if (tag === 'li' || explicit === 'listitem') containerRole = 'listitem';
-    else if (tag === 'tr' || explicit === 'row') containerRole = 'row';
-    else if (tag === 'article' || explicit === 'article') containerRole = 'article';
-    else if (tag === 'fieldset' || explicit === 'group') containerRole = 'group';
-    else if (tag === 'dialog' || explicit === 'dialog') containerRole = 'dialog';
-    else if (tag === 'section' || explicit === 'region') containerRole = 'region';
-    if (!containerRole) return { containerRole: '', containerText: '' };
+  let hiddenCount = 0, occludedCount = 0, offscreenCount = 0;
+  const namedLinkHrefs = [];
+  const meta = [];
 
-    let containerText = '';
-    if (containerRole === 'row') {
-      const cells = Array.from(scopeEl.querySelectorAll('td, th, [role="cell"], [role="gridcell"]'));
-      for (const c of cells) {
-        const ct = visibleTextExcludingSvg(c);
-        if (ct && ct.length >= 2 && !/^\$?\d+(?:[.,]\d+)?$/.test(ct)) {
-          containerText = ct.slice(0, 80);
-          break;
-        }
-      }
-    } else if (containerRole === 'article' || containerRole === 'region' || containerRole === 'dialog') {
-      const heading = scopeEl.querySelector('h1, h2, h3, h4, h5, h6, [role="heading"]');
-      if (heading) {
-        containerText = visibleTextExcludingSvg(heading).slice(0, 80);
-      }
-    }
-    if (!containerText) {
-      containerText = visibleTextExcludingSvg(scopeEl).slice(0, 80);
-    }
-    return { containerRole, containerText };
-  }
-
-  function buildLocatorHintAndBaseKey(el, role, name, source, zone, cssFallback, tooltipAttr, tooltipVal) {
-    const testIdVal = cleanText(el.getAttribute('data-testid'));
-    if (testIdVal) {
-      return {
-        locatorHint: `testid=${JSON.stringify(testIdVal)}`,
-        baseKey: `${zone}|testid:${testIdVal}`,
-        testId: testIdVal,
-        testIdAttr: 'data-testid',
-      };
-    }
-    let secondaryTestId = '';
-    let secondaryTestAttr = '';
-    for (const ta of ['data-test', 'data-cy', 'data-qa']) {
-      const tv = cleanText(el.getAttribute(ta));
-      if (tv) {
-        secondaryTestId = tv;
-        secondaryTestAttr = ta;
-        break;
-      }
-    }
-    const elId = cleanText(el.getAttribute('id'));
-    const stableId = elId && !/\d{5,}/.test(elId) ? elId : '';
-    if (source === 'label' && name) {
-      return {
-        locatorHint: `label=${JSON.stringify(name)}`,
-        baseKey: `${zone}|label:${role}:${name}`,
-        testId: secondaryTestId,
-        testIdAttr: secondaryTestAttr,
-      };
-    }
-    if (source === 'placeholder' && name) {
-      return {
-        locatorHint: `placeholder=${JSON.stringify(name)}`,
-        baseKey: `${zone}|placeholder:${role}:${name}`,
-        testId: secondaryTestId,
-        testIdAttr: secondaryTestAttr,
-      };
-    }
-    if (source === 'tooltip' && tooltipAttr === 'title' && tooltipVal) {
-      return {
-        locatorHint: `title=${JSON.stringify(tooltipVal)}`,
-        baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|title:${role}:${tooltipVal}`,
-        testId: secondaryTestId,
-        testIdAttr: secondaryTestAttr,
-      };
-    }
-    if (source === 'icon_class' || source === 'tooltip' || source === 'attr') {
-      const execHint = cssFallback ? `css=${cssFallback}` : (stableId ? `css=#${stableId}` : `role=${role}`);
-      return {
-        locatorHint: execHint,
-        baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|css:${cssFallback || (role + ':' + name)}`,
-        testId: secondaryTestId,
-        testIdAttr: secondaryTestAttr,
-      };
-    }
-    if (role === 'text' && name) {
-      return {
-        locatorHint: `text=${JSON.stringify(name)}`,
-        baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|text:${name}`,
-        testId: secondaryTestId,
-        testIdAttr: secondaryTestAttr,
-      };
-    }
-    if (name && (source === 'aria' || source === 'text' || source === 'svg_title')) {
-      return {
-        locatorHint: `role=${role}[name=${JSON.stringify(name)}]`,
-        baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|role:${role}:${name}`,
-        testId: secondaryTestId,
-        testIdAttr: secondaryTestAttr,
-      };
-    }
-    if (cssFallback) {
-      return {
-        locatorHint: `css=${cssFallback}`,
-        baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|css:${cssFallback}`,
-        testId: secondaryTestId,
-        testIdAttr: secondaryTestAttr,
-      };
-    }
-    return {
-      locatorHint: `role=${role}`,
-      baseKey: `${zone}|role:${role}`,
-      testId: secondaryTestId,
-      testIdAttr: secondaryTestAttr,
-    };
-  }
-
-  const candidates = Array.from(document.querySelectorAll(CANDIDATE_SELECTOR));
-  const namedLinkHrefs = new Set();
-  for (const el of candidates) {
-    if (el.tagName.toLowerCase() === 'a' && el.hasAttribute('href') && !isHiddenInAncestry(el)) {
-      const href = cleanText(el.getAttribute('href'));
-      if (href && (visibleTextExcludingSvg(el) || cleanText(el.getAttribute('aria-label')))) {
-        namedLinkHrefs.add(href);
-      }
-    }
-  }
-  const collectedSet = new Set();
-  const collectedTextKeys = new Set();
-  let hiddenCount = 0;
-  let occludedCount = 0;
-  let offscreenCount = 0;
-  const rawVisible = [];
-  const keyCounts = new Map();
-
-  for (const el of candidates) {
-    if (el.tagName.toLowerCase() === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') {
-      continue;
-    }
-    if (isHiddenInAncestry(el)) {
-      hiddenCount += 1;
-      continue;
-    }
+  for (const el of Array.from(document.querySelectorAll(PROBE_SELECTOR))) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') continue;
+    if (isHidden(el)) { hiddenCount++; continue; }
     const rect = el.getBoundingClientRect();
-    if (rect.width < 2 || rect.height < 2) {
-      hiddenCount += 1;
-      continue;
-    }
-    const vis = classifyVisibility(el, rect);
-    if (vis.status === 'hidden') {
-      hiddenCount += 1;
-      continue;
-    }
-    if (vis.status === 'occluded') {
-      occludedCount += 1;
-      continue;
-    }
-    if (vis.status === 'offscreen') {
-      offscreenCount += 1;
-    }
+    if (rect.width < 2 || rect.height < 2) { hiddenCount++; continue; }
+    const vis = classifyVis(el, rect);
+    if (vis.status === 'hidden') { hiddenCount++; continue; }
+    if (vis.status === 'occluded') { occludedCount++; continue; }
+    if (vis.status === 'offscreen') offscreenCount++;
 
-    const zone = resolveZone(el);
     const role = resolveRole(el);
-    const nameInfo = resolveNameAndSource(el, role);
-    const { name, source } = nameInfo;
-    // Skip unnamed image-wrapper duplicate <a> links when a named accessible <a> with the same href exists
-    if (role === 'link' && !name && source === 'none') {
-      const href = cleanText(el.getAttribute('href'));
-      if (href && namedLinkHrefs.has(href)) {
-        continue;
+    // Skip table cells whose sole visible content is already captured as interactive child controls
+    if (role === 'cell' || role === 'columnheader') {
+      const vt = visText(el);
+      if (!vt || vt.length > 160) continue;
+      const kids = Array.from(el.querySelectorAll('a, button, input, select, textarea, [role="button"], [role="link"]')).filter(k => !isHidden(k));
+      if (kids.length > 0) {
+        const kidTxt = clean(kids.map(k => visText(k)).filter(Boolean).join(' '));
+        if (kidTxt && kidTxt.toLowerCase() === vt.toLowerCase()) continue;
       }
     }
-    const states = extractStates(el, role);
-    const scopeInfo = extractContainerScope(el);
-    if (role === 'checkbox' || role === 'radio') {
-      const lacksAccessibleName = !name || source === 'attr' || source === 'none';
-      const inlineLbl = lacksAccessibleName ? extractInlineCheckableLabel(el) : '';
-      if (inlineLbl) {
-        states.context = inlineLbl;
-      } else if (lacksAccessibleName && scopeInfo.containerText) {
-        states.context = scopeInfo.containerText;
-      }
-    } else if (role === 'spinbutton' && (!name || source === 'attr' || source === 'none') && scopeInfo.containerText) {
-      states.context = scopeInfo.containerText;
-    }
-    const bbox = [
-      Math.round(rect.left),
-      Math.round(rect.top),
-      Math.round(rect.width),
-      Math.round(rect.height),
-    ];
-    const tag = el.tagName.toLowerCase();
-    const domPath = computeDomPath(el);
-    const cssFallback = computeUniqueCssFallback(
-      el,
-      tag,
-      nameInfo.iconClass || '',
-      Boolean(nameInfo.iconOnSelf),
-      nameInfo.tooltipAttr || '',
-      nameInfo.tooltipVal || '',
-      domPath
-    );
-    const { locatorHint, baseKey, testId, testIdAttr } = buildLocatorHintAndBaseKey(
-      el,
-      role,
-      name,
-      source,
-      zone,
-      cssFallback,
-      nameInfo.tooltipAttr || '',
-      nameInfo.tooltipVal || ''
-    );
-    const seen = (keyCounts.get(baseKey) || 0) + 1;
-    keyCounts.set(baseKey, seen);
-    const stableKey = seen === 1 ? baseKey : `${baseKey}#${seen}`;
-
-    collectedSet.add(el);
-    if (name) collectedTextKeys.add(`${zone}|${name.toLowerCase()}`);
-
-    rawVisible.push({
-      role,
-      name,
-      tag,
-      zone,
-      bbox,
-      states,
-      stable_key: stableKey,
-      locator_hint: locatorHint,
-      dom_path: domPath,
-      name_source: source,
-      css_fallback: cssFallback,
-      test_id: testId,
-      test_id_attr: testIdAttr,
-      tooltip_attr: nameInfo.tooltipAttr || '',
-      tooltip_val: nameInfo.tooltipVal || '',
-      offscreen: vis.offscreen,
-      container_role: scopeInfo.containerRole || '',
-      container_text: scopeInfo.containerText || '',
-    });
-  }
-
-  // Second pass: collect visible, non-empty HTML table & ARIA data-grid cells
-  const cellCandidates = Array.from(document.querySelectorAll(TABLE_CELL_SELECTOR));
-  for (const el of cellCandidates) {
-    if (collectedSet.has(el)) continue;
-    if (el.closest(INTERACTIVE_ANCESTOR_SELECTOR)) continue;
-    if (isHiddenInAncestry(el)) continue;
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 2 || rect.height < 2) continue;
-
-    const visText = visibleTextExcludingSvg(el);
-    if (!visText || visText.length > 160) continue;
-
-    // Skip cells whose sole visible content is already captured as interactive child control(s)
-    const interactiveKids = Array.from(el.querySelectorAll(INTERACTIVE_ANCESTOR_SELECTOR)).filter(
-      k => !isHiddenInAncestry(k)
-    );
-    if (interactiveKids.length > 0) {
-      const interactiveText = cleanText(
-        interactiveKids.map(k => visibleTextExcludingSvg(k)).filter(Boolean).join(' ')
-      );
-      if (interactiveText && interactiveText.toLowerCase() === visText.toLowerCase()) {
-        continue;
-      }
-    }
-
-    const cVis = classifyVisibility(el, rect);
-    if (cVis.status === 'hidden' || cVis.status === 'occluded') continue;
-    if (cVis.status === 'offscreen') offscreenCount += 1;
-
     const zone = resolveZone(el);
-    const tag = el.tagName.toLowerCase();
-    const explicitRole = cleanText(el.getAttribute('role')).split(/\s+/)[0].toLowerCase();
-    const role = (tag === 'th' || explicitRole === 'columnheader') ? 'columnheader' : 'cell';
-    const scopeInfo = extractContainerScope(el);
-    const domPath = computeDomPath(el);
-    const cssFallback = computeUniqueCssFallback(el, tag, '', false, '', '', domPath);
-    const { locatorHint, baseKey, testId, testIdAttr } = buildLocatorHintAndBaseKey(
-      el,
-      role,
-      visText,
-      'text',
-      zone,
-      cssFallback,
-      '',
-      ''
-    );
-    const seen = (keyCounts.get(baseKey) || 0) + 1;
-    keyCounts.set(baseKey, seen);
-    const stableKey = seen === 1 ? baseKey : `${baseKey}#${seen}`;
+    const iconInfo = extractIcon(el);
+    const nInfo = probeNameHint(el, role, iconInfo);
+    const href = tag === 'a' ? clean(el.getAttribute('href')) : '';
+    if (role === 'link' && href && nInfo.name && nInfo.source !== 'none') namedLinkHrefs.push(href);
 
-    collectedSet.add(el);
-    collectedTextKeys.add(`${zone}|${visText.toLowerCase()}`);
+    const states = extractStates(el, role);
+    const scope = extractScope(el);
+    if ((role === 'checkbox' || role === 'radio') && (!nInfo.name || nInfo.source === 'attr' || nInfo.source === 'none')) {
+      let sib = el.nextSibling, inlineLbl = '';
+      while (sib) {
+        if (sib.nodeType === 3 && clean(sib.nodeValue)) { inlineLbl = clean(sib.nodeValue).slice(0, 80); break; }
+        if (sib.nodeType === 1) {
+          if (['input', 'br', 'select', 'textarea', 'button'].includes(sib.tagName.toLowerCase())) break;
+          const t = visText(sib);
+          if (t) { inlineLbl = t.slice(0, 80); break; }
+        }
+        sib = sib.nextSibling;
+      }
+      if (inlineLbl) states.context = inlineLbl;
+      else if (scope.text) states.context = scope.text;
+    } else if (role === 'spinbutton' && (!nInfo.name || nInfo.source === 'attr' || nInfo.source === 'none') && scope.text) {
+      states.context = scope.text;
+    }
 
-    rawVisible.push({
-      role,
-      name: visText,
-      tag,
-      zone,
-      bbox: [
-        Math.round(rect.left),
-        Math.round(rect.top),
-        Math.round(rect.width),
-        Math.round(rect.height),
-      ],
-      states: {},
-      stable_key: stableKey,
-      locator_hint: locatorHint,
-      dom_path: domPath,
-      name_source: 'text',
-      css_fallback: cssFallback,
+    let testId = '', testIdAttr = '';
+    for (const ta of ['data-testid', 'data-test', 'data-cy', 'data-qa']) {
+      const tv = clean(el.getAttribute(ta));
+      if (tv) { testId = tv; testIdAttr = ta; break; }
+    }
+    const cssFb = stableCssFallback(el, tag, iconInfo, nInfo.tipAttr, nInfo.tipVal);
+    meta.push({
+      role, tag, zone,
+      name: nInfo.name,
+      name_source: nInfo.source,
+      bbox: [Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height)],
+      offscreen: vis.offscreen,
+      states,
       test_id: testId,
       test_id_attr: testIdAttr,
-      tooltip_attr: '',
-      tooltip_val: '',
-      offscreen: cVis.offscreen,
-      container_role: scopeInfo.containerRole || '',
-      container_text: scopeInfo.containerText || '',
+      tooltip_attr: nInfo.tipAttr,
+      tooltip_val: nInfo.tipVal,
+      css_fallback: cssFb,
+      dom_path: computeDomPath(el),
+      href,
+      container_role: scope.role,
+      container_text: scope.text,
+      id_attr: clean(el.getAttribute('id')),
     });
   }
 
-  // Visible leaf text nodes are extracted natively from Playwright's Chromium `aria_snapshot()` in Python.
-  const items = rawVisible.map((item, idx) => ({
-    node_id: `x${idx + 1}`,
-    ...item,
-  }));
-
-  const scrollHeight = Math.round(
-    Math.max(
-      document.documentElement ? document.documentElement.scrollHeight : 0,
-      document.body ? document.body.scrollHeight : 0,
-      vh
-    )
-  );
   return {
     url: window.location.href,
     title: document.title || '',
@@ -1000,21 +529,47 @@ _XRAY_CAPTURE_JS = r"""
     excluded_occluded_count: occludedCount,
     offscreen_count: offscreenCount,
     scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
-    scroll_height: scrollHeight,
+    scroll_height: Math.round(Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0, vh)),
     viewport_height: vh,
-    elements: items,
+    has_open_modal: hasOpenModal,
+    named_link_hrefs: Array.from(new Set(namedLinkHrefs)),
+    elements: meta,
   };
 }
 """
 
 
-_ARIA_TEXT_LINE_RE = re.compile(
-    r"^(\s*)-\s+(text|strong|emphasis|paragraph|generic|status|alert|listitem|term|definition|blockquote)\s*:\s*(.+?)\s*$"
+_ARIA_INTERACTIVE_ROLES: frozenset[str] = frozenset(
+    {
+        "link",
+        "button",
+        "textbox",
+        "searchbox",
+        "combobox",
+        "listbox",
+        "checkbox",
+        "radio",
+        "switch",
+        "spinbutton",
+        "tab",
+        "menuitem",
+        "heading",
+        "cell",
+        "columnheader",
+        "alert",
+        "status",
+    }
 )
-_ARIA_LANDMARK_RE = re.compile(r"^(\s*)-\s+(dialog|alertdialog|banner|navigation|complementary|contentinfo|main)\b")
-_ARIA_INTERACTIVE_PARENT_RE = re.compile(
-    r"^(\s*)-\s+(button|link|textbox|searchbox|combobox|listbox|option|checkbox|radio|switch|menuitem|tab|heading|cell|columnheader)\b"
+_ARIA_NODE_LINE_RE = re.compile(
+    r'^(\s*)-\s+([a-zA-Z][a-zA-Z0-9_-]*)(?:\s+"((?:[^"\\]|\\.)*)")?((?:\s+\[[^\]]+\])*)\s*(?::\s*(.*))?$'
 )
+_ARIA_TEXT_ROLES: frozenset[str] = frozenset(
+    {"text", "strong", "emphasis", "paragraph", "generic", "status", "alert", "listitem", "term", "definition", "blockquote"}
+)
+_ARIA_LANDMARK_ROLES: frozenset[str] = frozenset(
+    {"dialog", "alertdialog", "banner", "navigation", "complementary", "contentinfo", "main"}
+)
+_ARIA_CONTAINER_ROLES: frozenset[str] = frozenset({"row", "listitem", "article", "group", "dialog", "region"})
 
 
 def _unquote_aria_val(raw: str) -> str:
@@ -1027,123 +582,374 @@ def _unquote_aria_val(raw: str) -> str:
     return s
 
 
-def _extract_aria_text_elements(
+def _build_locator_hint_and_key(
+    role: str,
+    name: str,
+    name_source: NameSource,
+    zone: ScreenZone,
+    test_id: str,
+    test_id_attr: str,
+    tooltip_attr: str,
+    tooltip_val: str,
+    css_fallback: str,
+    id_attr: str,
+) -> tuple[str, str]:
+    stable_id = id_attr if (id_attr and not re.search(r"\d{5,}", id_attr)) else ""
+    if test_id and (test_id_attr or "data-testid") == "data-testid":
+        return f"testid={json.dumps(test_id, ensure_ascii=False)}", f"{zone}|testid:{test_id}"
+    if name_source == "label" and name:
+        return f"label={json.dumps(name, ensure_ascii=False)}", f"{zone}|label:{role}:{name}"
+    if name_source == "placeholder" and name:
+        return f"placeholder={json.dumps(name, ensure_ascii=False)}", f"{zone}|placeholder:{role}:{name}"
+    if name_source == "tooltip" and tooltip_attr == "title" and tooltip_val:
+        bk = f"{zone}|id:{stable_id}" if stable_id else f"{zone}|title:{role}:{tooltip_val}"
+        return f"title={json.dumps(tooltip_val, ensure_ascii=False)}", bk
+    if name_source in ("icon_class", "tooltip", "attr"):
+        hint = f"css={css_fallback}" if css_fallback else (f"css=#{stable_id}" if stable_id else f"role={role}")
+        bk = f"{zone}|id:{stable_id}" if stable_id else f"{zone}|css:{css_fallback or (role + ':' + name)}"
+        return hint, bk
+    if role == "text" and name:
+        bk = f"{zone}|id:{stable_id}" if stable_id else f"{zone}|text:{name}"
+        return f"text={json.dumps(name, ensure_ascii=False)}", bk
+    if name and name_source in ("aria", "text", "svg_title"):
+        bk = f"{zone}|id:{stable_id}" if stable_id else f"{zone}|role:{role}:{name}"
+        return f"role={role}[name={json.dumps(name, ensure_ascii=False)}]", bk
+    if css_fallback:
+        bk = f"{zone}|id:{stable_id}" if stable_id else f"{zone}|css:{css_fallback}"
+        return f"css={css_fallback}", bk
+    return f"role={role}", f"{zone}|role:{role}"
+
+
+def _parse_aria_snapshot(
     aria_yaml: str,
-    existing_elements: list[XRayElement],
-    *,
-    max_text_nodes: int = 80,
-) -> list[XRayElement]:
-    """Extract visible text nodes directly from Playwright's native Chromium `aria_snapshot()`."""
+) -> tuple[list[dict[str, Any]], list[tuple[ScreenZone, str, str]]]:
+    """Parse Playwright's native Chromium `aria_snapshot()` into interactive/semantic nodes AND text nodes."""
     if not aria_yaml:
-        return []
+        return [], []
 
-    existing_texts: set[str] = {el.name.strip().lower() for el in existing_elements if (el.name or "").strip()}
-    # Also map existing landmark zones so modal-occluded pages don't leak background text
-    has_modal = any(el.zone == "modal" for el in existing_elements)
+    interactive_nodes: list[dict[str, Any]] = []
+    text_nodes: list[tuple[ScreenZone, str, str]] = []
     zone_stack: list[tuple[int, ScreenZone]] = [(-1, "main")]
-    skip_until_indent: int | None = None
+    container_stack: list[tuple[int, str, str]] = []
+    skip_text_until_indent: int | None = None
     inline_run: list[tuple[int, ScreenZone, str]] = []
-    collected: list[tuple[ScreenZone, str, str]] = []  # (zone, role, text)
 
-    def _flush_inline_run() -> None:
+    def _flush_inline() -> None:
         nonlocal inline_run
         if len(inline_run) >= 2:
-            joined = " ".join(t for _, _, t in inline_run).strip()
-            joined = re.sub(r"\s+", " ", joined)
+            joined = re.sub(r"\s+", " ", " ".join(t for _, _, t in inline_run)).strip()
             if 2 <= len(joined) <= 160:
-                collected.append((inline_run[0][1], "text", joined))
+                text_nodes.append((inline_run[0][1], "text", joined))
         inline_run = []
 
     for raw_line in aria_yaml.splitlines():
         if not raw_line.strip():
             continue
         indent = len(raw_line) - len(raw_line.lstrip(" "))
-        if skip_until_indent is not None:
-            if indent > skip_until_indent:
-                continue
-            skip_until_indent = None
+        m = _ARIA_NODE_LINE_RE.match(raw_line)
+        if not m:
+            _flush_inline()
+            continue
 
+        if skip_text_until_indent is not None and indent <= skip_text_until_indent:
+            skip_text_until_indent = None
         while len(zone_stack) > 1 and indent <= zone_stack[-1][0]:
             zone_stack.pop()
+        while container_stack and indent <= container_stack[-1][0]:
+            container_stack.pop()
 
-        m_lm = _ARIA_LANDMARK_RE.match(raw_line)
-        if m_lm:
-            _flush_inline_run()
-            lm = m_lm.group(2)
+        role = m.group(2).lower()
+        quoted_name = m.group(3)
+        attrs_raw = m.group(4) or ""
+        trailing_val = (m.group(5) or "").strip()
+
+        if quoted_name is not None:
+            try:
+                name = str(json.loads(f'"{quoted_name}"'))
+            except Exception:
+                name = quoted_name
+        else:
+            name = ""
+        name = re.sub(r"\s+", " ", name).strip()
+
+        cur_zone = zone_stack[-1][1]
+
+        if role in _ARIA_LANDMARK_ROLES:
+            _flush_inline()
             z: ScreenZone = (
                 "modal"
-                if lm in ("dialog", "alertdialog")
-                else ("header" if lm == "banner" else ("sidebar" if lm == "complementary" else ("footer" if lm == "contentinfo" else "main")))
+                if role in ("dialog", "alertdialog")
+                else ("header" if role == "banner" else ("sidebar" if role == "complementary" else ("footer" if role == "contentinfo" else "main")))
             )
             zone_stack.append((indent, z))
-            # Landmarks with a single leaf text child render inline in Playwright aria_snapshot, e.g. `- banner: Order Information`
-            rest_after_lm = raw_line[m_lm.end():].strip()
-            if rest_after_lm.startswith(":"):
-                inline_val = re.sub(r"\s+", " ", _unquote_aria_val(rest_after_lm[1:].strip())).strip()
-                if inline_val and not inline_val.startswith("/") and 2 <= len(inline_val) <= 160:
-                    if not (has_modal and z != "modal"):
-                        collected.append((z, "text", inline_val))
+            if role in ("dialog", "alertdialog"):
+                container_stack.append((indent, "dialog", name[:80]))
+            if trailing_val and not trailing_val.startswith("/"):
+                inline_val = re.sub(r"\s+", " ", _unquote_aria_val(trailing_val)).strip()
+                if 2 <= len(inline_val) <= 160:
+                    text_nodes.append((z, "text", inline_val))
             continue
 
-        if _ARIA_INTERACTIVE_PARENT_RE.match(raw_line):
-            _flush_inline_run()
-            skip_until_indent = indent
+        if role in _ARIA_CONTAINER_ROLES:
+            c_txt = name[:80] if name else re.sub(r"\s+", " ", _unquote_aria_val(trailing_val)).strip()[:80]
+            container_stack.append((indent, role, c_txt))
+
+        if role in _ARIA_INTERACTIVE_ROLES:
+            _flush_inline()
+            if not name and trailing_val and not trailing_val.startswith("/"):
+                name = re.sub(r"\s+", " ", _unquote_aria_val(trailing_val)).strip()
+            aria_states: dict[str, Any] = {}
+            if "[disabled]" in attrs_raw:
+                aria_states["disabled"] = True
+            if "[checked]" in attrs_raw:
+                aria_states["checked"] = True
+            elif "[checked=mixed]" in attrs_raw:
+                aria_states["checked"] = "mixed"
+            if "[expanded]" in attrs_raw:
+                aria_states["expanded"] = True
+            if "[selected]" in attrs_raw:
+                aria_states["selected"] = True
+            c_role, c_text = (container_stack[-1][1], container_stack[-1][2]) if container_stack else ("", "")
+            interactive_nodes.append(
+                {
+                    "role": role,
+                    "name": name[:140],
+                    "zone": cur_zone,
+                    "aria_states": aria_states,
+                    "container_role": c_role,
+                    "container_text": c_text,
+                }
+            )
+            skip_text_until_indent = indent
             continue
 
-        m_txt = _ARIA_TEXT_LINE_RE.match(raw_line)
-        if m_txt:
-            kind = m_txt.group(2)
-            val = re.sub(r"\s+", " ", _unquote_aria_val(m_txt.group(3))).strip()
+        if skip_text_until_indent is not None and indent > skip_text_until_indent:
+            continue
+
+        if role in _ARIA_TEXT_ROLES and trailing_val:
+            val = re.sub(r"\s+", " ", _unquote_aria_val(trailing_val)).strip()
             if not val or val.startswith("/") or len(val) < 2 or len(val) > 160:
-                _flush_inline_run()
+                _flush_inline()
                 continue
-            cur_zone = zone_stack[-1][1]
-            if has_modal and cur_zone != "modal":
-                _flush_inline_run()
-                continue
-            role = "alert" if kind == "alert" else ("status" if kind == "status" else "text")
-            if kind in ("text", "strong", "emphasis"):
+            t_role = "alert" if role == "alert" else ("status" if role == "status" else "text")
+            if role in ("text", "strong", "emphasis"):
                 if inline_run and inline_run[-1][0] == indent and inline_run[-1][1] == cur_zone:
                     inline_run.append((indent, cur_zone, val))
                 else:
-                    _flush_inline_run()
+                    _flush_inline()
                     inline_run = [(indent, cur_zone, val)]
             else:
-                _flush_inline_run()
-            collected.append((cur_zone, role, val))
+                _flush_inline()
+            text_nodes.append((cur_zone, t_role, val))
         else:
-            _flush_inline_run()
+            _flush_inline()
 
-    _flush_inline_run()
+    _flush_inline()
+    return interactive_nodes, text_nodes
 
-    added: list[XRayElement] = []
-    seen_lower: set[str] = set(existing_texts)
-    next_idx = len(existing_elements) + 1
-    for z, role, txt in collected:
+
+def _build_elements_from_aria_and_probe(
+    raw_aria: str,
+    probe: dict[str, Any],
+    *,
+    max_text_nodes: int = 80,
+) -> list[XRayElement]:
+    """Build XRayElements with Chromium's native `aria_snapshot()` as PRIMARY source, enriched by live DOM probe."""
+    probe_items: list[dict[str, Any]] = list(probe.get("elements") or [])
+    has_modal = bool(probe.get("has_open_modal")) or any(p.get("zone") == "modal" for p in probe_items)
+    named_link_hrefs: set[str] = set(probe.get("named_link_hrefs") or [])
+    used_probe_indices: set[int] = set()
+
+    def _match_probe(role: str, name: str, zone: ScreenZone) -> dict[str, Any] | None:
+        norm_name = (name or "").strip().lower()
+        # Pass 1: exact (role, name) match
+        if norm_name:
+            for idx, p in enumerate(probe_items):
+                if idx in used_probe_indices:
+                    continue
+                if p.get("role") == role and (p.get("name") or "").strip().lower() == norm_name:
+                    used_probe_indices.add(idx)
+                    return p
+        # Pass 2: exact role + zone match for unnamed or dynamically named controls (e.g. textbox/combobox/spinbutton)
+        if not norm_name:
+            for idx, p in enumerate(probe_items):
+                if idx in used_probe_indices:
+                    continue
+                if p.get("role") == role and (p.get("zone") == zone or zone == "main"):
+                    used_probe_indices.add(idx)
+                    return p
+        # Pass 3: substring match on same role (e.g. ARIA name includes nested badge or whitespace diff)
+        if norm_name:
+            for idx, p in enumerate(probe_items):
+                if idx in used_probe_indices:
+                    continue
+                pname = (p.get("name") or "").strip().lower()
+                if p.get("role") == role and pname and (norm_name in pname or pname in norm_name):
+                    used_probe_indices.add(idx)
+                    return p
+        return None
+
+    aria_interactive, aria_texts = _parse_aria_snapshot(raw_aria)
+    elements: list[XRayElement] = []
+    key_counts: dict[str, int] = {}
+
+    def _alloc_stable_key(base_key: str) -> str:
+        cnt = key_counts.get(base_key, 0) + 1
+        key_counts[base_key] = cnt
+        return base_key if cnt == 1 else f"{base_key}#{cnt}"
+
+    # 1. Primary pass: Native Chromium ARIA interactive/semantic nodes
+    for anode in aria_interactive:
+        role = anode["role"]
+        aria_name = anode["name"]
+        zone: ScreenZone = anode["zone"]
+        matched = _match_probe(role, aria_name, zone)
+
+        # Skip unnamed wrapper links (no accessible name) — prevents brittle positional CSS on image wrappers
+        if role == "link" and not aria_name:
+            if matched is None:
+                continue
+            href = str(matched.get("href") or "")
+            if (href and href in named_link_hrefs) or (not matched.get("test_id") and not matched.get("tooltip_val")):
+                continue
+
+        # If the live hit-testing probe ran and excluded this element (hidden or backdrop-occluded), respect hit-testing
+        if matched is None and probe_items:
+            continue
+
+        eff_zone: ScreenZone = matched["zone"] if matched else zone
+        eff_name = aria_name or (str(matched.get("name") or "") if matched else "")
+        if aria_name:
+            if role in ("alert", "status", "heading", "cell", "columnheader", "text") and (
+                not matched or matched.get("name_source") == "text"
+            ):
+                eff_source = "text"
+            elif matched and matched.get("name_source") == "label":
+                eff_source = "label"
+            else:
+                eff_source = "aria"
+        elif matched:
+            eff_source = matched.get("name_source") or "none"
+        else:
+            eff_source = "none"
+
+        merged_states: dict[str, Any] = dict(anode.get("aria_states") or {})
+        if matched and matched.get("states"):
+            merged_states.update(matched["states"])
+        bbox_raw = matched.get("bbox") if matched else [0, 0, 0, 0]
+        test_id = str(matched.get("test_id") or "") if matched else ""
+        test_id_attr = str(matched.get("test_id_attr") or "") if matched else ""
+        tip_attr = str(matched.get("tooltip_attr") or "") if matched else ""
+        tip_val = str(matched.get("tooltip_val") or "") if matched else ""
+        css_fb = str(matched.get("css_fallback") or "") if matched else ""
+        id_attr = str(matched.get("id_attr") or "") if matched else ""
+        c_role = (str(matched.get("container_role") or "") if matched else "") or anode.get("container_role") or ""
+        c_text = (str(matched.get("container_text") or "") if matched else "") or anode.get("container_text") or ""
+
+        loc_hint, base_key = _build_locator_hint_and_key(
+            role, eff_name, eff_source, eff_zone, test_id, test_id_attr, tip_attr, tip_val, css_fb, id_attr
+        )
+        elements.append(
+            XRayElement(
+                node_id=f"x{len(elements) + 1}",
+                role=role,
+                name=eff_name,
+                tag=str(matched.get("tag") or role) if matched else role,
+                zone=eff_zone,
+                bbox=(int(bbox_raw[0]), int(bbox_raw[1]), int(bbox_raw[2]), int(bbox_raw[3])),
+                states=merged_states,
+                stable_key=_alloc_stable_key(base_key),
+                locator_hint=loc_hint,
+                dom_path=str(matched.get("dom_path") or "") if matched else "",
+                name_source=eff_source,
+                css_fallback=css_fb,
+                test_id=test_id,
+                test_id_attr=test_id_attr,
+                tooltip_attr=tip_attr,
+                tooltip_val=tip_val,
+                offscreen=matched.get("offscreen") if matched else None,
+                container_role=c_role,
+                container_text=c_text,
+            )
+        )
+
+    # 2. Secondary pass: Genuinely nameless/special live controls from probe (icon buttons, opacity:0 checkables, fallback if aria_snapshot empty)
+    for idx, p in enumerate(probe_items):
+        if idx in used_probe_indices:
+            continue
+        role = str(p.get("role") or "")
+        name = str(p.get("name") or "")
+        src: NameSource = p.get("name_source") or "none"
+        href = str(p.get("href") or "")
+        if role == "link" and (not name or src == "none"):
+            if (href and href in named_link_hrefs) or (not p.get("test_id") and not p.get("tooltip_val")):
+                continue
+        zone = p["zone"]
+        bbox_raw = p.get("bbox") or [0, 0, 0, 0]
+        test_id = str(p.get("test_id") or "")
+        test_id_attr = str(p.get("test_id_attr") or "")
+        tip_attr = str(p.get("tooltip_attr") or "")
+        tip_val = str(p.get("tooltip_val") or "")
+        css_fb = str(p.get("css_fallback") or "")
+        id_attr = str(p.get("id_attr") or "")
+        loc_hint, base_key = _build_locator_hint_and_key(
+            role, name, src, zone, test_id, test_id_attr, tip_attr, tip_val, css_fb, id_attr
+        )
+        elements.append(
+            XRayElement(
+                node_id=f"x{len(elements) + 1}",
+                role=role,
+                name=name,
+                tag=str(p.get("tag") or role),
+                zone=zone,
+                bbox=(int(bbox_raw[0]), int(bbox_raw[1]), int(bbox_raw[2]), int(bbox_raw[3])),
+                states=dict(p.get("states") or {}),
+                stable_key=_alloc_stable_key(base_key),
+                locator_hint=loc_hint,
+                dom_path=str(p.get("dom_path") or ""),
+                name_source=src,
+                css_fallback=css_fb,
+                test_id=test_id,
+                test_id_attr=test_id_attr,
+                tooltip_attr=tip_attr,
+                tooltip_val=tip_val,
+                offscreen=p.get("offscreen") or None,
+                container_role=str(p.get("container_role") or ""),
+                container_text=str(p.get("container_text") or ""),
+            )
+        )
+
+    # 3. Visible text nodes from native ARIA tree (deduplicated against existing names)
+    seen_lower: set[str] = {el.name.strip().lower() for el in elements if (el.name or "").strip()}
+    text_added = 0
+    for z, t_role, txt in aria_texts:
+        if has_modal and z != "modal":
+            continue
         low = txt.lower()
         if low in seen_lower:
             continue
         seen_lower.add(low)
-        added.append(
+        elements.append(
             XRayElement(
-                node_id=f"x{next_idx}",
-                role=role,
+                node_id=f"x{len(elements) + 1}",
+                role=t_role,
                 name=txt,
                 tag="text",
                 zone=z,
                 bbox=(0, 0, 0, 0),
                 states={},
-                stable_key=f"{z}|text:{txt}",
+                stable_key=_alloc_stable_key(f"{z}|text:{txt}"),
                 locator_hint=f"text={json.dumps(txt, ensure_ascii=False)}",
                 dom_path="",
                 name_source="text",
                 css_fallback="",
             )
         )
-        next_idx += 1
-        if len(added) >= max_text_nodes:
+        text_added += 1
+        if text_added >= max_text_nodes:
             break
-    return added
+
+    return elements
 
 
 async def capture_som_screenshot_base64(page: Any, elements: list[XRayElement]) -> str:
@@ -1186,56 +992,26 @@ async def capture_som_screenshot_base64(page: Any, elements: list[XRayElement]) 
 
 
 async def capture_xray_snapshot(page: Any) -> XRaySnapshot:
-    """Capture a Playwright-native `aria_snapshot()` + thin live metadata probe XRaySnapshot."""
+    """Capture a Playwright-native `aria_snapshot()` (PRIMARY) + thin live metadata probe XRaySnapshot."""
     raw_aria = ""
     try:
         raw_aria = await page.locator("body").aria_snapshot()
     except Exception:
         raw_aria = ""
-    raw = await page.evaluate(_XRAY_CAPTURE_JS)
-    elements = [
-        XRayElement(
-            node_id=str(item["node_id"]),
-            role=str(item["role"]),
-            name=str(item["name"]),
-            tag=str(item["tag"]),
-            zone=item["zone"],
-            bbox=(
-                int(item["bbox"][0]),
-                int(item["bbox"][1]),
-                int(item["bbox"][2]),
-                int(item["bbox"][3]),
-            ),
-            states=dict(item.get("states") or {}),
-            stable_key=str(item.get("stable_key") or ""),
-            locator_hint=str(item.get("locator_hint") or ""),
-            dom_path=str(item.get("dom_path") or ""),
-            name_source=item.get("name_source") or "text",
-            css_fallback=str(item.get("css_fallback") or ""),
-            test_id=str(item.get("test_id") or ""),
-            test_id_attr=str(item.get("test_id_attr") or ""),
-            tooltip_attr=str(item.get("tooltip_attr") or ""),
-            tooltip_val=str(item.get("tooltip_val") or ""),
-            offscreen=item.get("offscreen") or None,
-            container_role=str(item.get("container_role") or ""),
-            container_text=str(item.get("container_text") or ""),
-        )
-        for item in (raw.get("elements") or [])
-    ]
-    aria_text_nodes = _extract_aria_text_elements(raw_aria, elements)
-    elements.extend(aria_text_nodes)
-    vp = raw.get("viewport") or [1280, 720]
+    probe = await page.evaluate(_XRAY_METADATA_PROBE_JS)
+    elements = _build_elements_from_aria_and_probe(raw_aria, probe)
+    vp = probe.get("viewport") or [1280, 720]
     return XRaySnapshot(
-        url=str(raw.get("url") or ""),
-        title=str(raw.get("title") or ""),
+        url=str(probe.get("url") or ""),
+        title=str(probe.get("title") or ""),
         viewport=(int(vp[0]), int(vp[1])),
         elements=elements,
-        excluded_hidden_count=int(raw.get("excluded_hidden_count") or 0),
-        excluded_occluded_count=int(raw.get("excluded_occluded_count") or 0),
-        offscreen_count=int(raw.get("offscreen_count") or 0),
-        scroll_y=int(raw.get("scroll_y") or 0),
-        scroll_height=int(raw.get("scroll_height") or int(vp[1])),
-        viewport_height=int(raw.get("viewport_height") or int(vp[1])),
+        excluded_hidden_count=int(probe.get("excluded_hidden_count") or 0),
+        excluded_occluded_count=int(probe.get("excluded_occluded_count") or 0),
+        offscreen_count=int(probe.get("offscreen_count") or 0),
+        scroll_y=int(probe.get("scroll_y") or 0),
+        scroll_height=int(probe.get("scroll_height") or int(vp[1])),
+        viewport_height=int(probe.get("viewport_height") or int(vp[1])),
         aria_snapshot=raw_aria[:8000],
     )
 
@@ -1329,14 +1105,20 @@ async def resolve_xray_locator(page: Any, element: XRayElement) -> tuple[Any, st
             continue
 
     # Priority 5b: Scoped semantic container .nth(idx) when multiple identical-role controls share one container
-    if element.css_fallback and scoped_group_candidates:
+    match_sel = element.css_fallback
+    if not match_sel and element.dom_path:
+        match_sel = " > ".join(
+            "body" if seg == "body" else (f"{seg.split(':')[0]}:nth-of-type({seg.split(':')[1]})" if ":" in seg else seg)
+            for seg in element.dom_path.split(">")
+        )
+    if match_sel and scoped_group_candidates:
         for g_loc, g_spec in scoped_group_candidates:
             try:
                 cnt = await g_loc.count()
                 if cnt > 1:
                     matched_idx = await g_loc.evaluate_all(
                         "(els, sel) => { const t = document.querySelector(sel); return t ? els.indexOf(t) : -1; }",
-                        element.css_fallback,
+                        match_sel,
                     )
                     if isinstance(matched_idx, int) and 0 <= matched_idx < cnt:
                         nth_loc = g_loc.nth(matched_idx)
