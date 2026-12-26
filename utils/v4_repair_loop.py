@@ -151,6 +151,7 @@ def _summarize_trace_for_repair(trace_payload: dict[str, Any] | None) -> str:
         is_last_of_sg = idx == len(turns) - 1 or turns[idx + 1].get("subgoal_id") != tr.get("subgoal_id")
         if is_last_of_sg or (tr.get("diff_summary") or {}).get("has_meaningful_delta"):
             compact_turns.append(tr)
+    resps = []
     for tr in compact_turns[-12:]:
         lines.append(
             f"- {tr.get('subgoal_id')} turn {tr.get('turn_index')} ({tr.get('outcome')}): "
@@ -163,7 +164,31 @@ def _summarize_trace_for_repair(trace_payload: dict[str, Any] | None) -> str:
         resps = (tr.get("telemetry_summary") or {}).get("responses") or []
         if resps:
             lines.append("  net: " + ", ".join(str(r) for r in resps[:6]))
-    return "\n".join(lines)[:5500]
+    aria_map = trace_payload.get("subgoal_aria_snapshots") or {}
+    if aria_map:
+        lines.append("\nCAPTURED CHROMIUM ARIA SNAPSHOTS (EXACT ROLES & ACCESSIBLE NAMES):")
+        for sg_id, aria_txt in list(aria_map.items())[:4]:
+            lines.append(f"[{sg_id} aria_snapshot]:\n{str(aria_txt)[:1500]}")
+    return "\n".join(lines)[:8000]
+
+
+def _capture_live_aria_snapshot_sync(url: str) -> str:
+    """Best-effort quick headless Chromium `aria_snapshot()` for live locator grounding during repair."""
+    if not url or not url.startswith(("http://", "https://")):
+        return ""
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1280, "height": 720})
+                page.goto(url, wait_until="domcontentloaded", timeout=10000)
+                return str(page.locator("body").aria_snapshot() or "")[:3500]
+            finally:
+                browser.close()
+    except Exception:
+        return ""
 
 
 def _extract_repair_json(raw_text: str) -> dict[str, Any]:
@@ -450,12 +475,19 @@ def run_v4_verify_and_repair_loop(
             orig_bytes = spec_path.read_bytes()
             orig_code = orig_bytes.decode("utf-8")
             err_ctx = f"Playwright failed (rc={pw_res.get('returncode')}):\n{pw_res.get('stdout', '')}\n{pw_res.get('stderr', '')}"
+            eff_trace_summary = trace_summary
+            if repair_llm_callable is None and ("waiting for" in err_ctx.lower() or "timeout" in err_ctx.lower()):
+                live_aria = _capture_live_aria_snapshot_sync(
+                    str((trace_payload or {}).get("start_url") or origin_url)
+                )
+                if live_aria:
+                    eff_trace_summary = f"{trace_summary}\n\nLIVE CHROMIUM ARIA SNAPSHOT:\n{live_aria}"
             try:
                 diagnosis, cand_code = _request_spec_repair(
                     trigger="playwright_fail",
                     current_spec=orig_code,
                     error_context=err_ctx,
-                    trace_summary=trace_summary,
+                    trace_summary=eff_trace_summary,
                     llm_callable=repair_llm_callable,
                 )
             except Exception as llm_exc:

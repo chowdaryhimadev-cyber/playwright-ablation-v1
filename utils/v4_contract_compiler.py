@@ -909,6 +909,16 @@ async def run_v4_pipeline(
                 r.model_dump(mode="json")
                 for r in (trace.turn_records if trace is not None else fallback_turns)
             ],
+            "subgoal_aria_snapshots": (
+                dict(trace.subgoal_aria_snapshots)
+                if trace is not None
+                else dict(active_runner.last_subgoal_aria_snapshots if active_runner is not None else {})
+            ),
+            "vision_fallbacks_used": (
+                trace.vision_fallbacks_used
+                if trace is not None
+                else (active_runner.last_vision_fallbacks_used if active_runner is not None else 0)
+            ),
         }
         raw_json = json.dumps(payload, indent=2, ensure_ascii=False)
         redacted_json = _redact_text(raw_json, secret_lits) or raw_json
@@ -962,6 +972,7 @@ async def run_v4_pipeline(
         "tao_all_passed": trace.all_passed,
         "tao_failure_reason": trace.failure_reason,
         "steps_executed": len(trace.steps),
+        "vision_calls_used": trace.vision_fallbacks_used,
     }
     if cache_metrics is not None:
         summary["cache_metrics"] = cache_metrics

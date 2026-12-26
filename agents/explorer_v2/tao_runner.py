@@ -21,6 +21,7 @@ from agents.explorer_v2.xray_observer import (
     XRayDiff,
     XRayElement,
     XRaySnapshot,
+    capture_som_screenshot_base64,
     capture_xray_snapshot,
     compute_xray_diff,
     format_for_llm,
@@ -236,6 +237,7 @@ class TAOTurnRecord(BaseModel):
     url_after: str | None = None
     diff_summary: dict[str, Any] = Field(default_factory=dict)
     telemetry_summary: dict[str, Any] = Field(default_factory=dict)
+    vision_fallback_used: bool = False
 
 
 class TAOExecutionTrace(BaseModel):
@@ -253,6 +255,8 @@ class TAOExecutionTrace(BaseModel):
     recoverable_errors: list[str] = Field(default_factory=list)
     turn_records: list[TAOTurnRecord] = Field(default_factory=list)
     subgoal_outcomes: list[dict[str, Any]] = Field(default_factory=list)
+    subgoal_aria_snapshots: dict[str, str] = Field(default_factory=dict)
+    vision_fallbacks_used: int = 0
 
 
 class LLMTAODecider:
@@ -877,18 +881,24 @@ class TAORunner:
         self,
         *,
         decider: TAODecider | None = None,
+        vision_decider: Callable[[str, str], str] | None = None,
+        max_vision_fallbacks_per_subgoal: int = 1,
         env_values: dict[str, str] | None = None,
         quiet_ms: int = 200,
         settle_timeout_ms: int = 4000,
         max_elements_for_llm: int = 80,
     ) -> None:
         self._decider: TAODecider = decider or LLMTAODecider()
+        self._vision_decider = vision_decider
+        self._max_vision_fallbacks_per_subgoal = max(0, int(max_vision_fallbacks_per_subgoal))
         self._env_values: dict[str, str] = dict(env_values) if env_values is not None else {}
         self._quiet_ms = quiet_ms
         self._settle_timeout_ms = settle_timeout_ms
         self._max_elements_for_llm = max_elements_for_llm
         self.last_turn_records: list[TAOTurnRecord] = []
         self.last_subgoal_outcomes: list[dict[str, Any]] = []
+        self.last_subgoal_aria_snapshots: dict[str, str] = {}
+        self.last_vision_fallbacks_used: int = 0
 
     async def run(self, page: Any, contract: TestContract) -> TAOExecutionTrace:
         """Run all SubGoals in order, binding live postcondition evidence and failing closed on stall/error."""
@@ -902,11 +912,29 @@ class TAORunner:
         recoverable_errors: list[str] = []
         turn_records: list[TAOTurnRecord] = []
         subgoal_outcomes: list[dict[str, Any]] = []
+        subgoal_aria_snapshots: dict[str, str] = {}
+        total_vision_fallbacks = 0
         self.last_turn_records = turn_records
         self.last_subgoal_outcomes = subgoal_outcomes
+        self.last_subgoal_aria_snapshots = subgoal_aria_snapshots
+        self.last_vision_fallbacks_used = 0
         secret_literals = _collect_secret_literals(self._env_values)
         loop_breaker_triggered = False
         global_step_idx = 0
+
+        def _parse_action_json(raw_txt: str) -> TAOAction:
+            t = (raw_txt or "").strip()
+            if t.startswith("```"):
+                parts = t.split("```")
+                if len(parts) >= 2:
+                    t = parts[1].strip()
+                    if t.lower().startswith("json"):
+                        t = t[4:].strip()
+            s_i = t.find("{")
+            e_i = t.rfind("}")
+            if s_i >= 0 and e_i > s_i:
+                t = t[s_i : e_i + 1]
+            return TAOAction.model_validate(json.loads(t))
 
         def _append_turn(
             *,
@@ -921,6 +949,7 @@ class TAORunner:
             url_after: str | None = None,
             diff_obj: XRayDiff | None = None,
             tel_obj: StepTelemetry | None = None,
+            vision_used: bool = False,
         ) -> None:
             turn_records.append(
                 TAOTurnRecord(
@@ -942,6 +971,7 @@ class TAORunner:
                     url_after=url_after,
                     diff_summary=_summarize_diff(diff_obj),
                     telemetry_summary=_summarize_telemetry(tel_obj),
+                    vision_fallback_used=vision_used,
                 )
             )
 
@@ -969,10 +999,17 @@ class TAORunner:
                 executed_count = 0
                 turn_guard = 0
                 max_turns = sg.max_actions + 4
+                vision_fallbacks_in_sg = 0
+                consecutive_zero_delta_turns = 0
+                consecutive_errors_or_missing = 0
+                pending_vision_recovery = False
 
                 while turn_guard < max_turns:
                     turn_guard += 1
+                    turn_vision_used = False
                     before = await capture_xray_snapshot(page)
+                    if before.aria_snapshot:
+                        subgoal_aria_snapshots[sg.id] = before.aria_snapshot[:3000]
                     formatted = format_for_llm(
                         before,
                         last_diff,
@@ -992,43 +1029,83 @@ class TAORunner:
                         recoverable_feedback=recoverable_feedback,
                         raw_goal=working.raw_goal,
                     )
+                    prev_feedback_for_vision = recoverable_feedback
                     recoverable_feedback = ""
-                    try:
-                        decision = await _invoke_decider(self._decider, ctx)
-                    except Exception as dec_err:
-                        err_msg = f"Decider error on {sg.id} turn {turn_guard}: {dec_err}"
-                        _append_turn(
-                            sg_obj=sg,
-                            t_idx=turn_guard,
-                            snap_before=before,
-                            decision_obj=None,
-                            elem_obj=None,
-                            resolved_loc=None,
-                            outcome="llm_error",
-                            err_detail=err_msg,
-                        )
-                        sg.status = "failed"
-                        subgoal_statuses[sg.id] = "failed"
-                        subgoal_outcomes.append(
-                            _build_subgoal_outcome(
-                                sg,
-                                turns_used=turn_guard,
-                                steps_recorded=executed_count,
-                                failure_reason=_redact_text(err_msg, secret_literals),
+                    decision: TAOAction | None = None
+                    if (
+                        pending_vision_recovery
+                        and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal
+                        and (self._vision_decider is not None or isinstance(self._decider, LLMTAODecider))
+                    ):
+                        pending_vision_recovery = False
+                        try:
+                            som_b64 = await capture_som_screenshot_base64(page, before.elements)
+                            vis_prompt = (
+                                "You are recovering a STALLED QA browser agent using this Set-of-Marks numbered screenshot.\n"
+                                f"SUBGOAL: {sg.id} ({sg.kind}) — {sg.intent}\n"
+                                f"INPUTS: {json.dumps(sg.inputs, ensure_ascii=False)}\n"
+                                f"STALL FEEDBACK: {prev_feedback_for_vision}\n"
+                                f"ACTIONS TAKEN SO FAR: {json.dumps(actions_taken_in_sg, ensure_ascii=False)}\n"
+                                f"NUMBERED ELEMENTS:\n{formatted[:3500]}\n\n"
+                                "Inspect the screenshot for overlays (datepickers, modals, cookie banners), obstructed controls, or unlabeled icons.\n"
+                                "Return ONLY ONE JSON action object (e.g. {\"action\":\"press\",\"key\":\"Escape\"}, "
+                                "{\"action\":\"click\",\"node_id\":\"x5\"}, {\"action\":\"fill\",\"node_id\":\"x2\",\"value\":\"...\"}, "
+                                "or {\"action\":\"subgoal_done\",\"evidence_node_ids\":[\"x1\"],\"reasoning\":\"...\"})."
                             )
-                        )
-                        return TAOExecutionTrace(
-                            contract=working,
-                            steps=executed_steps,
-                            runtime_vars=runtime_vars,
-                            subgoal_statuses=subgoal_statuses,
-                            all_passed=False,
-                            failure_reason=_redact_text(err_msg, secret_literals),
-                            loop_breaker_triggered=loop_breaker_triggered,
-                            recoverable_errors=recoverable_errors,
-                            turn_records=turn_records,
-                            subgoal_outcomes=subgoal_outcomes,
-                        )
+                            if self._vision_decider is not None:
+                                raw_vis = self._vision_decider(vis_prompt, som_b64)
+                            else:
+                                from utils.llm_client import call_multimodal_llm
+
+                                vis_model = os.getenv("QA_VISION_MODEL") or "openai/gpt-4o"
+                                raw_vis = call_multimodal_llm(vis_prompt, som_b64, model=vis_model)
+                            decision = _parse_action_json(raw_vis)
+                            turn_vision_used = True
+                            vision_fallbacks_in_sg += 1
+                            total_vision_fallbacks += 1
+                            self.last_vision_fallbacks_used = total_vision_fallbacks
+                        except Exception:
+                            decision = None
+
+                    if decision is None:
+                        try:
+                            decision = await _invoke_decider(self._decider, ctx)
+                        except Exception as dec_err:
+                            err_msg = f"Decider error on {sg.id} turn {turn_guard}: {dec_err}"
+                            _append_turn(
+                                sg_obj=sg,
+                                t_idx=turn_guard,
+                                snap_before=before,
+                                decision_obj=None,
+                                elem_obj=None,
+                                resolved_loc=None,
+                                outcome="llm_error",
+                                err_detail=err_msg,
+                            )
+                            sg.status = "failed"
+                            subgoal_statuses[sg.id] = "failed"
+                            subgoal_outcomes.append(
+                                _build_subgoal_outcome(
+                                    sg,
+                                    turns_used=turn_guard,
+                                    steps_recorded=executed_count,
+                                    failure_reason=_redact_text(err_msg, secret_literals),
+                                )
+                            )
+                            return TAOExecutionTrace(
+                                contract=working,
+                                steps=executed_steps,
+                                runtime_vars=runtime_vars,
+                                subgoal_statuses=subgoal_statuses,
+                                all_passed=False,
+                                failure_reason=_redact_text(err_msg, secret_literals),
+                                loop_breaker_triggered=loop_breaker_triggered,
+                                recoverable_errors=recoverable_errors,
+                                turn_records=turn_records,
+                                subgoal_outcomes=subgoal_outcomes,
+                                subgoal_aria_snapshots=subgoal_aria_snapshots,
+                                vision_fallbacks_used=total_vision_fallbacks,
+                            )
 
                     if decision.action == "subgoal_blocked":
                         reason_msg = f"SubGoal {sg.id} blocked: {decision.reason or 'unspecified'}"
@@ -1107,6 +1184,7 @@ class TAORunner:
                                 resolved_loc=None,
                                 outcome="subgoal_done",
                                 url_after=before.url,
+                                vision_used=turn_vision_used,
                             )
                             sg.status = "passed"
                             subgoal_statuses[sg.id] = "passed"
@@ -1153,9 +1231,13 @@ class TAORunner:
                             outcome="postcondition_missing",
                             err_detail=msg,
                             url_after=before.url,
+                            vision_used=turn_vision_used,
                         )
                         recoverable_errors.append(msg)
                         recoverable_feedback = msg
+                        consecutive_errors_or_missing += 1
+                        if consecutive_errors_or_missing >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                            pending_vision_recovery = True
                         if executed_count >= sg.max_actions:
                             sg.status = "failed"
                             subgoal_statuses[sg.id] = "failed"
@@ -1370,9 +1452,13 @@ class TAORunner:
                                 outcome="recoverable_error",
                                 err_detail=action_err,
                                 url_after=before.url,
+                                vision_used=turn_vision_used,
                             )
                             recoverable_errors.append(action_err)
                             recoverable_feedback = action_err
+                            consecutive_errors_or_missing += 1
+                            if consecutive_errors_or_missing >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                                pending_vision_recovery = True
                             continue
                     else:
                         action_sig = f"{decision.action}:{decision.key or decision.direction or decision.url or ''}"
@@ -1504,7 +1590,12 @@ class TAORunner:
                         recoverable_feedback = msg
                         turn_outcome = "loop_broken"
                         turn_err = msg
+                        if vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                            pending_vision_recovery = True
                     elif not diff.has_meaningful_delta:
+                        consecutive_zero_delta_turns += 1
+                        if consecutive_zero_delta_turns >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                            pending_vision_recovery = True
                         zero_delta_counts[sig_key] = zero_delta_counts.get(sig_key, 0) + 1
                         if zero_delta_counts[sig_key] >= 2:
                             loop_breaker_triggered = True
@@ -1519,6 +1610,8 @@ class TAORunner:
                             turn_err = msg
                     else:
                         zero_delta_counts.pop(sig_key, None)
+                        consecutive_zero_delta_turns = 0
+                        consecutive_errors_or_missing = 0
 
                     # Universal same-form empty-input hint when submit click/Enter stays on the exact same URL
                     # (skip when subgoal expects an error banner on the same page and a real delta occurred).
@@ -1561,6 +1654,7 @@ class TAORunner:
                         url_after=after.url,
                         diff_obj=diff,
                         tel_obj=step_tel,
+                        vision_used=turn_vision_used,
                     )
 
                     executed_steps.append(
@@ -1632,6 +1726,8 @@ class TAORunner:
                 recoverable_errors=recoverable_errors,
                 turn_records=turn_records,
                 subgoal_outcomes=subgoal_outcomes,
+                subgoal_aria_snapshots=subgoal_aria_snapshots,
+                vision_fallbacks_used=total_vision_fallbacks,
             )
         finally:
             tracker.detach()

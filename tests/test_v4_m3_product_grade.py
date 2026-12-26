@@ -1645,6 +1645,160 @@ def test_v5_repair_guardrail_rejects_cheating_sleep_or_action_deletion(tmp_path:
     assert any("action count dropped" in e for e in errs_del)
 
 
+@pytest.mark.asyncio
+async def test_v5_aria_snapshot_captures_nested_text_and_aligns_get_by_role():
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot, resolve_xray_locator
+
+    html = """<!DOCTYPE html>
+    <html><head><title>ARIA Native Perception</title></head>
+    <body style="padding:24px;">
+      <main>
+        <div class="plain-wrapper">Welcome <strong>Jordan Vance</strong></div>
+        <div class="card">
+          <a href="#item-42"><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" width="40" height="40" alt="" /></a>
+          <a href="#item-42">Titanium Multitool</a>
+        </div>
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        snap = await capture_xray_snapshot(page)
+
+        assert snap.aria_snapshot
+        names = [el.name for el in snap.elements]
+        assert any("Jordan Vance" in n for n in names)
+        assert any("Welcome Jordan Vance" in n for n in names)
+
+        # Unnamed duplicate image-wrapper <a> must be skipped; only the named accessible link remains
+        links = [el for el in snap.elements if el.role == "link"]
+        assert len(links) == 1
+        assert links[0].name == "Titanium Multitool"
+
+        loc, spec = await resolve_xray_locator(page, links[0])
+        assert await loc.count() == 1
+        assert spec == 'role=link[name="Titanium Multitool"]'
+        assert "nth-of-type" not in spec
+
+
+@pytest.mark.asyncio
+async def test_v5_som_vision_fallback_triggers_only_on_stall_not_normal_turns():
+    from schemas.execution_plan import Postcondition, SubGoal, TestContract
+
+    html = """<!DOCTYPE html>
+    <html><head><title>Stall Recovery</title></head>
+    <body style="padding:24px;">
+      <main>
+        <button id="noop" type="button">Noop</button>
+        <button id="real" type="button" onclick="document.getElementById('out').textContent='Recovered OK'">Apply</button>
+        <div id="out" role="status">Idle</div>
+      </main>
+    </body></html>"""
+
+    import http.server
+    import threading
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        contract = TestContract(
+            contract_id="CT-SOM-01",
+            title="SoM Vision Fallback",
+            start_url=f"http://127.0.0.1:{port}/",
+            raw_goal="Apply action.",
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="act",
+                    intent="Click Apply",
+                    inputs={},
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="text_visible",
+                            description="Recovered OK shown",
+                            expected_signals=["Recovered OK"],
+                            required=True,
+                            immutable=True,
+                        )
+                    ],
+                    max_actions=6,
+                )
+            ],
+        ).validate_contract()
+
+        # 1. Healthy run: 0 vision calls
+        vision_healthy = {"n": 0}
+
+        def _healthy_decider(ctx: TAODeciderContext) -> TAOAction:
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            if ctx.step_in_subgoal == 0:
+                return TAOAction(action="click", node_id=by_name["Apply"].node_id)
+            return TAOAction(action="subgoal_done", evidence_node_ids=[by_name["Recovered OK"].node_id], reasoning="Done")
+
+        def _count_vision(_p: str, _b64: str) -> str:
+            vision_healthy["n"] += 1
+            return json.dumps({"action": "press", "key": "Escape"})
+
+        runner_ok = TAORunner(decider=_healthy_decider, vision_decider=_count_vision, quiet_ms=50)
+        async with _chromium_page() as page:
+            tr_ok = await runner_ok.run(page, contract)
+        assert tr_ok.all_passed is True
+        assert vision_healthy["n"] == 0
+        assert tr_ok.vision_fallbacks_used == 0
+
+        # 2. Stalled run (2 consecutive zero-delta clicks on Noop): triggers exactly 1 SoM vision call and recovers
+        vision_stall = {"n": 0, "has_png": False}
+
+        def _stalling_decider(ctx: TAODeciderContext) -> TAOAction:
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            if "Recovered OK" in by_name:
+                return TAOAction(action="subgoal_done", evidence_node_ids=[by_name["Recovered OK"].node_id], reasoning="Recovered")
+            return TAOAction(action="click", node_id=by_name["Noop"].node_id)
+
+        def _recovering_vision(prompt: str, img_b64: str) -> str:
+            import re as _re
+
+            vision_stall["n"] += 1
+            vision_stall["has_png"] = len(img_b64) > 200
+            # Parse node_id of "Apply" button from numbered elements in prompt
+            m = _re.search(r'(x\d+)\s+\[button\]\s+"Apply"', prompt)
+            assert m, f"Expected Apply button in vision prompt:\n{prompt}"
+            return json.dumps({"action": "click", "node_id": m.group(1)})
+
+        runner_stall = TAORunner(decider=_stalling_decider, vision_decider=_recovering_vision, quiet_ms=50)
+        async with _chromium_page() as page:
+            tr_stall = await runner_stall.run(page, contract)
+            # Confirm overlay DOM node was cleaned up in finally
+            overlay_present = await page.evaluate("() => Boolean(document.getElementById('__qa_som_overlay__'))")
+
+        assert tr_stall.all_passed is True
+        assert vision_stall["n"] == 1
+        assert vision_stall["has_png"] is True
+        assert tr_stall.vision_fallbacks_used == 1
+        assert any(r.vision_fallback_used for r in tr_stall.turn_records)
+        assert overlay_present is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 

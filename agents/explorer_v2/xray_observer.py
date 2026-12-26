@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -74,6 +76,7 @@ class XRaySnapshot:
     scroll_y: int = 0
     scroll_height: int = 0
     viewport_height: int = 720
+    aria_snapshot: str = ""
 
     @property
     def excluded_total(self) -> int:
@@ -163,9 +166,7 @@ _XRAY_CAPTURE_JS = r"""
   ].join(', ');
 
   const TABLE_CELL_SELECTOR = 'td, th, [role="cell"], [role="gridcell"], [role="columnheader"]';
-  const CONTENT_TEXT_SELECTOR = 'div, span, p, li, strong, small, label';
   const INTERACTIVE_ANCESTOR_SELECTOR = 'a, button, input, select, textarea, [role="button"], [role="link"], [role="menuitem"], [role="tab"]';
-  const CONTENT_CLASS_TOKEN_RE = /(?:^|[^a-z0-9])(?:status|title|banner|message|msg|error|err|alert|badge|heading|toast|flash|confirm|notice|feedback|success|warning)(?:[^a-z0-9]|$)/i;
 
   const ICON_PREFIX_RE = /^(?:icons?|lucide|fa[srblt]?|bi|mdi|ri|ti|ph|octicons?|heroicons?|glyphicons?)[-_](.+)$/i;
   const ICON_NOISE_TOKENS = new Set([
@@ -775,6 +776,15 @@ _XRAY_CAPTURE_JS = r"""
   }
 
   const candidates = Array.from(document.querySelectorAll(CANDIDATE_SELECTOR));
+  const namedLinkHrefs = new Set();
+  for (const el of candidates) {
+    if (el.tagName.toLowerCase() === 'a' && el.hasAttribute('href') && !isHiddenInAncestry(el)) {
+      const href = cleanText(el.getAttribute('href'));
+      if (href && (visibleTextExcludingSvg(el) || cleanText(el.getAttribute('aria-label')))) {
+        namedLinkHrefs.add(href);
+      }
+    }
+  }
   const collectedSet = new Set();
   const collectedTextKeys = new Set();
   let hiddenCount = 0;
@@ -813,6 +823,13 @@ _XRAY_CAPTURE_JS = r"""
     const role = resolveRole(el);
     const nameInfo = resolveNameAndSource(el, role);
     const { name, source } = nameInfo;
+    // Skip unnamed image-wrapper duplicate <a> links when a named accessible <a> with the same href exists
+    if (role === 'link' && !name && source === 'none') {
+      const href = cleanText(el.getAttribute('href'));
+      if (href && namedLinkHrefs.has(href)) {
+        continue;
+      }
+    }
     const states = extractStates(el, role);
     const scopeInfo = extractContainerScope(el);
     if (role === 'checkbox' || role === 'radio') {
@@ -962,106 +979,7 @@ _XRAY_CAPTURE_JS = r"""
     });
   }
 
-  // Third pass: collect visible hit-tested leaf content/status/title text elements
-  const textCandidates = Array.from(document.querySelectorAll(CONTENT_TEXT_SELECTOR));
-  for (const el of textCandidates) {
-    if (collectedSet.has(el)) continue;
-    if (el.closest(INTERACTIVE_ANCESTOR_SELECTOR)) continue;
-    if (el.querySelector(INTERACTIVE_ANCESTOR_SELECTOR)) continue;
-    if (el.tagName.toLowerCase() === 'label' && (el.htmlFor || el.querySelector('input, select, textarea'))) {
-      continue;
-    }
-    if (isHiddenInAncestry(el)) continue;
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 2 || rect.height < 2) continue;
-
-    const visText = visibleTextExcludingSvg(el);
-    if (visText.length < 2 || visText.length > 160) continue;
-
-    // Leaf check: skip if any direct/nested child element holds the exact same text (avoid parent+child dupes)
-    let hasSameTextChild = false;
-    for (const child of el.children) {
-      if (visibleTextExcludingSvg(child) === visText) {
-        hasSameTextChild = true;
-        break;
-      }
-    }
-    if (hasSameTextChild) continue;
-
-    const hasSemanticAttr = Boolean(
-      el.getAttribute('data-test') ||
-      el.getAttribute('data-testid') ||
-      el.getAttribute('data-cy') ||
-      el.getAttribute('data-qa') ||
-      el.getAttribute('role') === 'alert' ||
-      el.getAttribute('role') === 'status' ||
-      el.hasAttribute('aria-live')
-    );
-    const clsAndId = `${typeof el.className === 'string' ? el.className : ''} ${el.id || ''}`;
-    const parentClsAndId = el.parentElement
-      ? `${typeof el.parentElement.className === 'string' ? el.parentElement.className : ''} ${el.parentElement.id || ''}`
-      : '';
-    const hasStatusClassOrId = CONTENT_CLASS_TOKEN_RE.test(clsAndId) || CONTENT_CLASS_TOKEN_RE.test(parentClsAndId);
-    const st = window.getComputedStyle(el);
-    const fontSize = parseFloat(st.fontSize) || 14;
-    const inProminentRegion = Boolean(el.closest('main, header, dialog, [role="dialog"], [role="main"]'));
-    const isProminentLeaf = inProminentRegion && (fontSize >= 16 || (el.children.length === 0 && st.display === 'block'));
-
-    if (!hasSemanticAttr && !hasStatusClassOrId && !isProminentLeaf) continue;
-    const tVis = classifyVisibility(el, rect);
-    if (tVis.status === 'hidden' || tVis.status === 'occluded') continue;
-    if (tVis.status === 'offscreen') offscreenCount += 1;
-
-    const zone = resolveZone(el);
-    const textDedupKey = `${zone}|${visText.toLowerCase()}`;
-    if (collectedTextKeys.has(textDedupKey)) continue;
-    collectedTextKeys.add(textDedupKey);
-
-    const role = (el.getAttribute('role') || '').trim().toLowerCase() === 'alert'
-      ? 'alert'
-      : ((el.getAttribute('role') || '').trim().toLowerCase() === 'status' ? 'status' : 'text');
-    const tag = el.tagName.toLowerCase();
-    const domPath = computeDomPath(el);
-    const cssFallback = computeUniqueCssFallback(el, tag, '', false, '', '', domPath);
-    const { locatorHint, baseKey, testId, testIdAttr } = buildLocatorHintAndBaseKey(
-      el,
-      role,
-      visText,
-      'text',
-      zone,
-      cssFallback,
-      '',
-      ''
-    );
-    const seen = (keyCounts.get(baseKey) || 0) + 1;
-    keyCounts.set(baseKey, seen);
-    const stableKey = seen === 1 ? baseKey : `${baseKey}#${seen}`;
-
-    rawVisible.push({
-      role,
-      name: visText,
-      tag,
-      zone,
-      bbox: [
-        Math.round(rect.left),
-        Math.round(rect.top),
-        Math.round(rect.width),
-        Math.round(rect.height),
-      ],
-      states: {},
-      stable_key: stableKey,
-      locator_hint: locatorHint,
-      dom_path: domPath,
-      name_source: 'text',
-      css_fallback: cssFallback,
-      test_id: testId,
-      test_id_attr: testIdAttr,
-      tooltip_attr: '',
-      tooltip_val: '',
-      offscreen: tVis.offscreen,
-    });
-  }
-
+  // Visible leaf text nodes are extracted natively from Playwright's Chromium `aria_snapshot()` in Python.
   const items = rawVisible.map((item, idx) => ({
     node_id: `x${idx + 1}`,
     ...item,
@@ -1090,8 +1008,190 @@ _XRAY_CAPTURE_JS = r"""
 """
 
 
+_ARIA_TEXT_LINE_RE = re.compile(
+    r"^(\s*)-\s+(text|strong|emphasis|paragraph|generic|status|alert|listitem|term|definition|blockquote)\s*:\s*(.+?)\s*$"
+)
+_ARIA_LANDMARK_RE = re.compile(r"^(\s*)-\s+(dialog|alertdialog|banner|navigation|complementary|contentinfo|main)\b")
+_ARIA_INTERACTIVE_PARENT_RE = re.compile(
+    r"^(\s*)-\s+(button|link|textbox|searchbox|combobox|listbox|option|checkbox|radio|switch|menuitem|tab|heading|cell|columnheader)\b"
+)
+
+
+def _unquote_aria_val(raw: str) -> str:
+    s = (raw or "").strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        try:
+            return str(json.loads(s))
+        except Exception:
+            return s[1:-1]
+    return s
+
+
+def _extract_aria_text_elements(
+    aria_yaml: str,
+    existing_elements: list[XRayElement],
+    *,
+    max_text_nodes: int = 80,
+) -> list[XRayElement]:
+    """Extract visible text nodes directly from Playwright's native Chromium `aria_snapshot()`."""
+    if not aria_yaml:
+        return []
+
+    existing_texts: set[str] = {el.name.strip().lower() for el in existing_elements if (el.name or "").strip()}
+    # Also map existing landmark zones so modal-occluded pages don't leak background text
+    has_modal = any(el.zone == "modal" for el in existing_elements)
+    zone_stack: list[tuple[int, ScreenZone]] = [(-1, "main")]
+    skip_until_indent: int | None = None
+    inline_run: list[tuple[int, ScreenZone, str]] = []
+    collected: list[tuple[ScreenZone, str, str]] = []  # (zone, role, text)
+
+    def _flush_inline_run() -> None:
+        nonlocal inline_run
+        if len(inline_run) >= 2:
+            joined = " ".join(t for _, _, t in inline_run).strip()
+            joined = re.sub(r"\s+", " ", joined)
+            if 2 <= len(joined) <= 160:
+                collected.append((inline_run[0][1], "text", joined))
+        inline_run = []
+
+    for raw_line in aria_yaml.splitlines():
+        if not raw_line.strip():
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if skip_until_indent is not None:
+            if indent > skip_until_indent:
+                continue
+            skip_until_indent = None
+
+        while len(zone_stack) > 1 and indent <= zone_stack[-1][0]:
+            zone_stack.pop()
+
+        m_lm = _ARIA_LANDMARK_RE.match(raw_line)
+        if m_lm:
+            _flush_inline_run()
+            lm = m_lm.group(2)
+            z: ScreenZone = (
+                "modal"
+                if lm in ("dialog", "alertdialog")
+                else ("header" if lm == "banner" else ("sidebar" if lm == "complementary" else ("footer" if lm == "contentinfo" else "main")))
+            )
+            zone_stack.append((indent, z))
+            # Landmarks with a single leaf text child render inline in Playwright aria_snapshot, e.g. `- banner: Order Information`
+            rest_after_lm = raw_line[m_lm.end():].strip()
+            if rest_after_lm.startswith(":"):
+                inline_val = re.sub(r"\s+", " ", _unquote_aria_val(rest_after_lm[1:].strip())).strip()
+                if inline_val and not inline_val.startswith("/") and 2 <= len(inline_val) <= 160:
+                    if not (has_modal and z != "modal"):
+                        collected.append((z, "text", inline_val))
+            continue
+
+        if _ARIA_INTERACTIVE_PARENT_RE.match(raw_line):
+            _flush_inline_run()
+            skip_until_indent = indent
+            continue
+
+        m_txt = _ARIA_TEXT_LINE_RE.match(raw_line)
+        if m_txt:
+            kind = m_txt.group(2)
+            val = re.sub(r"\s+", " ", _unquote_aria_val(m_txt.group(3))).strip()
+            if not val or val.startswith("/") or len(val) < 2 or len(val) > 160:
+                _flush_inline_run()
+                continue
+            cur_zone = zone_stack[-1][1]
+            if has_modal and cur_zone != "modal":
+                _flush_inline_run()
+                continue
+            role = "alert" if kind == "alert" else ("status" if kind == "status" else "text")
+            if kind in ("text", "strong", "emphasis"):
+                if inline_run and inline_run[-1][0] == indent and inline_run[-1][1] == cur_zone:
+                    inline_run.append((indent, cur_zone, val))
+                else:
+                    _flush_inline_run()
+                    inline_run = [(indent, cur_zone, val)]
+            else:
+                _flush_inline_run()
+            collected.append((cur_zone, role, val))
+        else:
+            _flush_inline_run()
+
+    _flush_inline_run()
+
+    added: list[XRayElement] = []
+    seen_lower: set[str] = set(existing_texts)
+    next_idx = len(existing_elements) + 1
+    for z, role, txt in collected:
+        low = txt.lower()
+        if low in seen_lower:
+            continue
+        seen_lower.add(low)
+        added.append(
+            XRayElement(
+                node_id=f"x{next_idx}",
+                role=role,
+                name=txt,
+                tag="text",
+                zone=z,
+                bbox=(0, 0, 0, 0),
+                states={},
+                stable_key=f"{z}|text:{txt}",
+                locator_hint=f"text={json.dumps(txt, ensure_ascii=False)}",
+                dom_path="",
+                name_source="text",
+                css_fallback="",
+            )
+        )
+        next_idx += 1
+        if len(added) >= max_text_nodes:
+            break
+    return added
+
+
+async def capture_som_screenshot_base64(page: Any, elements: list[XRayElement]) -> str:
+    """Inject temporary numbered Set-of-Marks badges (`x1..xN`), capture PNG base64, and clean up in `finally`."""
+    marks = [
+        {"id": el.node_id, "x": el.bbox[0], "y": el.bbox[1], "w": el.bbox[2], "h": el.bbox[3]}
+        for el in elements
+        if el.offscreen is None and el.bbox[2] >= 2 and el.bbox[3] >= 2 and el.role != "text"
+    ][:60]
+    inject_js = """(marks) => {
+      const existing = document.getElementById('__qa_som_overlay__');
+      if (existing) existing.remove();
+      const root = document.createElement('div');
+      root.id = '__qa_som_overlay__';
+      root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+      for (const m of marks) {
+        const box = document.createElement('div');
+        box.style.cssText = `position:fixed;left:${m.x}px;top:${m.y}px;width:${m.w}px;height:${m.h}px;border:2px solid #ff2d55;box-sizing:border-box;pointer-events:none;`;
+        const lbl = document.createElement('span');
+        lbl.textContent = m.id;
+        lbl.style.cssText = 'position:absolute;left:-2px;top:-16px;background:#ff2d55;color:#fff;font:bold 11px monospace;padding:1px 4px;border-radius:2px;line-height:1.1;white-space:nowrap;';
+        box.appendChild(lbl);
+        root.appendChild(box);
+      }
+      document.documentElement.appendChild(root);
+    }"""
+    cleanup_js = """() => {
+      const el = document.getElementById('__qa_som_overlay__');
+      if (el) el.remove();
+    }"""
+    try:
+        await page.evaluate(inject_js, marks)
+        png_bytes = await page.screenshot(type="png")
+        return base64.b64encode(png_bytes).decode("ascii")
+    finally:
+        try:
+            await page.evaluate(cleanup_js)
+        except Exception:
+            pass
+
+
 async def capture_xray_snapshot(page: Any) -> XRaySnapshot:
-    """Capture a hit-tested, zoned, text-first XRaySnapshot from a live Playwright Page."""
+    """Capture a Playwright-native `aria_snapshot()` + thin live metadata probe XRaySnapshot."""
+    raw_aria = ""
+    try:
+        raw_aria = await page.locator("body").aria_snapshot()
+    except Exception:
+        raw_aria = ""
     raw = await page.evaluate(_XRAY_CAPTURE_JS)
     elements = [
         XRayElement(
@@ -1122,6 +1222,8 @@ async def capture_xray_snapshot(page: Any) -> XRaySnapshot:
         )
         for item in (raw.get("elements") or [])
     ]
+    aria_text_nodes = _extract_aria_text_elements(raw_aria, elements)
+    elements.extend(aria_text_nodes)
     vp = raw.get("viewport") or [1280, 720]
     return XRaySnapshot(
         url=str(raw.get("url") or ""),
@@ -1134,6 +1236,7 @@ async def capture_xray_snapshot(page: Any) -> XRaySnapshot:
         scroll_y=int(raw.get("scroll_y") or 0),
         scroll_height=int(raw.get("scroll_height") or int(vp[1])),
         viewport_height=int(raw.get("viewport_height") or int(vp[1])),
+        aria_snapshot=raw_aria[:8000],
     )
 
 
