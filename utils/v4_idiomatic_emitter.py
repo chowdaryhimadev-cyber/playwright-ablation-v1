@@ -379,11 +379,51 @@ def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
     return "\n".join(lines)
 
 
+def validate_spec_with_single_ast_gate(spec_path: Path) -> dict[str, Any]:
+    """Validate a generated `.spec.ts` using the single source of truth: standalone `playwright-ablation-gate --ast-only --json`."""
+    from validators.standalone_ablation_gate import resolve_standalone_gate_cli
+
+    gate_cli = resolve_standalone_gate_cli()
+    ast_proc = subprocess.run(
+        ["node", str(gate_cli), str(spec_path), "--ast-only", "--json"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    violations: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    passed = ast_proc.returncode == 0
+    try:
+        raw_out = (ast_proc.stdout or "").strip()
+        j_start = raw_out.find("{")
+        if j_start >= 0:
+            parsed = json.loads(raw_out[j_start:])
+            files = parsed.get("files") or []
+            if files:
+                ast_obj = files[0].get("ast") or {}
+                violations = list(ast_obj.get("violations") or [])
+                warnings = list(ast_obj.get("warnings") or [])
+                passed = bool(ast_obj.get("passed", passed))
+    except Exception:
+        pass
+    return {
+        "passed": passed,
+        "returncode": ast_proc.returncode,
+        "gate": "playwright-ablation-gate",
+        "violations": violations,
+        "warnings": warnings,
+        "stdout": ast_proc.stdout.strip(),
+        "stderr": ast_proc.stderr.strip(),
+    }
+
+
 def emit_and_validate_v4_idiomatic(
     trace: TAOExecutionTrace,
     output_dir: Path,
 ) -> tuple[Path, dict[str, Any]]:
-    """Write standalone idiomatic `.spec.ts` and validate via `validators/ast_validator.js --idiomatic`."""
+    """Write standalone idiomatic `.spec.ts` and validate via the single AST gate (`playwright-ablation-gate --ast-only`)."""
     output_dir = Path(output_dir).resolve()
     tests_dir = output_dir / "tests"
     tests_dir.mkdir(parents=True, exist_ok=True)
@@ -393,22 +433,5 @@ def emit_and_validate_v4_idiomatic(
     spec_code = emit_idiomatic_spec(trace)
     spec_path.write_text(spec_code, encoding="utf-8")
 
-    ast_env = os.environ.copy()
-    ast_env["QA_WORKSPACE_OUTPUT"] = str(output_dir)
-    ast_env["QA_EMIT_STYLE"] = "idiomatic"
-    ast_proc = subprocess.run(
-        ["node", str(REPO_ROOT / "validators" / "ast_validator.js"), "--idiomatic", str(spec_path)],
-        cwd=str(REPO_ROOT),
-        env=ast_env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    ast_report: dict[str, Any] = {
-        "passed": ast_proc.returncode == 0,
-        "returncode": ast_proc.returncode,
-        "stdout": ast_proc.stdout.strip(),
-        "stderr": ast_proc.stderr.strip(),
-    }
+    ast_report = validate_spec_with_single_ast_gate(spec_path)
     return spec_path, ast_report

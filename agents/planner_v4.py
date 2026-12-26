@@ -222,7 +222,7 @@ def plan_contract_from_goal(
     if llm_callable is None:
         from utils.llm_client import call_llm
 
-        raw_response = call_llm(prompt)
+        raw_response = call_llm(prompt, tier="reasoning")
     else:
         raw_response = llm_callable(prompt)
 

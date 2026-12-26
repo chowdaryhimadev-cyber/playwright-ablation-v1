@@ -847,6 +847,7 @@ async def run_v4_pipeline(
     emit_style: str = "idiomatic",
     use_cache: bool = False,
     cache_dir: Path | str = Path(".qa-cache"),
+    max_repair_rounds: int = 2,
 ) -> tuple[int, dict[str, Any]]:
     """End-to-end `--engine v4` pipeline: Contract -> TAO/Cache -> Reset -> Emit -> AST -> Replay -> Ablation -> Audit."""
     import uuid
@@ -996,50 +997,42 @@ async def run_v4_pipeline(
         (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         return 2, summary
 
-    pw_env = os.environ.copy()
-    if env_values:
-        pw_env.update(env_values)
-    pw_env["PLAYWRIGHT_BASE_URL"] = origin_url
-    pw_env["BASE_URL"] = origin_url
-    pw_env["QA_WORKSPACE_OUTPUT"] = str(out_dir)
-    pw_env["NO_AUTH"] = "0" if use_auth else "1"
-    pw_env["USE_AUTH"] = "1" if use_auth else "0"
-    npx_bin = "npx.cmd" if os.name == "nt" else "npx"
-    pw_proc = subprocess.run(
-        [npx_bin, "playwright", "test", spec_path.name, "--reporter=line"],
-        cwd=str(REPO_ROOT),
-        env=pw_env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
+    from utils.v4_repair_loop import run_v4_verify_and_repair_loop
+
+    trace_payload: dict[str, Any] | None = None
+    try:
+        trace_payload = json.loads(trace_path.read_text(encoding="utf-8"))
+    except Exception:
+        trace_payload = None
+
+    loop_res = run_v4_verify_and_repair_loop(
+        spec_path,
+        out_dir=out_dir,
+        origin_url=origin_url,
+        use_auth=use_auth,
+        verify_ablation=verify_ablation,
+        max_mutations=max_mutations if max_mutations is not None else 8,
+        reset_state_cmd=eff_reset,
+        env_values=env_values,
+        trace_payload=trace_payload,
+        max_repair_rounds=max(0, int(max_repair_rounds)),
     )
-    summary["baseline_replay"] = {
-        "passed": pw_proc.returncode == 0,
-        "returncode": pw_proc.returncode,
-        "stdout": pw_proc.stdout[-2000:],
-        "stderr": pw_proc.stderr[-1000:],
-    }
-    if pw_proc.returncode != 0:
-        (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        return 1, summary
+    summary["initial_playwright"] = loop_res["initial_playwright"]
+    summary["baseline_replay"] = loop_res["final_playwright"]
+    summary["initial_ablation"] = loop_res["initial_ablation"]
+    if loop_res["final_ablation"] is not None:
+        summary["ablation"] = loop_res["final_ablation"]
+    summary["repair_rounds_used"] = loop_res["repair_rounds_used"]
+    summary["repair_history"] = loop_res["repair_history"]
+    summary["verdict"] = loop_res["verdict"]
+    if loop_res.get("classification_reason"):
+        summary["classification_reason"] = loop_res["classification_reason"]
 
-    if verify_ablation:
-        ablation = run_standalone_ablation_gate(
-            spec_path,
-            per_action=True,
-            max_mutations=max_mutations,
-            reset_state_cmd=eff_reset,
-            env_extra=env_values,
-            base_url=origin_url,
-            use_auth=use_auth,
-        )
-        summary["ablation"] = ablation
-        if str(ablation.get("verdict") or "").upper() != "KILLED":
-            (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-            return 1, summary
+    if trace_payload is not None and loop_res["repair_history"]:
+        trace_payload["repair_history"] = loop_res["repair_history"]
+        trace_payload["final_verdict"] = loop_res["verdict"]
+        trace_path.write_text(json.dumps(trace_payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    summary["verdict"] = "PASSED"
     (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return 0, summary
+    return int(loop_res["exit_code"]), summary
 

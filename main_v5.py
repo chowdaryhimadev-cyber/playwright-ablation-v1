@@ -2748,6 +2748,7 @@ def main():
     parser.add_argument("--ablation-mode", choices=["coarse", "single_action", "all"], default="coarse",
                         help="Ablation granularity: coarse (default), single_action, or all")
     parser.add_argument("--max-mutations", type=int, default=None, help="Optional cap on single-action mutations")
+    parser.add_argument("--max-repair-rounds", type=int, default=2, help="Bounded post-generation self-correction rounds under --engine v4 (default: 2)")
     parser.add_argument("--ablation-workers", type=int, default=1, help="Parallel worker count for ablation (>= 1)")
     parser.add_argument("--serialize-hooks", action="store_true", default=False,
                         help="Serialize setup_cmd/teardown_cmd across parallel workers with a lock")
@@ -2784,6 +2785,7 @@ def main():
                 use_auth=use_auth_v4,
                 run_id=args.run_id,
                 emit_style=args.emit_style,
+                max_repair_rounds=args.max_repair_rounds,
             )
         )
         print(json.dumps(v4_summary, indent=2))

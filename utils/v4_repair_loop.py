@@ -1,0 +1,592 @@
+"""Closed-Loop Self-Correction Brain for v5 Playwright Generation.
+
+Orchestrates:
+  1. Live Playwright verification
+  2. Deterministic Honesty Classifier (APP_BUG vs TEST_BUG — never hides real app bugs)
+  3. Bounded reasoning-tier LLM repair for TEST_BUG and SURVIVED ablation mutants
+  4. Strict mechanical anti-cheat guardrails (single AST gate, no action deletion, no secret leaks)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Callable
+
+from utils.v4_idiomatic_emitter import validate_spec_with_single_ast_gate
+from validators.standalone_ablation_gate import run_standalone_ablation_gate
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_ACTION_CALL_RE = re.compile(
+    r"\.\s*(?:click|dblclick|fill|selectOption|check|uncheck|press|pressSequentially|reload)\s*\("
+)
+_EXPECT_CALL_RE = re.compile(r"\bexpect\s*\(")
+_APP_BUG_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bHTTP\s*5\d{2}\b|\bstatus\s*(?:code)?\s*[:=]?\s*5\d{2}\b|\b500\s+Internal Server Error\b|\b502\s+Bad Gateway\b|\b503\s+Service Unavailable\b|\b504\s+Gateway Timeout\b", re.IGNORECASE),
+    re.compile(r"\b(?:Uncaught\s+(?:TypeError|ReferenceError|SyntaxError|RangeError)|Application error:\s*a client-side exception|Unhandled Runtime Error)\b", re.IGNORECASE),
+    re.compile(r"\bERR_CONNECTION_REFUSED\b|\bERR_NAME_NOT_RESOLVED\b", re.IGNORECASE),
+)
+
+
+def classify_playwright_failure(
+    pw_stdout: str,
+    pw_stderr: str,
+    trace_payload: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Deterministically classify a Playwright failure as `APP_BUG` or `TEST_BUG`.
+
+    Returns `(classification, reason)`. Never masks genuine 5xx/pageerror/server crashes as test bugs.
+    """
+    combined = f"{pw_stdout or ''}\n{pw_stderr or ''}"
+    for pat in _APP_BUG_PATTERNS:
+        m = pat.search(combined)
+        if m:
+            return "APP_BUG", f"Detected runtime application/server error in Playwright output: {m.group(0)!r}"
+
+    if trace_payload:
+        for tr in trace_payload.get("turn_records") or []:
+            tel = tr.get("telemetry_summary") or {}
+            for resp in tel.get("responses") or []:
+                m_st = re.search(r"->\s*(5\d{2})\b", str(resp))
+                if m_st:
+                    return "APP_BUG", f"Server returned HTTP {m_st.group(1)} during workflow ({resp})."
+            for perr in tel.get("console_errors") or []:
+                if any(tok in str(perr) for tok in ("500", "502", "503", "504", "Uncaught")):
+                    return "APP_BUG", f"Application runtime error observed: {str(perr)[:180]}"
+
+    return "TEST_BUG", "Failure appears to be a locator, timing, or assertion issue in the generated test."
+
+
+def count_spec_actions(code: str) -> int:
+    return len(_ACTION_CALL_RE.findall(code or ""))
+
+
+def count_spec_expects(code: str) -> int:
+    return len(_EXPECT_CALL_RE.findall(code or ""))
+
+
+def validate_repaired_spec_guardrails(
+    original_code: str,
+    candidate_code: str,
+    candidate_path: Path,
+    *,
+    trigger: str,
+    env_values: dict[str, str] | None = None,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Mechanically enforce anti-cheat guardrails before accepting any LLM-repaired `.spec.ts`."""
+    errors: list[str] = []
+    if not candidate_code or "test(" not in candidate_code:
+        return False, ["Repaired spec is empty or missing test(...) block."], {"passed": False}
+
+    # 1. Secret leak guard
+    for k, v in (env_values or {}).items():
+        if v and len(v) >= 4 and any(tok in k.upper() for tok in ("PASS", "SECRET", "TOKEN", "KEY")):
+            if v in candidate_code:
+                errors.append(f"Plaintext secret from env var '{k}' leaked into repaired spec.")
+
+    # 2. Action-preservation guard (never delete user-goal actions to cheat ablation)
+    orig_actions = count_spec_actions(original_code)
+    cand_actions = count_spec_actions(candidate_code)
+    if trigger == "ablation_survived":
+        if cand_actions < orig_actions:
+            errors.append(
+                f"Anti-cheat guardrail rejected repair: action count dropped from {orig_actions} to {cand_actions} during ablation tightening."
+            )
+    else:
+        if cand_actions < max(1, orig_actions - 1):
+            errors.append(
+                f"Anti-cheat guardrail rejected repair: action count dropped excessively from {orig_actions} to {cand_actions}."
+            )
+
+    # 3. Assertion-preservation guard
+    orig_expects = count_spec_expects(original_code)
+    cand_expects = count_spec_expects(candidate_code)
+    if trigger == "ablation_survived" and cand_expects < orig_expects:
+        errors.append(
+            f"Anti-cheat guardrail rejected repair: expect() count dropped from {orig_expects} to {cand_expects} during ablation tightening."
+        )
+    if cand_expects == 0:
+        errors.append("Repaired spec has zero expect() assertions.")
+
+    # 4. Single AST Gate verification (waitForTimeout, networkidle, force:true, conditional expect, etc.)
+    tmp_path = candidate_path.with_name(f".repair_cand_{candidate_path.name}")
+    try:
+        tmp_path.write_text(candidate_code, encoding="utf-8")
+        ast_report = validate_spec_with_single_ast_gate(tmp_path)
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    if not ast_report.get("passed"):
+        viols = ast_report.get("violations") or []
+        summary_v = "; ".join(f"[Rule {v.get('ruleId')}] {v.get('message')}" for v in viols[:4])
+        errors.append(f"Single AST Gate rejected repaired spec: {summary_v or ast_report.get('stderr', '')[:240]}")
+
+    return len(errors) == 0, errors, ast_report
+
+
+def _summarize_trace_for_repair(trace_payload: dict[str, Any] | None) -> str:
+    if not trace_payload:
+        return "No trace available."
+    lines: list[str] = [
+        f"start_url: {trace_payload.get('start_url', '')}",
+        f"raw_goal: {(trace_payload.get('planned_contract') or {}).get('raw_goal', '')}",
+    ]
+    turns = trace_payload.get("turn_records") or []
+    # Keep the last observed turn of each subgoal + any turn with meaningful delta
+    compact_turns: list[dict[str, Any]] = []
+    for idx, tr in enumerate(turns):
+        is_last_of_sg = idx == len(turns) - 1 or turns[idx + 1].get("subgoal_id") != tr.get("subgoal_id")
+        if is_last_of_sg or (tr.get("diff_summary") or {}).get("has_meaningful_delta"):
+            compact_turns.append(tr)
+    for tr in compact_turns[-12:]:
+        lines.append(
+            f"- {tr.get('subgoal_id')} turn {tr.get('turn_index')} ({tr.get('outcome')}): "
+            f"url_before={tr.get('url_before')} -> url_after={tr.get('url_after')} "
+            f"action={tr.get('raw_action', {}).get('action')} loc={tr.get('resolved_locator')}"
+        )
+        vis = tr.get("visible_sample") or []
+        if vis:
+            lines.append("  visible: " + " | ".join(str(v) for v in vis[:12]))
+        resps = (tr.get("telemetry_summary") or {}).get("responses") or []
+        if resps:
+            lines.append("  net: " + ", ".join(str(r) for r in resps[:6]))
+    return "\n".join(lines)[:5500]
+
+
+def _extract_repair_json(raw_text: str) -> dict[str, Any]:
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        parts = text.split("```")
+        if len(parts) >= 2:
+            body = parts[1].strip()
+            if body.lower().startswith("json"):
+                body = body[4:].strip()
+            text = body
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        return json.loads(text[start : end + 1])
+    return json.loads(text)
+
+
+def _request_spec_repair(
+    *,
+    trigger: str,
+    current_spec: str,
+    error_context: str,
+    trace_summary: str,
+    llm_callable: Callable[[str], str] | None = None,
+) -> tuple[str, str]:
+    """Ask reasoning-tier LLM for a surgical Playwright spec repair. Returns `(diagnosis, updated_spec)`."""
+    if trigger == "ablation_survived":
+        task_instruction = (
+            "One or more user actions SURVIVED per-action ablation (neutralizing the action still let the test pass green).\n"
+            "Your job: strengthen the assertions in the `.spec.ts` so every surviving user action is genuinely verified "
+            "against observable page/DOM/URL/API state from the trace.\n"
+            "- NEVER delete user actions to inflate the ablation score.\n"
+            "- NEVER hardcode plaintext secrets; if an env-backed field (e.g. process.env.TEST_PASSWORD) is echoed on the results page, "
+            "assert with `process.env.TEST_PASSWORD || ''`.\n"
+            "- If a field's value is displayed on the page after submission, add an awaited web-first `expect(...)` checking it.\n"
+        )
+    else:
+        task_instruction = (
+            "The generated Playwright `.spec.ts` failed during live execution.\n"
+            "Your job: make the minimal surgical fix to locators, ordering, or assertions so the test passes reliably.\n"
+            "- Keep all core user-goal actions intact.\n"
+            "- Use semantic Playwright locators (`getByRole`, `getByLabel`, `getByPlaceholder`, `getByText`, `getByTestId`).\n"
+        )
+
+    prompt = (
+        "You are a senior Playwright test reliability engineer repairing an auto-generated `.spec.ts` file.\n\n"
+        + task_instruction
+        + "STRICT RULES (mechanically enforced — violations will be rejected):\n"
+        "1. NEVER use `page.waitForTimeout(...)`, `networkidle`, `{ force: true }`, `any`, XPath, or conditional `if (...) { expect(...) }`.\n"
+        "2. All Playwright actions and `expect(...)` assertions MUST be awaited web-first calls.\n"
+        "3. Preserve all `// [PC-x]` comment tags so contract coverage remains 100%.\n"
+        "4. Return ONLY a JSON object: {\"diagnosis\": \"1-2 sentence root cause\", \"updated_spec\": \"<full TypeScript file>\"}\n\n"
+        f"FAILURE / ABLATION CONTEXT:\n{error_context[:3000]}\n\n"
+        f"OBSERVED TRACE CONTEXT:\n{trace_summary}\n\n"
+        f"CURRENT SPEC:\n```ts\n{current_spec}\n```\n"
+    )
+    if llm_callable is not None:
+        raw = llm_callable(prompt)
+    else:
+        from utils.llm_client import call_llm
+
+        raw = call_llm(prompt, tier="reasoning")
+
+    parsed = _extract_repair_json(raw)
+    diagnosis = str(parsed.get("diagnosis") or "Applied surgical repair").strip()
+    updated_spec = str(parsed.get("updated_spec") or "").strip()
+    if updated_spec.startswith("```"):
+        lines = updated_spec.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        updated_spec = "\n".join(lines).strip()
+    if updated_spec and not updated_spec.endswith("\n"):
+        updated_spec += "\n"
+    return diagnosis, updated_spec
+
+
+def _run_playwright_spec(
+    spec_path: Path,
+    *,
+    out_dir: Path,
+    origin_url: str,
+    use_auth: bool,
+    env_values: dict[str, str] | None,
+) -> dict[str, Any]:
+    pw_env = os.environ.copy()
+    if env_values:
+        pw_env.update(env_values)
+    pw_env["PLAYWRIGHT_BASE_URL"] = origin_url
+    pw_env["BASE_URL"] = origin_url
+    pw_env["QA_WORKSPACE_OUTPUT"] = str(out_dir)
+    pw_env["NO_AUTH"] = "0" if use_auth else "1"
+    pw_env["USE_AUTH"] = "1" if use_auth else "0"
+    npx_bin = "npx.cmd" if os.name == "nt" else "npx"
+    proc = subprocess.run(
+        [npx_bin, "playwright", "test", spec_path.name, "--reporter=line"],
+        cwd=str(REPO_ROOT),
+        env=pw_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    return {
+        "passed": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "stdout": (proc.stdout or "")[-2500:],
+        "stderr": (proc.stderr or "")[-1200:],
+    }
+
+
+def run_v4_verify_and_repair_loop(
+    spec_path: Path,
+    *,
+    out_dir: Path,
+    origin_url: str,
+    use_auth: bool,
+    verify_ablation: bool,
+    max_mutations: int,
+    reset_state_cmd: str | None,
+    env_values: dict[str, str] | None,
+    trace_payload: dict[str, Any] | None = None,
+    max_repair_rounds: int = 2,
+    repair_llm_callable: Callable[[str], str] | None = None,
+    playwright_runner: Callable[[Path], dict[str, Any]] | None = None,
+    ablation_runner: Callable[[Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run Live Playwright + Per-Action Ablation with bounded self-correction and Honesty Classifier."""
+    pw_run = playwright_runner or (
+        lambda p: _run_playwright_spec(
+            p, out_dir=out_dir, origin_url=origin_url, use_auth=use_auth, env_values=env_values
+        )
+    )
+    ab_run = ablation_runner or (
+        lambda p: run_standalone_ablation_gate(
+            p,
+            per_action=True,
+            max_mutations=max_mutations,
+            reset_state_cmd=reset_state_cmd,
+            env_extra=env_values,
+            base_url=origin_url,
+            use_auth=use_auth,
+        )
+    )
+
+    repair_history: list[dict[str, Any]] = []
+    trace_summary = _summarize_trace_for_repair(trace_payload)
+
+    def _run_reset() -> None:
+        if reset_state_cmd:
+            subprocess.run(reset_state_cmd, shell=True, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60)
+
+    pw_res = pw_run(spec_path)
+    initial_pw = dict(pw_res)
+    initial_ab: dict[str, Any] | None = None
+    ab_res: dict[str, Any] | None = None
+    rounds_used = 0
+
+    while True:
+        # Phase A: Handle Live Playwright failure
+        if not pw_res.get("passed"):
+            cls, cls_reason = classify_playwright_failure(
+                str(pw_res.get("stdout") or ""),
+                str(pw_res.get("stderr") or ""),
+                trace_payload,
+            )
+            if cls == "APP_BUG":
+                repair_history.append(
+                    {
+                        "round": rounds_used + 1,
+                        "trigger": "playwright_fail",
+                        "classification": "APP_BUG",
+                        "reason": cls_reason,
+                        "accepted": False,
+                        "verdict_after": "APP_BUG",
+                    }
+                )
+                return {
+                    "exit_code": 1,
+                    "verdict": "APP_BUG",
+                    "classification_reason": cls_reason,
+                    "initial_playwright": initial_pw,
+                    "final_playwright": pw_res,
+                    "initial_ablation": initial_ab,
+                    "final_ablation": ab_res,
+                    "repair_rounds_used": rounds_used,
+                    "repair_history": repair_history,
+                }
+
+            if rounds_used >= max_repair_rounds:
+                return {
+                    "exit_code": 1,
+                    "verdict": "FAILED_PLAYWRIGHT",
+                    "initial_playwright": initial_pw,
+                    "final_playwright": pw_res,
+                    "initial_ablation": initial_ab,
+                    "final_ablation": ab_res,
+                    "repair_rounds_used": rounds_used,
+                    "repair_history": repair_history,
+                }
+
+            rounds_used += 1
+            orig_bytes = spec_path.read_bytes()
+            orig_code = orig_bytes.decode("utf-8")
+            err_ctx = f"Playwright failed (rc={pw_res.get('returncode')}):\n{pw_res.get('stdout', '')}\n{pw_res.get('stderr', '')}"
+            try:
+                diagnosis, cand_code = _request_spec_repair(
+                    trigger="playwright_fail",
+                    current_spec=orig_code,
+                    error_context=err_ctx,
+                    trace_summary=trace_summary,
+                    llm_callable=repair_llm_callable,
+                )
+            except Exception as llm_exc:
+                repair_history.append(
+                    {
+                        "round": rounds_used,
+                        "trigger": "playwright_fail",
+                        "classification": "TEST_BUG",
+                        "diagnosis": f"Repair LLM error: {llm_exc}",
+                        "accepted": False,
+                    }
+                )
+                return {
+                    "exit_code": 1,
+                    "verdict": "FAILED_PLAYWRIGHT",
+                    "initial_playwright": initial_pw,
+                    "final_playwright": pw_res,
+                    "initial_ablation": initial_ab,
+                    "final_ablation": ab_res,
+                    "repair_rounds_used": rounds_used,
+                    "repair_history": repair_history,
+                }
+
+            ok_guard, guard_errs, _ = validate_repaired_spec_guardrails(
+                orig_code, cand_code, spec_path, trigger="playwright_fail", env_values=env_values
+            )
+            if not ok_guard:
+                repair_history.append(
+                    {
+                        "round": rounds_used,
+                        "trigger": "playwright_fail",
+                        "classification": "TEST_BUG",
+                        "diagnosis": diagnosis,
+                        "accepted": False,
+                        "guardrail_errors": guard_errs,
+                    }
+                )
+                continue
+
+            spec_path.write_text(cand_code, encoding="utf-8")
+            _run_reset()
+            next_pw = pw_run(spec_path)
+            if not next_pw.get("passed"):
+                # Keep candidate only if it made progress? No — keep original byte-exact if candidate still fails on last round.
+                repair_history.append(
+                    {
+                        "round": rounds_used,
+                        "trigger": "playwright_fail",
+                        "classification": "TEST_BUG",
+                        "diagnosis": diagnosis,
+                        "accepted": True,
+                        "playwright_passed_after": False,
+                    }
+                )
+                pw_res = next_pw
+                if rounds_used >= max_repair_rounds:
+                    spec_path.write_bytes(orig_bytes)
+                continue
+
+            repair_history.append(
+                {
+                    "round": rounds_used,
+                    "trigger": "playwright_fail",
+                    "classification": "TEST_BUG",
+                    "diagnosis": diagnosis,
+                    "accepted": True,
+                    "playwright_passed_after": True,
+                }
+            )
+            pw_res = next_pw
+            # Proceed to Phase B (ablation) if enabled
+
+        # Phase B: Live Playwright passed; run Per-Action Ablation if requested
+        if not verify_ablation:
+            return {
+                "exit_code": 0,
+                "verdict": "PASSED",
+                "initial_playwright": initial_pw,
+                "final_playwright": pw_res,
+                "initial_ablation": initial_ab,
+                "final_ablation": ab_res,
+                "repair_rounds_used": rounds_used,
+                "repair_history": repair_history,
+            }
+
+        _run_reset()
+        ab_res = ab_run(spec_path)
+        if initial_ab is None:
+            initial_ab = dict(ab_res)
+
+        verdict_up = str(ab_res.get("verdict") or "").upper()
+        if verdict_up == "KILLED":
+            return {
+                "exit_code": 0,
+                "verdict": "PASSED",
+                "initial_playwright": initial_pw,
+                "final_playwright": pw_res,
+                "initial_ablation": initial_ab,
+                "final_ablation": ab_res,
+                "repair_rounds_used": rounds_used,
+                "repair_history": repair_history,
+            }
+
+        if rounds_used >= max_repair_rounds or verdict_up not in ("SURVIVED",):
+            return {
+                "exit_code": 1,
+                "verdict": verdict_up or "FAILED_ABLATION",
+                "initial_playwright": initial_pw,
+                "final_playwright": pw_res,
+                "initial_ablation": initial_ab,
+                "final_ablation": ab_res,
+                "repair_rounds_used": rounds_used,
+                "repair_history": repair_history,
+            }
+
+        # Bounded Ablation Tightening Repair
+        rounds_used += 1
+        orig_bytes = spec_path.read_bytes()
+        orig_code = orig_bytes.decode("utf-8")
+        surv = ab_res.get("survived_mutations") or []
+        err_ctx = (
+            f"Per-Action Ablation verdict={verdict_up} "
+            f"(killed={ab_res.get('killed_count')}/{ab_res.get('mutants_run')}, score={ab_res.get('post_hardening_score')}):\n"
+            + json.dumps(surv[:4], indent=2, ensure_ascii=False)
+        )
+        try:
+            diagnosis, cand_code = _request_spec_repair(
+                trigger="ablation_survived",
+                current_spec=orig_code,
+                error_context=err_ctx,
+                trace_summary=trace_summary,
+                llm_callable=repair_llm_callable,
+            )
+        except Exception as llm_exc:
+            repair_history.append(
+                {
+                    "round": rounds_used,
+                    "trigger": "ablation_survived",
+                    "classification": "TEST_BUG",
+                    "diagnosis": f"Repair LLM error: {llm_exc}",
+                    "accepted": False,
+                }
+            )
+            return {
+                "exit_code": 1,
+                "verdict": verdict_up,
+                "initial_playwright": initial_pw,
+                "final_playwright": pw_res,
+                "initial_ablation": initial_ab,
+                "final_ablation": ab_res,
+                "repair_rounds_used": rounds_used,
+                "repair_history": repair_history,
+            }
+
+        ok_guard, guard_errs, _ = validate_repaired_spec_guardrails(
+            orig_code, cand_code, spec_path, trigger="ablation_survived", env_values=env_values
+        )
+        if not ok_guard:
+            repair_history.append(
+                {
+                    "round": rounds_used,
+                    "trigger": "ablation_survived",
+                    "classification": "TEST_BUG",
+                    "diagnosis": diagnosis,
+                    "accepted": False,
+                    "guardrail_errors": guard_errs,
+                }
+            )
+            return {
+                "exit_code": 1,
+                "verdict": verdict_up,
+                "initial_playwright": initial_pw,
+                "final_playwright": pw_res,
+                "initial_ablation": initial_ab,
+                "final_ablation": ab_res,
+                "repair_rounds_used": rounds_used,
+                "repair_history": repair_history,
+            }
+
+        spec_path.write_text(cand_code, encoding="utf-8")
+        _run_reset()
+        recheck_pw = pw_run(spec_path)
+        if not recheck_pw.get("passed"):
+            # Rollback byte-exact if tightening broke baseline Playwright
+            spec_path.write_bytes(orig_bytes)
+            repair_history.append(
+                {
+                    "round": rounds_used,
+                    "trigger": "ablation_survived",
+                    "classification": "TEST_BUG",
+                    "diagnosis": diagnosis,
+                    "accepted": False,
+                    "rolled_back": True,
+                    "reason": "Tightened spec failed Live Playwright; rolled back byte-exact.",
+                }
+            )
+            return {
+                "exit_code": 1,
+                "verdict": verdict_up,
+                "initial_playwright": initial_pw,
+                "final_playwright": pw_res,
+                "initial_ablation": initial_ab,
+                "final_ablation": ab_res,
+                "repair_rounds_used": rounds_used,
+                "repair_history": repair_history,
+            }
+
+        pw_res = recheck_pw
+        repair_history.append(
+            {
+                "round": rounds_used,
+                "trigger": "ablation_survived",
+                "classification": "TEST_BUG",
+                "diagnosis": diagnosis,
+                "accepted": True,
+                "playwright_passed_after": True,
+            }
+        )
+        # Loop back to re-run Per-Action Ablation on the tightened spec

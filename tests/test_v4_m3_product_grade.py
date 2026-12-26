@@ -1541,6 +1541,111 @@ async def test_v4_adjacent_text_checkbox_radio_and_scoped_nth_locator():
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_v5_honesty_classifier_stops_on_app_bug_and_repairs_test_bug(tmp_path: Path):
+    from utils.v4_repair_loop import run_v4_verify_and_repair_loop
+
+    spec_file = tmp_path / "sample.spec.ts"
+    orig_spec = (
+        "import { test, expect } from '@playwright/test';\n"
+        "test('sample flow', async ({ page }) => {\n"
+        "  await page.goto('/');\n"
+        "  await page.getByRole('button', { name: 'Save' }).click();\n"
+        "  await expect(page.getByText('Saved')).toBeVisible();\n"
+        "});\n"
+    )
+    spec_file.write_text(orig_spec, encoding="utf-8")
+
+    # 1. APP_BUG (HTTP 500): must STOP immediately with 0 repair LLM calls and verdict="APP_BUG"
+    llm_calls = {"n": 0}
+
+    def _never_called_llm(_p: str) -> str:
+        llm_calls["n"] += 1
+        return json.dumps({"diagnosis": "should not run", "updated_spec": orig_spec})
+
+    app_bug_res = run_v4_verify_and_repair_loop(
+        spec_file,
+        out_dir=tmp_path,
+        origin_url="http://127.0.0.1:8000",
+        use_auth=False,
+        verify_ablation=False,
+        max_mutations=4,
+        reset_state_cmd=None,
+        env_values={},
+        max_repair_rounds=2,
+        repair_llm_callable=_never_called_llm,
+        playwright_runner=lambda _p: {
+            "passed": False,
+            "returncode": 1,
+            "stdout": "Error: 500 Internal Server Error on POST /api/save",
+            "stderr": "",
+        },
+    )
+    assert app_bug_res["verdict"] == "APP_BUG"
+    assert app_bug_res["repair_rounds_used"] == 0
+    assert llm_calls["n"] == 0
+
+    # 2. TEST_BUG (locator mismatch): must repair cleanly in 1 round and pass
+    pw_calls = {"n": 0}
+    fixed_spec = orig_spec.replace("name: 'Save'", "name: 'Save Changes'")
+
+    def _pw_flaky_then_pass(p: Path) -> dict[str, Any]:
+        pw_calls["n"] += 1
+        if "Save Changes" in p.read_text(encoding="utf-8"):
+            return {"passed": True, "returncode": 0, "stdout": "1 passed", "stderr": ""}
+        return {"passed": False, "returncode": 1, "stdout": "Timeout waiting for button 'Save'", "stderr": ""}
+
+    test_bug_res = run_v4_verify_and_repair_loop(
+        spec_file,
+        out_dir=tmp_path,
+        origin_url="http://127.0.0.1:8000",
+        use_auth=False,
+        verify_ablation=False,
+        max_mutations=4,
+        reset_state_cmd=None,
+        env_values={},
+        max_repair_rounds=2,
+        repair_llm_callable=lambda _p: json.dumps({"diagnosis": "Renamed button label", "updated_spec": fixed_spec}),
+        playwright_runner=_pw_flaky_then_pass,
+    )
+    assert test_bug_res["verdict"] == "PASSED"
+    assert test_bug_res["exit_code"] == 0
+    assert test_bug_res["repair_rounds_used"] == 1
+    assert "Save Changes" in spec_file.read_text(encoding="utf-8")
+
+
+def test_v5_repair_guardrail_rejects_cheating_sleep_or_action_deletion(tmp_path: Path):
+    from utils.v4_repair_loop import validate_repaired_spec_guardrails
+
+    spec_file = tmp_path / "guard.spec.ts"
+    orig_spec = (
+        "import { test, expect } from '@playwright/test';\n"
+        "test('guard flow', async ({ page }) => {\n"
+        "  await page.goto('/');\n"
+        "  await page.getByLabel('Name').fill('Alice');\n"
+        "  await page.getByRole('button', { name: 'Submit' }).click();\n"
+        "  await expect(page.getByText('Done')).toBeVisible();\n"
+        "});\n"
+    )
+    spec_file.write_text(orig_spec, encoding="utf-8")
+
+    # Cheating #1: adding waitForTimeout -> MUST BE REJECTED by single AST gate
+    sleep_cheat = orig_spec.replace("await page.goto('/');", "await page.goto('/');\n  await page.waitForTimeout(2000);")
+    ok_sleep, errs_sleep, _ = validate_repaired_spec_guardrails(
+        orig_spec, sleep_cheat, spec_file, trigger="playwright_fail"
+    )
+    assert ok_sleep is False
+    assert any("waitForTimeout" in e or "Rule 5" in e for e in errs_sleep)
+
+    # Cheating #2: deleting a user action during ablation tightening -> MUST BE REJECTED
+    delete_cheat = orig_spec.replace("  await page.getByLabel('Name').fill('Alice');\n", "")
+    ok_del, errs_del, _ = validate_repaired_spec_guardrails(
+        orig_spec, delete_cheat, spec_file, trigger="ablation_survived"
+    )
+    assert ok_del is False
+    assert any("action count dropped" in e for e in errs_del)
+
+
+
 
 
 

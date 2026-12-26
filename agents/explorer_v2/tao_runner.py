@@ -45,6 +45,23 @@ _ENV_TOKEN_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
 _UNIQUE_SLUG_TOKEN = "{{unique_slug}}"
 _EDITABLE_ROLES: frozenset[str] = frozenset({"textbox", "searchbox", "spinbutton", "combobox"})
 _CONTENT_EVIDENCE_ROLES: frozenset[str] = frozenset({"text", "heading", "alert", "status", "cell", "columnheader"})
+_ELEMENT_STATE_INTERACTIVE_ROLES: frozenset[str] = frozenset(
+    {"combobox", "listbox", "checkbox", "radio", "switch", "textbox", "searchbox", "spinbutton", "button", "link", "dialog", "alertdialog", "table"}
+)
+_ROLE_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "combobox": ("dropdown", "select", "combobox", "picker"),
+    "listbox": ("dropdown", "select", "listbox"),
+    "textbox": ("input", "field", "textbox", "textarea"),
+    "searchbox": ("search", "input", "field", "searchbox"),
+    "spinbutton": ("quantity", "number", "spinbutton", "input"),
+    "checkbox": ("checkbox", "check", "toggle"),
+    "radio": ("radio", "option"),
+    "button": ("button", "btn", "submit"),
+    "link": ("link", "tab"),
+    "dialog": ("dialog", "modal", "popup", "drawer"),
+    "alertdialog": ("dialog", "modal", "alert"),
+    "table": ("table", "grid"),
+}
 _DOM_ACTION_TIMEOUT_MS = 8000
 _NAV_ACTION_TIMEOUT_MS = 15000
 
@@ -435,6 +452,7 @@ async def _bind_postcondition_evidence(
     subgoal_added_keys: set[str] | None = None,
     claimed_node_ids: set[str] | None = None,
     env_values: dict[str, str] | None = None,
+    filled_keys_in_subgoal: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """Verify and bind live DOM/URL/network evidence for a single Postcondition."""
     by_id: dict[str, XRayElement] = {el.node_id: el for el in snapshot.elements}
@@ -571,6 +589,7 @@ async def _bind_postcondition_evidence(
     best_score = -1
     best_is_value_match = False
     claimed = claimed_node_ids or set()
+    filled_in_sg = filled_keys_in_subgoal or set()
     value_signals = list(pc.expected_signals or [])
     if not value_signals and pc.description:
         # Extract standalone numeric value hints from description if expected_signals is empty
@@ -578,16 +597,24 @@ async def _bind_postcondition_evidence(
         value_signals.extend(num_hits)
 
     has_concrete_signal = any(_is_concrete_value_signal(s) for s in (pc.expected_signals or []))
+    sig_and_desc_lower = f"{' '.join(pc.expected_signals or [])} {pc.description or ''}".lower()
 
     for idx, el in enumerate(candidate_pool):
         curr_val = str(el.states.get("current_value") or "").strip()
+        # Never let a freshly filled input from the SAME SubGoal satisfy a post-submit text_visible/entity_persisted
+        # assertion via self-echoed toHaveValue (e.g. search box echoing the query instead of search results).
+        allow_val_match = not (
+            el.stable_key in filled_in_sg and pc.kind in ("text_visible", "entity_persisted")
+        )
         is_value_input = (
-            el.role in ("spinbutton", "textbox", "combobox")
+            allow_val_match
+            and el.role in ("spinbutton", "textbox", "combobox")
             and bool(curr_val)
             and curr_val != "[REDACTED]"
         )
         is_checkable = el.role in ("checkbox", "radio", "switch") and isinstance(el.states.get("checked"), bool)
-        if not (el.name or "").strip() and not is_value_input and not is_checkable:
+        is_interactive_state = pc.kind == "element_state" and el.role in _ELEMENT_STATE_INTERACTIVE_ROLES
+        if not (el.name or "").strip() and not is_value_input and not is_checkable and not is_interactive_state:
             continue
         is_cited = el.node_id in cited_ids
         is_diff_added = el.stable_key in added_keys
@@ -599,8 +626,13 @@ async def _bind_postcondition_evidence(
             if (is_value_input and pc.kind in ("element_state", "text_visible", "entity_persisted"))
             else 0
         )
-        matched_via_value = is_value_input and val_sig_score > 0 and val_sig_score >= name_sig_score
-        sig_score = val_sig_score if matched_via_value else name_sig_score
+        role_syn_score = 0
+        if is_interactive_state:
+            syns = _ROLE_SYNONYMS.get(el.role, (el.role,))
+            if any(re.search(rf"\b{re.escape(syn)}\b", sig_and_desc_lower) for syn in syns):
+                role_syn_score = 3
+        matched_via_value = is_value_input and val_sig_score > 0 and val_sig_score >= max(name_sig_score, role_syn_score)
+        sig_score = val_sig_score if matched_via_value else max(name_sig_score, role_syn_score)
 
         # Anti-cross-binding: NEVER reuse a node already claimed by another postcondition unless
         # this postcondition's signals explicitly match that node's text/value.
@@ -619,6 +651,8 @@ async def _bind_postcondition_evidence(
             score += 4
         elif is_content:
             score += 2
+        elif is_interactive_state:
+            score += 2
         if is_cited:
             score += 1
         if is_diff_added:
@@ -629,10 +663,10 @@ async def _bind_postcondition_evidence(
             # must genuinely match — never fall back to an unrelated visible text node.
             if has_concrete_signal and pc.kind in ("text_visible", "entity_persisted", "element_state"):
                 continue
-            # Allow semantic content fallback for abstract hints ONLY on unclaimed cited/newly-added nodes.
+            # Allow semantic content or cited interactive-control fallback for abstract hints.
             if not (
                 (is_content and (is_cited or is_diff_added or (pc.kind == "error_displayed" and el.role == "alert")))
-                or (pc.kind == "element_state" and is_checkable and is_cited)
+                or (is_interactive_state and (is_cited or is_diff_added))
             ):
                 continue
 
@@ -913,6 +947,7 @@ class TAORunner:
                 actions_taken_in_sg: list[str] = []
                 subgoal_responses: list[NetworkResponseEvent] = []
                 subgoal_added_keys: set[str] = set()
+                filled_keys_in_sg: set[str] = set()
                 zero_delta_counts: dict[tuple[str, str], int] = {}
                 blocked_zero_delta_sigs: set[tuple[str, str]] = set()
                 recent_step_sigs: list[tuple[str, str, str]] = []
@@ -1040,6 +1075,7 @@ class TAORunner:
                                 subgoal_added_keys=subgoal_added_keys,
                                 claimed_node_ids=claimed_node_ids,
                                 env_values=self._env_values,
+                                filled_keys_in_subgoal=filled_keys_in_sg,
                             )
                             if ev is not None:
                                 pc.verified_evidence = ev
@@ -1293,6 +1329,8 @@ class TAORunner:
                                     runtime_vars=runtime_vars,
                                 )
                                 await loc.fill(live_val, timeout=_DOM_ACTION_TIMEOUT_MS)
+                                if elem is not None and elem.stable_key:
+                                    filled_keys_in_sg.add(elem.stable_key)
                             elif decision.action == "select":
                                 live_val, sanitized_template, secret_env_var, runtime_var_name = _resolve_input_value(
                                     decision.value or "",

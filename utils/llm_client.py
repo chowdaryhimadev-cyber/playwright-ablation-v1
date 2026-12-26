@@ -650,9 +650,18 @@ def _call_ollama(prompt: str, model: str = "qwen3:coder-7b") -> str:
         print(f"[LLMClient] Ollama {model} failed or unreachable: {e}. Falling back to cloud LLM...")
         return _call_groq(prompt)
 
-def call_llm(prompt: str, prefer_groq: bool = False, override_model: str = None, response_schema: dict = None) -> str:
+def call_llm(
+    prompt: str,
+    prefer_groq: bool = False,
+    override_model: str = None,
+    response_schema: dict = None,
+    tier: str = "fast",
+) -> str:
     """
     Primary entry point for all agents.
+    Supports tiered routing:
+      - tier="fast": routine TAO turns (`QA_TAO_MODEL` or fast OpenRouter chain)
+      - tier="reasoning": planning & post-failure repair (`QA_REASONING_MODEL` or strong reasoning model)
     FALLBACK_CHAIN (in order):
       1. Anthropic (if ANTHROPIC_API_KEY set)
       2. OpenRouter (if OPENROUTER_API_KEY set) — default primary
@@ -682,27 +691,37 @@ def call_llm(prompt: str, prefer_groq: bool = False, override_model: str = None,
             return cache[prompt_hash]
 
     chain: list[tuple[str, callable]] = []
-    override_model = override_model or os.getenv("QA_LLM_MODEL")
+    eff_tier = (tier or "fast").strip().lower()
+    if not override_model:
+        if eff_tier == "reasoning":
+            override_model = os.getenv("QA_REASONING_MODEL") or os.getenv("QA_LLM_MODEL")
+        else:
+            override_model = os.getenv("QA_TAO_MODEL") or os.getenv("QA_LLM_MODEL")
 
     if os.getenv("ANTHROPIC_API_KEY"):
-        chain.append(("Anthropic", lambda p: _call_anthropic(p, response_schema=response_schema)))
+        anth_model = "claude-3-5-sonnet-latest" if eff_tier == "reasoning" else "claude-3-haiku-20240307"
+        chain.append((f"Anthropic ({anth_model})", lambda p, _m=anth_model: _call_anthropic(p, model=_m, response_schema=response_schema)))
         
     if override_model and os.getenv("OPENROUTER_API_KEY"):
         chain.append((f"OpenRouter ({override_model})", lambda p, _m=override_model: _call_openrouter(p, model=_m, response_schema=response_schema)))
         for fallback_name, fallback_id in (
-            ("OpenRouter (GPT-4o-mini)", "openai/gpt-4o-mini"),
             ("OpenRouter (DeepSeek V3.2)", "deepseek/deepseek-v3.2"),
             ("OpenRouter (Qwen3 Coder)", "qwen/qwen3-coder"),
+            ("OpenRouter (GPT-4o-mini)", "openai/gpt-4o-mini"),
         ):
             if fallback_id != override_model:
                 chain.append((fallback_name, lambda p, _m=fallback_id: _call_openrouter(p, model=_m, response_schema=response_schema)))
     elif os.getenv("OPENROUTER_API_KEY"):
-        # 1. Primary: DeepSeek V3.2 ($0.28 / 1M input, $0.028 cached)
-        chain.append(("OpenRouter (DeepSeek V3.2)", lambda p: _call_openrouter(p, model="deepseek/deepseek-v3.2", response_schema=response_schema)))
-        # 2. Secondary: Qwen3-Coder 480B ($0.22 / 1M)
-        chain.append(("OpenRouter (Qwen3 Coder)", lambda p: _call_openrouter(p, model="qwen/qwen3-coder", response_schema=response_schema)))
-        # 3. Backup: DeepSeek V4.1 Flash ($0.15 / 1M off-peak)
-        chain.append(("OpenRouter (DeepSeek V4.1 Flash)", lambda p: _call_openrouter(p, model="deepseek/deepseek-v4.1-flash", response_schema=response_schema)))
+        if eff_tier == "reasoning":
+            # Strong reasoning tier for Planning & Self-Correction Repair
+            chain.append(("OpenRouter (GPT-4o)", lambda p: _call_openrouter(p, model="openai/gpt-4o", response_schema=response_schema)))
+            chain.append(("OpenRouter (DeepSeek V3.2)", lambda p: _call_openrouter(p, model="deepseek/deepseek-v3.2", response_schema=response_schema)))
+            chain.append(("OpenRouter (Qwen3 Coder)", lambda p: _call_openrouter(p, model="qwen/qwen3-coder", response_schema=response_schema)))
+        else:
+            # Fast tier for routine TAO turns
+            chain.append(("OpenRouter (DeepSeek V3.2)", lambda p: _call_openrouter(p, model="deepseek/deepseek-v3.2", response_schema=response_schema)))
+            chain.append(("OpenRouter (Qwen3 Coder)", lambda p: _call_openrouter(p, model="qwen/qwen3-coder", response_schema=response_schema)))
+            chain.append(("OpenRouter (DeepSeek V4.1 Flash)", lambda p: _call_openrouter(p, model="deepseek/deepseek-v4.1-flash", response_schema=response_schema)))
 
     if os.getenv("GEMINI_API_KEY"):
         chain.append(("Gemini Flash", lambda p: _call_gemini(p, response_schema=response_schema)))
@@ -770,7 +789,7 @@ def call_multimodal_llm(prompt: str, image_base64: str, model: str = "google/gem
     
     try:
         response = client.chat.completions.create(
-            model="google/gemini-2.5-flash",
+            model=model,
             messages=[{
                 "role": "user", 
                 "content": [
@@ -782,7 +801,7 @@ def call_multimodal_llm(prompt: str, image_base64: str, model: str = "google/gem
             max_tokens=8192
         )
         text = _strip_markdown(response.choices[0].message.content)
-        _log_llm_interaction(prompt, text, "Multimodal-OpenRouter-GeminiFlash")
+        _log_llm_interaction(prompt, text, f"Multimodal-OpenRouter-{model}")
         return text
     except Exception as e:
         print(f"[LLMClient] Multimodal OpenRouter Gemini Flash call failed: {e}")
