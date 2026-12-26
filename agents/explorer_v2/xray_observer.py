@@ -54,6 +54,7 @@ class XRayElement:
     test_id_attr: str = ""
     tooltip_attr: str = ""
     tooltip_val: str = ""
+    offscreen: Literal["above", "below"] | None = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,10 @@ class XRaySnapshot:
     elements: list[XRayElement] = field(default_factory=list)
     excluded_hidden_count: int = 0
     excluded_occluded_count: int = 0
+    offscreen_count: int = 0
+    scroll_y: int = 0
+    scroll_height: int = 0
+    viewport_height: int = 720
 
     @property
     def excluded_total(self) -> int:
@@ -204,29 +209,49 @@ _XRAY_CAPTURE_JS = r"""
     return false;
   }
 
-  function passesVisualHitTest(el, rect) {
+  const MODAL_SELECTOR = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+  const hasOpenModal = Array.from(document.querySelectorAll(MODAL_SELECTOR)).some(m => {
+    if (isHiddenInAncestry(m)) return false;
+    const mr = m.getBoundingClientRect();
+    return mr.width >= 2 && mr.height >= 2;
+  });
+
+  function classifyVisibility(el, rect) {
     const ix0 = Math.max(0, rect.left);
     const iy0 = Math.max(0, rect.top);
     const ix1 = Math.min(vw, rect.right);
     const iy1 = Math.min(vh, rect.bottom);
     const iw = ix1 - ix0;
     const ih = iy1 - iy0;
-    if (iw < 2 || ih < 2) return false;
 
-    const samplePoints = [
-      [ix0 + iw * 0.5, iy0 + ih * 0.5],
-      [ix0 + iw * 0.25, iy0 + ih * 0.25],
-      [ix0 + iw * 0.75, iy0 + ih * 0.25],
-      [ix0 + iw * 0.25, iy0 + ih * 0.75],
-      [ix0 + iw * 0.75, iy0 + ih * 0.75],
-    ];
-    for (const [px, py] of samplePoints) {
-      const clampedX = Math.min(vw - 1, Math.max(0, px));
-      const clampedY = Math.min(vh - 1, Math.max(0, py));
-      const hit = document.elementFromPoint(clampedX, clampedY);
-      if (isHitAccepted(hit, el)) return true;
+    if (iw >= 2 && ih >= 2) {
+      const samplePoints = [
+        [ix0 + iw * 0.5, iy0 + ih * 0.5],
+        [ix0 + iw * 0.25, iy0 + ih * 0.25],
+        [ix0 + iw * 0.75, iy0 + ih * 0.25],
+        [ix0 + iw * 0.25, iy0 + ih * 0.75],
+        [ix0 + iw * 0.75, iy0 + ih * 0.75],
+      ];
+      for (const [px, py] of samplePoints) {
+        const clampedX = Math.min(vw - 1, Math.max(0, px));
+        const clampedY = Math.min(vh - 1, Math.max(0, py));
+        const hit = document.elementFromPoint(clampedX, clampedY);
+        if (isHitAccepted(hit, el)) {
+          return { status: 'visible', offscreen: null };
+        }
+      }
+      return { status: 'occluded', offscreen: null };
     }
-    return false;
+
+    // Outside current viewport: separate true horizontal sr-only/hidden vs below/above the fold
+    if (rect.right <= 0 || rect.left >= vw) {
+      return { status: 'hidden', offscreen: null };
+    }
+    if (hasOpenModal && !el.closest(MODAL_SELECTOR)) {
+      return { status: 'occluded', offscreen: null };
+    }
+    const cy = rect.top + rect.height * 0.5;
+    return { status: 'offscreen', offscreen: cy < 0 ? 'above' : 'below' };
   }
 
   function resolveZone(el) {
@@ -474,17 +499,19 @@ _XRAY_CAPTURE_JS = r"""
       const rawVal = el.value || '';
       if (itype === 'password') {
         states.current_value = rawVal.length > 0 ? '[REDACTED]' : '';
-      } else if (rawVal.length > 0) {
+      } else {
         states.current_value = rawVal.slice(0, 120);
       }
     } else if (tag === 'textarea') {
       const rawVal = el.value || '';
-      if (rawVal.length > 0) states.current_value = rawVal.slice(0, 120);
+      states.current_value = rawVal.slice(0, 120);
     } else if (tag === 'select') {
       const idx = el.selectedIndex;
       const opt = idx >= 0 && el.options ? el.options[idx] : null;
       const val = cleanText(opt ? (opt.text || opt.value) : el.value);
-      if (val) states.current_value = val.slice(0, 120);
+      states.current_value = val ? val.slice(0, 120) : '';
+    } else if (isEditableControl && (role === 'textbox' || role === 'searchbox' || role === 'spinbutton' || role === 'combobox')) {
+      states.current_value = cleanText(el.textContent).slice(0, 120);
     }
 
     return states;
@@ -639,6 +666,7 @@ _XRAY_CAPTURE_JS = r"""
   const collectedTextKeys = new Set();
   let hiddenCount = 0;
   let occludedCount = 0;
+  let offscreenCount = 0;
   const rawVisible = [];
   const keyCounts = new Map();
 
@@ -655,9 +683,17 @@ _XRAY_CAPTURE_JS = r"""
       hiddenCount += 1;
       continue;
     }
-    if (!passesVisualHitTest(el, rect)) {
+    const vis = classifyVisibility(el, rect);
+    if (vis.status === 'hidden') {
+      hiddenCount += 1;
+      continue;
+    }
+    if (vis.status === 'occluded') {
       occludedCount += 1;
       continue;
+    }
+    if (vis.status === 'offscreen') {
+      offscreenCount += 1;
     }
 
     const zone = resolveZone(el);
@@ -715,6 +751,7 @@ _XRAY_CAPTURE_JS = r"""
       test_id_attr: testIdAttr,
       tooltip_attr: nameInfo.tooltipAttr || '',
       tooltip_val: nameInfo.tooltipVal || '',
+      offscreen: vis.offscreen,
     });
   }
 
@@ -764,7 +801,9 @@ _XRAY_CAPTURE_JS = r"""
     const isProminentLeaf = inProminentRegion && (fontSize >= 16 || (el.children.length === 0 && st.display === 'block'));
 
     if (!hasSemanticAttr && !hasStatusClassOrId && !isProminentLeaf) continue;
-    if (!passesVisualHitTest(el, rect)) continue;
+    const tVis = classifyVisibility(el, rect);
+    if (tVis.status === 'hidden' || tVis.status === 'occluded') continue;
+    if (tVis.status === 'offscreen') offscreenCount += 1;
 
     const zone = resolveZone(el);
     const textDedupKey = `${zone}|${visText.toLowerCase()}`;
@@ -812,6 +851,7 @@ _XRAY_CAPTURE_JS = r"""
       test_id_attr: testIdAttr,
       tooltip_attr: '',
       tooltip_val: '',
+      offscreen: tVis.offscreen,
     });
   }
 
@@ -820,12 +860,23 @@ _XRAY_CAPTURE_JS = r"""
     ...item,
   }));
 
+  const scrollHeight = Math.round(
+    Math.max(
+      document.documentElement ? document.documentElement.scrollHeight : 0,
+      document.body ? document.body.scrollHeight : 0,
+      vh
+    )
+  );
   return {
     url: window.location.href,
     title: document.title || '',
     viewport: [vw, vh],
     excluded_hidden_count: hiddenCount,
     excluded_occluded_count: occludedCount,
+    offscreen_count: offscreenCount,
+    scroll_y: Math.round(window.scrollY || window.pageYOffset || 0),
+    scroll_height: scrollHeight,
+    viewport_height: vh,
     elements: items,
   };
 }
@@ -858,6 +909,7 @@ async def capture_xray_snapshot(page: Any) -> XRaySnapshot:
             test_id_attr=str(item.get("test_id_attr") or ""),
             tooltip_attr=str(item.get("tooltip_attr") or ""),
             tooltip_val=str(item.get("tooltip_val") or ""),
+            offscreen=item.get("offscreen") or None,
         )
         for item in (raw.get("elements") or [])
     ]
@@ -869,6 +921,10 @@ async def capture_xray_snapshot(page: Any) -> XRaySnapshot:
         elements=elements,
         excluded_hidden_count=int(raw.get("excluded_hidden_count") or 0),
         excluded_occluded_count=int(raw.get("excluded_occluded_count") or 0),
+        offscreen_count=int(raw.get("offscreen_count") or 0),
+        scroll_y=int(raw.get("scroll_y") or 0),
+        scroll_height=int(raw.get("scroll_height") or int(vp[1])),
+        viewport_height=int(raw.get("viewport_height") or int(vp[1])),
     )
 
 
@@ -1250,15 +1306,18 @@ def compute_xray_diff(
     )
 
 
-def _format_states(states: dict[str, Any]) -> str:
-    if not states:
-        return ""
+def _format_states(states: dict[str, Any], offscreen: str | None = None) -> str:
     parts: list[str] = []
     for k, v in states.items():
+        display_k = "value" if k == "current_value" else k
         if isinstance(v, bool):
-            parts.append(f"{k}={str(v).lower()}")
+            parts.append(f"{display_k}={str(v).lower()}")
         else:
-            parts.append(f'{k}="{v}"')
+            parts.append(f'{display_k}="{v}"')
+    if offscreen:
+        parts.append(f'offscreen="{offscreen}"')
+    if not parts:
+        return ""
     return " {" + ", ".join(parts) + "}"
 
 
@@ -1273,7 +1332,9 @@ def format_for_llm(
     lines: list[str] = [
         (
             f'[PAGE] url={snapshot.url} | title="{snapshot.title}" '
-            f"| visible={len(snapshot.elements)} | excluded={snapshot.excluded_total} "
+            f"| visible={len(snapshot.elements)} (offscreen={snapshot.offscreen_count}) "
+            f"| scroll={snapshot.scroll_y}/{snapshot.scroll_height} (vh={snapshot.viewport_height}) "
+            f"| excluded={snapshot.excluded_total} "
             f"(hidden={snapshot.excluded_hidden_count}, occluded={snapshot.excluded_occluded_count})"
         )
     ]
@@ -1358,7 +1419,7 @@ def format_for_llm(
         lines.append(f"  [{zone.upper()}]")
         for el in z_items:
             x, y, w, h = el.bbox
-            state_str = _format_states(el.states)
+            state_str = _format_states(el.states, offscreen=el.offscreen)
             lines.append(
                 f'    {el.node_id} [{el.role}] "{el.name}"{state_str} '
                 f"[{x},{y},{w},{h}] {el.locator_hint}"

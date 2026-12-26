@@ -444,6 +444,8 @@ def compile_tao_trace_to_ir(trace: TAOExecutionTrace) -> TestPlanIR:
         call_var_args: list[str | None] = []
 
         for st in sg_steps:
+            if st.action == "scroll":
+                continue
             if st.action == "reload":
                 method_steps.append(
                     ActionStepIR(

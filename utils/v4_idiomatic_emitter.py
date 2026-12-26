@@ -248,6 +248,8 @@ def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
         # and redundant earlier fills overwritten on the exact same locator before any effective click.
         sg_steps: list[ExecutedTAOStep] = []
         for idx_s, st in enumerate(raw_sg_steps):
+            if st.action == "scroll":
+                continue
             if st.action == "click" and not st.has_meaningful_delta:
                 continue
             if st.action == "fill" and st.locator_spec:

@@ -156,6 +156,9 @@ def _sanitize_planned_payload(
                     else:
                         sg_inputs[k] = "${ENV:TEST_PASSWORD}"
         sg["inputs"] = {str(k): str(v) for k, v in sg_inputs.items()}
+        estimated_inputs = len(sg["inputs"])
+        raw_max_actions = int(sg.get("max_actions") or 6)
+        sg["max_actions"] = min(10, max(raw_max_actions, max(6, estimated_inputs + 3)))
 
         pcs = sg.get("postconditions") or []
         if not isinstance(pcs, list):

@@ -606,4 +606,154 @@ async def test_v4_initial_load_navigate_url_matches_and_synthetic_signal_sanitiz
     assert ev_stuck_auth is None
 
 
+# ======================================================================
+# 7. v4.2 Universal Fixes: Below-Fold Visibility + scroll, Explicit value="", 2-Step Cycle Breaker
+# ======================================================================
+
+
+@pytest.mark.asyncio
+async def test_v4_below_fold_button_captured_and_clicked_plus_scroll_action():
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot, format_for_llm, resolve_xray_locator
+
+    tall_html = """<!DOCTYPE html>
+    <html><head><title>Tall Form</title></head>
+    <body style="margin:0;padding:16px;height:1600px;">
+      <main>
+        <h1>Long Application Form</h1>
+        <div style="height:1050px;"></div>
+        <button id="below-submit" onclick="document.getElementById('out').textContent='Submitted'">Submit Order</button>
+        <div id="out" role="status">Pending</div>
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        await page.set_content(tall_html)
+        snap = await capture_xray_snapshot(page)
+        assert snap.scroll_height >= 1500
+        assert snap.offscreen_count >= 1
+        by_name = {el.name: el for el in snap.elements}
+        assert "Submit Order" in by_name
+        submit_el = by_name["Submit Order"]
+        assert submit_el.offscreen == "below"
+
+        rendered = format_for_llm(snap)
+        assert 'offscreen="below"' in rendered
+        assert "scroll=0/" in rendered
+
+        # Direct auto-scrolled click works cleanly in live Chromium
+        loc, _ = await resolve_xray_locator(page, submit_el)
+        await loc.click()
+        assert await page.text_content("#out") == "Submitted"
+
+        # Open modal still blocks background below-the-fold elements
+        modal_html = """<!DOCTYPE html>
+        <html><head><title>Modal Block</title></head>
+        <body style="margin:0;padding:16px;height:1600px;">
+          <main>
+            <div style="height:1050px;"></div>
+            <button id="bg-below">Hidden Behind Modal</button>
+          </main>
+          <dialog open style="position:fixed;top:100px;left:100px;">
+            <button>Modal OK</button>
+          </dialog>
+        </body></html>"""
+        await page.set_content(modal_html)
+        await page.evaluate("() => window.scrollTo(0, 0)")
+        snap_modal = await capture_xray_snapshot(page)
+        modal_names = {el.name for el in snap_modal.elements}
+        assert "Modal OK" in modal_names
+        assert "Hidden Behind Modal" not in modal_names
+
+
+@pytest.mark.asyncio
+async def test_v4_empty_input_value_explicit_and_password_empty_vs_filled():
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot, format_for_llm
+
+    html = """<!DOCTYPE html>
+    <html><head><title>Input States</title></head>
+    <body style="padding:24px;">
+      <main>
+        <label for="u1">Empty User</label><input id="u1" type="text" value="" />
+        <label for="u2">Filled User</label><input id="u2" type="text" value="abc" />
+        <label for="p1">Empty Pass</label><input id="p1" type="password" value="" />
+        <label for="p2">Filled Pass</label><input id="p2" type="password" value="TopSecret!" />
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        snap = await capture_xray_snapshot(page)
+        by_name = {el.name: el for el in snap.elements}
+
+        assert by_name["Empty User"].states.get("current_value") == ""
+        assert by_name["Filled User"].states.get("current_value") == "abc"
+        assert by_name["Empty Pass"].states.get("current_value") == ""
+        assert by_name["Filled Pass"].states.get("current_value") == "[REDACTED]"
+
+        rendered = format_for_llm(snap)
+        assert '"Empty User" {editable=true, value=""}' in rendered
+        assert '"Filled User" {editable=true, value="abc"}' in rendered
+        assert '"Empty Pass" {editable=true, value=""}' in rendered
+        assert '"Filled Pass" {editable=true, value="[REDACTED]"}' in rendered
+        assert "TopSecret!" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_v4_two_step_cycle_breaker_and_same_form_empty_input_hint(tmp_path: Path):
+    from schemas.execution_plan import Postcondition, SubGoal, TestContract
+
+    app = _StatefulSQLiteApp(tmp_path / "cycle_test.db")
+    try:
+        contract = TestContract(
+            contract_id="CT-CYCLE-01",
+            title="Detect 2-step fill+click cycle and empty username hint",
+            start_url=f"{app.base_url}/login",
+            raw_goal="Sign in to dashboard.",
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="auth",
+                    intent="Sign in with valid credentials",
+                    inputs={"username": "operator", "password": "${ENV:TEST_PASSWORD}"},
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="url_matches",
+                            description="Redirected to dashboard",
+                            expected_signals=[],
+                            required=True,
+                            immutable=True,
+                        )
+                    ],
+                    max_actions=8,
+                )
+            ],
+        ).validate_contract()
+
+        seen_hints: list[str] = []
+
+        def _cycling_decider(ctx: TAODeciderContext) -> TAOAction:
+            if ctx.recoverable_feedback:
+                seen_hints.append(ctx.recoverable_feedback)
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            # Repeatedly execute 2-step cycle: fill(Password) -> click(Sign In) without filling Username
+            if ctx.step_in_subgoal % 2 == 0:
+                return TAOAction(action="fill", node_id=by_name["Password"].node_id, value="${ENV:TEST_PASSWORD}")
+            return TAOAction(action="click", node_id=by_name["Sign In"].node_id)
+
+        runner = TAORunner(decider=_cycling_decider, env_values={"TEST_PASSWORD": "ValidPass123!"}, quiet_ms=100)
+        async with _chromium_page() as page:
+            trace = await runner.run(page, contract)
+
+        assert trace.all_passed is False
+        assert trace.loop_breaker_triggered is True
+        assert trace.subgoal_statuses["SG-1"] == "stalled"
+        assert any('Username' in h and 'value=""' in h for h in seen_hints)
+        assert any("2-step cycle" in e for e in trace.recoverable_errors)
+    finally:
+        app.close()
+
+
+
 

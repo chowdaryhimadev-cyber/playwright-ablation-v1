@@ -33,6 +33,7 @@ TAOActionType = Literal[
     "fill",
     "select",
     "press",
+    "scroll",
     "reload",
     "go_back",
     "navigate",
@@ -55,6 +56,7 @@ class TAOAction(BaseModel):
     node_id: str | None = None
     value: str | None = None
     key: str | None = None
+    direction: Literal["down", "up", "top", "bottom"] | None = None
     url: str | None = None
     evidence_node_ids: list[str] = Field(default_factory=list)
     reasoning: str = ""
@@ -88,7 +90,7 @@ class ExecutedTAOStep(BaseModel):
 
     step_index: int = Field(ge=1)
     subgoal_id: str
-    action: Literal["click", "fill", "select", "press", "reload", "go_back", "navigate"]
+    action: Literal["click", "fill", "select", "press", "scroll", "reload", "go_back", "navigate"]
     locator_spec: str | None = None
     element_role: str | None = None
     element_name: str | None = None
@@ -101,6 +103,7 @@ class ExecutedTAOStep(BaseModel):
     secret_env_var: str | None = None
     runtime_var_name: str | None = None
     key: str | None = None
+    direction: str | None = None
     url: str | None = None
     before_url: str = ""
     after_url: str = ""
@@ -193,13 +196,15 @@ class LLMTAODecider:
             + "\nCURRENT X-RAY OBSERVATION:\n"
             + ctx.formatted_observation
             + "\n\nRULES:\n"
-            "- Inspect `{required=true}` inputs carefully: if a required textbox has NO `current_value`, it is currently EMPTY and MUST be filled before clicking submit.\n"
+            "- Inspect `value=\"\"` on editable inputs carefully: if an input has `value=\"\"`, it is currently EMPTY and must be filled before submitting.\n"
+            "- Elements tagged `{offscreen=\"below\"}` or `{offscreen=\"above\"}` can be clicked/filled directly (auto-scrolled), or you may scroll using `{\"action\":\"scroll\",\"direction\":\"down|up|top|bottom\"}`.\n"
             "- Use exact template tokens like ${ENV:TEST_PASSWORD}, ${ENV:TEST_INVALID_PASSWORD}, or {{unique_slug}} from INPUTS when filling secrets or unique names.\n"
             "- Respond with ONLY a valid JSON object matching one of:\n"
             '{"action":"click","node_id":"x1"}\n'
             '{"action":"fill","node_id":"x2","value":"..."}\n'
             '{"action":"select","node_id":"x3","value":"..."}\n'
             '{"action":"press","key":"Enter"}\n'
+            '{"action":"scroll","direction":"down"}\n'
             '{"action":"reload"}\n'
             '{"action":"go_back"}\n'
             '{"action":"navigate","url":"/path"}\n'
@@ -508,13 +513,16 @@ def _summarize_visible_elements(snapshot: XRaySnapshot, secret_literals: list[st
     for el in snapshot.elements[:limit]:
         st_parts = []
         for k, v in el.states.items():
+            display_k = "value" if k == "current_value" else k
             if k == "current_value" and isinstance(v, str):
                 rv = _redact_text(v, secret_literals) or ""
-                st_parts.append(f'{k}="{rv}"')
+                st_parts.append(f'{display_k}="{rv}"')
             elif isinstance(v, bool):
-                st_parts.append(f"{k}={str(v).lower()}")
+                st_parts.append(f"{display_k}={str(v).lower()}")
             else:
-                st_parts.append(f'{k}="{v}"')
+                st_parts.append(f'{display_k}="{v}"')
+        if el.offscreen:
+            st_parts.append(f'offscreen="{el.offscreen}"')
         st_str = (" {" + ", ".join(st_parts) + "}") if st_parts else ""
         sample.append(f'{el.node_id} [{el.role}] "{el.name}"{st_str}')
     return sample
@@ -547,6 +555,7 @@ def _sanitize_raw_action(
         "node_id": decision.node_id,
         "value": safe_val,
         "key": decision.key,
+        "direction": decision.direction,
         "url": decision.url,
         "evidence_node_ids": list(decision.evidence_node_ids),
         "reasoning": _redact_text(decision.reasoning, secret_literals) or "",
@@ -689,6 +698,7 @@ class TAORunner:
                 subgoal_added_keys: set[str] = set()
                 zero_delta_counts: dict[tuple[str, str], int] = {}
                 blocked_zero_delta_sigs: set[tuple[str, str]] = set()
+                recent_step_sigs: list[tuple[str, str, str]] = []
                 last_diff: XRayDiff | None = None
                 last_telemetry: StepTelemetry | None = None
                 recoverable_feedback = ""
@@ -1068,7 +1078,7 @@ class TAORunner:
                             )
                             await loc.select_option(live_val)
                     else:
-                        action_sig = f"{decision.action}:{decision.key or decision.url or ''}"
+                        action_sig = f"{decision.action}:{decision.key or decision.direction or decision.url or ''}"
                         if (before.url, action_sig) in blocked_zero_delta_sigs:
                             loop_msg = f"Loop breaker stalled {sg.id}: repeated zero-delta action '{action_sig}'"
                             _append_turn(
@@ -1106,6 +1116,18 @@ class TAORunner:
                             )
                         if decision.action == "press":
                             await page.keyboard.press(decision.key or "Enter")
+                        elif decision.action == "scroll":
+                            sc_dir = (decision.direction or "down").lower()
+                            if sc_dir == "up":
+                                await page.evaluate("() => window.scrollBy(0, -Math.round(window.innerHeight * 0.75))")
+                            elif sc_dir == "top":
+                                await page.evaluate("() => window.scrollTo(0, 0)")
+                            elif sc_dir == "bottom":
+                                await page.evaluate(
+                                    "() => window.scrollTo(0, document.body.scrollHeight || document.documentElement.scrollHeight)"
+                                )
+                            else:
+                                await page.evaluate("() => window.scrollBy(0, Math.round(window.innerHeight * 0.75))")
                         elif decision.action == "reload":
                             await page.reload(wait_until="domcontentloaded")
                         elif decision.action == "go_back":
@@ -1152,11 +1174,30 @@ class TAORunner:
                     executed_count += 1
                     global_step_idx += 1
 
-                    # Deterministic loop-breaker accounting
+                    # Deterministic loop-breaker accounting (1-step repeats + 2-step A->B->A->B cycles)
                     turn_outcome: TAOTurnOutcome = "ok"
                     turn_err: str | None = None
                     sig_key = (before.url, action_sig)
-                    if not diff.has_meaningful_delta:
+                    recent_step_sigs.append((before.url, action_sig, after.url))
+                    is_two_step_cycle = (
+                        len(recent_step_sigs) >= 4
+                        and recent_step_sigs[-4:-2] == recent_step_sigs[-2:]
+                        and recent_step_sigs[-1][2] == recent_step_sigs[-4][0]
+                    )
+                    if is_two_step_cycle:
+                        loop_breaker_triggered = True
+                        blocked_zero_delta_sigs.add((recent_step_sigs[-2][0], recent_step_sigs[-2][1]))
+                        blocked_zero_delta_sigs.add((recent_step_sigs[-1][0], recent_step_sigs[-1][1]))
+                        msg = (
+                            f"Loop breaker: detected repeating 2-step cycle "
+                            f"[{recent_step_sigs[-2][1]} -> {recent_step_sigs[-1][1]}] returning to the same URL; "
+                            "repeating this cycle is now blocked."
+                        )
+                        recoverable_errors.append(msg)
+                        recoverable_feedback = msg
+                        turn_outcome = "loop_broken"
+                        turn_err = msg
+                    elif not diff.has_meaningful_delta:
                         zero_delta_counts[sig_key] = zero_delta_counts.get(sig_key, 0) + 1
                         if zero_delta_counts[sig_key] >= 2:
                             loop_breaker_triggered = True
@@ -1169,24 +1210,37 @@ class TAORunner:
                             recoverable_feedback = msg
                             turn_outcome = "loop_broken"
                             turn_err = msg
-                        elif decision.action == "click":
-                            empty_req = [
-                                f"{el.node_id} ({el.name or el.role})"
-                                for el in after.elements
-                                if el.states.get("required")
-                                and el.states.get("editable")
-                                and not str(el.states.get("current_value") or "").strip()
-                            ]
-                            if empty_req:
-                                msg = (
-                                    "Click produced no page/network change while required input(s) are empty: "
-                                    f"{empty_req}. Fill all empty required fields before submitting."
-                                )
-                                recoverable_errors.append(msg)
-                                recoverable_feedback = msg
-                                turn_err = msg
                     else:
                         zero_delta_counts.pop(sig_key, None)
+
+                    # Universal same-form empty-input hint when submit click/Enter stays on the exact same URL
+                    # (skip when subgoal expects an error banner on the same page and a real delta occurred).
+                    expects_error_here = any(pc.kind == "error_displayed" for pc in sg.postconditions)
+                    same_path_after_submit = (
+                        (decision.action == "click" or (decision.action == "press" and (decision.key or "").lower() == "enter"))
+                        and urlsplit(after.url).path == urlsplit(before.url).path
+                        and (not expects_error_here or not diff.has_meaningful_delta)
+                    )
+                    if same_path_after_submit and turn_outcome != "loop_broken":
+                        empty_editable = [
+                            f'{el.node_id} "{el.name or el.role}"'
+                            for el in after.elements
+                            if el.states.get("editable")
+                            and el.role in ("textbox", "searchbox", "spinbutton")
+                            and str(el.states.get("current_value") or "") == ""
+                        ]
+                        if empty_editable:
+                            hint_msg = (
+                                "Note: form submission remained on the same page while editable input(s) "
+                                f"[{', '.join(empty_editable)}] are currently empty (value=\"\")."
+                            )
+                            if not recoverable_feedback:
+                                recoverable_feedback = hint_msg
+                            else:
+                                recoverable_feedback = f"{recoverable_feedback} {hint_msg}"
+                            if not diff.has_meaningful_delta:
+                                recoverable_errors.append(hint_msg)
+                                turn_err = hint_msg
 
                     _append_turn(
                         sg_obj=sg,
@@ -1219,6 +1273,7 @@ class TAORunner:
                             secret_env_var=secret_env_var,
                             runtime_var_name=runtime_var_name,
                             key=decision.key if decision.action == "press" else None,
+                            direction=decision.direction if decision.action == "scroll" else None,
                             url=decision.url if decision.action == "navigate" else None,
                             before_url=before.url,
                             after_url=after.url,
