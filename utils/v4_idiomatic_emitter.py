@@ -21,8 +21,12 @@ from schemas.execution_plan import Postcondition
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_ROLE_FILTER_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]$')
 _BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_FILTER_ROLE_NAME_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_FILTER_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)$')
+_FILTER_TEXT_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>text="(.*)"$')
 _QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text)="(.*)"$')
 
 
@@ -41,6 +45,27 @@ def _ts_locator_expr(locator_spec: str) -> str:
     """Convert a live-verified `locator_spec` into a clean native Playwright TypeScript expression."""
     spec = (locator_spec or "").strip()
 
+    m_frn = _FILTER_ROLE_NAME_SPEC_RE.match(spec)
+    if m_frn:
+        c_role, c_text, role, name = m_frn.group(1), m_frn.group(2), m_frn.group(3), m_frn.group(4)
+        return (
+            f"page.getByRole({_ts_str(c_role)}).filter({{ hasText: {_ts_str(c_text)} }})"
+            f".getByRole({_ts_str(role)}, {{ name: {_ts_str(name)}, exact: true }})"
+        )
+
+    m_fbr = _FILTER_BARE_ROLE_SPEC_RE.match(spec)
+    if m_fbr:
+        c_role, c_text, role = m_fbr.group(1), m_fbr.group(2), m_fbr.group(3)
+        return f"page.getByRole({_ts_str(c_role)}).filter({{ hasText: {_ts_str(c_text)} }}).getByRole({_ts_str(role)})"
+
+    m_ft = _FILTER_TEXT_SPEC_RE.match(spec)
+    if m_ft:
+        c_role, c_text, txt = m_ft.group(1), m_ft.group(2), m_ft.group(3)
+        return (
+            f"page.getByRole({_ts_str(c_role)}).filter({{ hasText: {_ts_str(c_text)} }})"
+            f".getByText({_ts_str(txt)}, {{ exact: true }})"
+        )
+
     m_z = _ZONE_ROLE_SPEC_RE.match(spec)
     if m_z:
         z_role, role, name = m_z.group(1), m_z.group(2), m_z.group(3)
@@ -50,6 +75,11 @@ def _ts_locator_expr(locator_spec: str) -> str:
     if m_r:
         role, name = m_r.group(1), m_r.group(2)
         return f"page.getByRole({_ts_str(role)}, {{ name: {_ts_str(name)}, exact: true }})"
+
+    m_rf = _ROLE_FILTER_SPEC_RE.match(spec)
+    if m_rf:
+        role, txt = m_rf.group(1), m_rf.group(2)
+        return f"page.getByRole({_ts_str(role)}).filter({{ hasText: {_ts_str(txt)} }})"
 
     m_br = _BARE_ROLE_SPEC_RE.match(spec)
     if m_br:
@@ -180,9 +210,15 @@ def _build_dom_assertion_spec(
             loc_expr = f"page.getByRole({_ts_str(role_for_dyn)}, {{ name: /^{rx_prefix}/i }})"
         else:
             loc_expr = _ts_locator_expr(loc_spec)
+        if ev.get("assertion_kind") == "value":
+            return ("toHaveValue", loc_expr, var_nm), f"await expect({loc_expr}).toHaveValue({var_nm});"
         return ("toContainText", loc_expr, var_nm), f"await expect({loc_expr}).toContainText({var_nm});"
 
     loc_expr = _ts_locator_expr(loc_spec)
+    if ev.get("assertion_kind") == "value":
+        obs_val = str(ev.get("observed_value") or ev.get("observed_text") or "").strip()
+        return ("toHaveValue", loc_expr, obs_val), f"await expect({loc_expr}).toHaveValue({_ts_str(obs_val)});"
+
     states = ev.get("states") or {}
     if pc.kind == "element_state" and isinstance(states.get("checked"), bool):
         matcher = "toBeChecked" if states["checked"] else "not.toBeChecked"

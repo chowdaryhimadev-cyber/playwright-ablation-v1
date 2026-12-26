@@ -56,6 +56,8 @@ class XRayElement:
     tooltip_attr: str = ""
     tooltip_val: str = ""
     offscreen: Literal["above", "below"] | None = None
+    container_role: str = ""
+    container_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -179,7 +181,15 @@ _XRAY_CAPTURE_JS = r"""
     return (raw || '').replace(/\s+/g, ' ').trim();
   }
 
+  function isNativeCheckable(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.tagName.toLowerCase() !== 'input') return false;
+    const t = (el.getAttribute('type') || '').toLowerCase();
+    return t === 'checkbox' || t === 'radio';
+  }
+
   function isHiddenInAncestry(el) {
+    const checkable = isNativeCheckable(el);
     let cur = el;
     while (cur && cur.nodeType === 1) {
       const tag = cur.tagName.toLowerCase();
@@ -195,7 +205,7 @@ _XRAY_CAPTURE_JS = r"""
       if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') {
         return true;
       }
-      if (parseFloat(st.opacity) === 0) return true;
+      if (parseFloat(st.opacity) === 0 && !(cur === el && checkable)) return true;
       cur = cur.parentElement;
     }
     return false;
@@ -207,6 +217,12 @@ _XRAY_CAPTURE_JS = r"""
     if (hit !== document.body && hit !== document.documentElement && hit.contains(el)) {
       const elStyle = window.getComputedStyle(el);
       if (elStyle.pointerEvents !== 'none') return true;
+    }
+    // Custom-styled opacity:0 checkbox/radio covered by its associated label or sibling visual wrapper
+    if (isNativeCheckable(el) && !(hasOpenModal && !el.closest(MODAL_SELECTOR))) {
+      const hitTag = hit.tagName ? hit.tagName.toLowerCase() : '';
+      if (hitTag === 'label' && el.id && hit.getAttribute('for') === el.id) return true;
+      if (el.parentElement && (hit === el.parentElement || el.parentElement.contains(hit))) return true;
     }
     return false;
   }
@@ -605,17 +621,61 @@ _XRAY_CAPTURE_JS = r"""
     return '';
   }
 
+  function extractContainerScope(el) {
+    const scopeEl = el.closest(
+      'li, [role="listitem"], tr, [role="row"], article, [role="article"], section[aria-label], [role="region"], dialog[open], [role="dialog"]'
+    );
+    if (!scopeEl || scopeEl === el) return { containerRole: '', containerText: '' };
+    const tag = scopeEl.tagName.toLowerCase();
+    const explicit = cleanText(scopeEl.getAttribute('role')).split(/\s+/)[0].toLowerCase();
+    let containerRole = '';
+    if (tag === 'li' || explicit === 'listitem') containerRole = 'listitem';
+    else if (tag === 'tr' || explicit === 'row') containerRole = 'row';
+    else if (tag === 'article' || explicit === 'article') containerRole = 'article';
+    else if (tag === 'dialog' || explicit === 'dialog') containerRole = 'dialog';
+    else if (tag === 'section' || explicit === 'region') containerRole = 'region';
+    if (!containerRole) return { containerRole: '', containerText: '' };
+
+    let containerText = '';
+    if (containerRole === 'row') {
+      const cells = Array.from(scopeEl.querySelectorAll('td, th, [role="cell"], [role="gridcell"]'));
+      for (const c of cells) {
+        const ct = visibleTextExcludingSvg(c);
+        if (ct && ct.length >= 2 && !/^\$?\d+(?:[.,]\d+)?$/.test(ct)) {
+          containerText = ct.slice(0, 80);
+          break;
+        }
+      }
+    } else if (containerRole === 'article' || containerRole === 'region' || containerRole === 'dialog') {
+      const heading = scopeEl.querySelector('h1, h2, h3, h4, h5, h6, [role="heading"]');
+      if (heading) {
+        containerText = visibleTextExcludingSvg(heading).slice(0, 80);
+      }
+    }
+    if (!containerText) {
+      containerText = visibleTextExcludingSvg(scopeEl).slice(0, 80);
+    }
+    return { containerRole, containerText };
+  }
+
   function buildLocatorHintAndBaseKey(el, role, name, source, zone, cssFallback, tooltipAttr, tooltipVal) {
-    const testAttrs = ['data-testid', 'data-test', 'data-cy', 'data-qa'];
-    for (const ta of testAttrs) {
+    const testIdVal = cleanText(el.getAttribute('data-testid'));
+    if (testIdVal) {
+      return {
+        locatorHint: `testid=${JSON.stringify(testIdVal)}`,
+        baseKey: `${zone}|testid:${testIdVal}`,
+        testId: testIdVal,
+        testIdAttr: 'data-testid',
+      };
+    }
+    let secondaryTestId = '';
+    let secondaryTestAttr = '';
+    for (const ta of ['data-test', 'data-cy', 'data-qa']) {
       const tv = cleanText(el.getAttribute(ta));
       if (tv) {
-        return {
-          locatorHint: `testid=${JSON.stringify(tv)}`,
-          baseKey: `${zone}|testid:${tv}`,
-          testId: tv,
-          testIdAttr: ta,
-        };
+        secondaryTestId = tv;
+        secondaryTestAttr = ta;
+        break;
       }
     }
     const elId = cleanText(el.getAttribute('id'));
@@ -624,24 +684,24 @@ _XRAY_CAPTURE_JS = r"""
       return {
         locatorHint: `label=${JSON.stringify(name)}`,
         baseKey: `${zone}|label:${role}:${name}`,
-        testId: '',
-        testIdAttr: '',
+        testId: secondaryTestId,
+        testIdAttr: secondaryTestAttr,
       };
     }
     if (source === 'placeholder' && name) {
       return {
         locatorHint: `placeholder=${JSON.stringify(name)}`,
         baseKey: `${zone}|placeholder:${role}:${name}`,
-        testId: '',
-        testIdAttr: '',
+        testId: secondaryTestId,
+        testIdAttr: secondaryTestAttr,
       };
     }
     if (source === 'tooltip' && tooltipAttr === 'title' && tooltipVal) {
       return {
         locatorHint: `title=${JSON.stringify(tooltipVal)}`,
         baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|title:${role}:${tooltipVal}`,
-        testId: '',
-        testIdAttr: '',
+        testId: secondaryTestId,
+        testIdAttr: secondaryTestAttr,
       };
     }
     if (source === 'icon_class' || source === 'tooltip' || source === 'attr') {
@@ -649,39 +709,39 @@ _XRAY_CAPTURE_JS = r"""
       return {
         locatorHint: execHint,
         baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|css:${cssFallback || (role + ':' + name)}`,
-        testId: '',
-        testIdAttr: '',
+        testId: secondaryTestId,
+        testIdAttr: secondaryTestAttr,
       };
     }
     if (role === 'text' && name) {
       return {
         locatorHint: `text=${JSON.stringify(name)}`,
         baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|text:${name}`,
-        testId: '',
-        testIdAttr: '',
+        testId: secondaryTestId,
+        testIdAttr: secondaryTestAttr,
       };
     }
     if (name && (source === 'aria' || source === 'text' || source === 'svg_title')) {
       return {
         locatorHint: `role=${role}[name=${JSON.stringify(name)}]`,
         baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|role:${role}:${name}`,
-        testId: '',
-        testIdAttr: '',
+        testId: secondaryTestId,
+        testIdAttr: secondaryTestAttr,
       };
     }
     if (cssFallback) {
       return {
         locatorHint: `css=${cssFallback}`,
         baseKey: stableId ? `${zone}|id:${stableId}` : `${zone}|css:${cssFallback}`,
-        testId: '',
-        testIdAttr: '',
+        testId: secondaryTestId,
+        testIdAttr: secondaryTestAttr,
       };
     }
     return {
       locatorHint: `role=${role}`,
       baseKey: `${zone}|role:${role}`,
-      testId: '',
-      testIdAttr: '',
+      testId: secondaryTestId,
+      testIdAttr: secondaryTestAttr,
     };
   }
 
@@ -725,6 +785,10 @@ _XRAY_CAPTURE_JS = r"""
     const nameInfo = resolveNameAndSource(el, role);
     const { name, source } = nameInfo;
     const states = extractStates(el, role);
+    const scopeInfo = extractContainerScope(el);
+    if ((role === 'checkbox' || role === 'radio' || role === 'spinbutton') && !name && scopeInfo.containerText) {
+      states.context = scopeInfo.containerText;
+    }
     const bbox = [
       Math.round(rect.left),
       Math.round(rect.top),
@@ -776,6 +840,8 @@ _XRAY_CAPTURE_JS = r"""
       tooltip_attr: nameInfo.tooltipAttr || '',
       tooltip_val: nameInfo.tooltipVal || '',
       offscreen: vis.offscreen,
+      container_role: scopeInfo.containerRole || '',
+      container_text: scopeInfo.containerText || '',
     });
   }
 
@@ -812,6 +878,7 @@ _XRAY_CAPTURE_JS = r"""
     const tag = el.tagName.toLowerCase();
     const explicitRole = cleanText(el.getAttribute('role')).split(/\s+/)[0].toLowerCase();
     const role = (tag === 'th' || explicitRole === 'columnheader') ? 'columnheader' : 'cell';
+    const scopeInfo = extractContainerScope(el);
     const domPath = computeDomPath(el);
     const cssFallback = computeUniqueCssFallback(el, tag, '', false, '', '', domPath);
     const { locatorHint, baseKey, testId, testIdAttr } = buildLocatorHintAndBaseKey(
@@ -853,6 +920,8 @@ _XRAY_CAPTURE_JS = r"""
       tooltip_attr: '',
       tooltip_val: '',
       offscreen: cVis.offscreen,
+      container_role: scopeInfo.containerRole || '',
+      container_text: scopeInfo.containerText || '',
     });
   }
 
@@ -1011,6 +1080,8 @@ async def capture_xray_snapshot(page: Any) -> XRaySnapshot:
             tooltip_attr=str(item.get("tooltip_attr") or ""),
             tooltip_val=str(item.get("tooltip_val") or ""),
             offscreen=item.get("offscreen") or None,
+            container_role=str(item.get("container_role") or ""),
+            container_text=str(item.get("container_text") or ""),
         )
         for item in (raw.get("elements") or [])
     ]
@@ -1032,21 +1103,22 @@ async def capture_xray_snapshot(page: Any) -> XRaySnapshot:
 async def resolve_xray_locator(page: Any, element: XRayElement) -> tuple[Any, str]:
     """Resolve an XRayElement to a live-verified Playwright Locator with count() == 1.
 
-    Non-ARIA fallback labels (e.g. `icon_class`, `data-tooltip`) never fall back to fake
-    `getByRole(role, { name })` calls; they resolve via executable testid/title/CSS locators.
+    Strict Semantic Locator Priority (passes AST Rule 2 without raw CSS / `[data-test]`):
+      1. `data-testid` ONLY -> `getByTestId(...)`
+      2. Semantic ARIA `getByRole(role, { name, exact: true })` (or zone-scoped / bare live-region role)
+      3. `getByLabel(...)` / `getByPlaceholder(...)` / `getByTitle(...)`
+      4. `getByText(..., { exact: true })` for non-interactive content (`text`, `heading`, `cell`, `columnheader`, `alert`, `status`)
+      5. Container-scoped semantic disambiguation (`getByRole(container).filter({ hasText }).getByRole(child)` / `.getByText(...)`)
+      6. Last resort ONLY: `css_fallback` / secondary attribute selector
     """
     candidates: list[tuple[Any, str]] = []
 
-    if element.test_id:
-        if (element.test_id_attr or "data-testid") == "data-testid":
-            candidates.append((page.get_by_test_id(element.test_id), f'testid="{element.test_id}"'))
-        else:
-            sel = f'[{element.test_id_attr}="{element.test_id}"]'
-            candidates.append((page.locator(sel), f"css={sel}"))
+    # Priority 1: data-testid ONLY (never [data-test=...])
+    if element.test_id and (element.test_id_attr or "data-testid") == "data-testid":
+        candidates.append((page.get_by_test_id(element.test_id), f'testid="{element.test_id}"'))
 
-    if element.role == "text" and element.name:
-        candidates.append((page.get_by_text(element.name, exact=True), f'text="{element.name}"'))
-    elif element.name_source in _ARIA_ACCESSIBLE_NAME_SOURCES and element.name:
+    # Priority 2: Semantic ARIA role + accessible name
+    if element.role != "text" and element.name_source in _ARIA_ACCESSIBLE_NAME_SOURCES and element.name:
         if element.name_source == "label":
             candidates.append((page.get_by_label(element.name, exact=True), f'label="{element.name}"'))
         candidates.append(
@@ -1055,8 +1127,12 @@ async def resolve_xray_locator(page: Any, element: XRayElement) -> tuple[Any, st
                 f'role={element.role}[name="{element.name}"]',
             )
         )
-        if element.role in ("cell", "columnheader"):
-            candidates.append((page.get_by_text(element.name, exact=True), f'text="{element.name}"'))
+        candidates.append(
+            (
+                page.get_by_role(element.role).filter(has_text=element.name),
+                f'role={element.role}[filter="{element.name}"]',
+            )
+        )
         zone_role_map = {"modal": "dialog", "header": "banner", "sidebar": "complementary", "footer": "contentinfo"}
         z_role = zone_role_map.get(element.zone)
         if z_role:
@@ -1066,20 +1142,54 @@ async def resolve_xray_locator(page: Any, element: XRayElement) -> tuple[Any, st
                     f'zone={z_role}>>role={element.role}[name="{element.name}"]',
                 )
             )
-    elif element.name_source == "placeholder" and element.name:
-        candidates.append((page.get_by_placeholder(element.name, exact=True), f'placeholder="{element.name}"'))
-    elif element.name_source == "tooltip":
-        if element.tooltip_attr == "title" and element.tooltip_val:
-            candidates.append((page.get_by_title(element.tooltip_val, exact=True), f'title="{element.tooltip_val}"'))
-        elif element.tooltip_attr and element.tooltip_val:
-            sel = f'{element.tag}[{element.tooltip_attr}="{element.tooltip_val}"]'
-            candidates.append((page.locator(sel), f"css={sel}"))
 
-    # Live-region / landmark roles (e.g. alert, status, dialog) have nameFrom=author in HTML-AAM,
-    # so getByRole("alert", { name: "..." }) often matches 0 while bare getByRole("alert") uniquely matches 1.
+    # Bare live-region / landmark roles when uniquely present
     if element.role in ("alert", "status", "dialog", "alertdialog"):
         candidates.append((page.get_by_role(element.role), f"role={element.role}"))
 
+    # Priority 3: getByLabel / getByPlaceholder / getByTitle
+    if element.name_source == "placeholder" and element.name:
+        candidates.append((page.get_by_placeholder(element.name, exact=True), f'placeholder="{element.name}"'))
+    elif element.name_source == "tooltip" and element.tooltip_attr == "title" and element.tooltip_val:
+        candidates.append((page.get_by_title(element.tooltip_val, exact=True), f'title="{element.tooltip_val}"'))
+
+    # Priority 4: getByText for non-interactive content nodes
+    if element.role in ("text", "heading", "cell", "columnheader", "alert", "status") and element.name:
+        candidates.append((page.get_by_text(element.name, exact=True), f'text="{element.name}"'))
+
+    # Priority 5: Scoped semantic container disambiguation (ZERO raw CSS!)
+    if element.container_role and element.container_text:
+        c_role = element.container_role
+        c_text = element.container_text
+        if element.role != "text" and element.name and element.name_source in _ARIA_ACCESSIBLE_NAME_SOURCES:
+            candidates.append(
+                (
+                    page.get_by_role(c_role).filter(has_text=c_text).get_by_role(element.role, name=element.name, exact=True),
+                    f'role={c_role}[filter="{c_text}"]>>role={element.role}[name="{element.name}"]',
+                )
+            )
+        if element.role != "text":
+            candidates.append(
+                (
+                    page.get_by_role(c_role).filter(has_text=c_text).get_by_role(element.role),
+                    f'role={c_role}[filter="{c_text}"]>>role={element.role}',
+                )
+            )
+        if element.name:
+            candidates.append(
+                (
+                    page.get_by_role(c_role).filter(has_text=c_text).get_by_text(element.name, exact=True),
+                    f'role={c_role}[filter="{c_text}"]>>text="{element.name}"',
+                )
+            )
+
+    # Priority 6: Last-resort CSS fallback (only if ALL semantic locators Priorities 1-5 failed)
+    if element.name_source == "tooltip" and element.tooltip_attr and element.tooltip_val and element.tooltip_attr != "title":
+        sel = f'{element.tag}[{element.tooltip_attr}="{element.tooltip_val}"]'
+        candidates.append((page.locator(sel), f"css={sel}"))
+    if element.test_id and element.test_id_attr and element.test_id_attr != "data-testid":
+        sel = f'[{element.test_id_attr}="{element.test_id}"]'
+        candidates.append((page.locator(sel), f"css={sel}"))
     if element.css_fallback:
         candidates.append((page.locator(element.css_fallback), f"css={element.css_fallback}"))
 

@@ -509,7 +509,7 @@ async def test_v4_xray_captures_non_heading_titles_and_flash_banners_with_semant
         assert title_el.role == "text"
         assert not title_el.states.get("editable")
         _, title_spec = await resolve_xray_locator(page, title_el)
-        assert title_spec == 'css=[data-test="page-title"]'
+        assert title_spec == 'text="Order Information"'
 
         assert "Invalid password provided" in by_name
         flash_el = by_name["Invalid password provided"]
@@ -1061,6 +1061,167 @@ async def test_v4_playwright_action_timeout_is_contained_as_recoverable_error(tm
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_v4_semantic_locator_beats_data_test_and_passes_gate_rule2():
+    import shutil
+    import subprocess
+    import uuid
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot, resolve_xray_locator
+    from utils.v4_idiomatic_emitter import _ts_locator_expr
+
+    html = """<!DOCTYPE html>
+    <html><head><title>Catalog Item</title></head>
+    <body style="padding:24px;">
+      <main>
+        <a href="#item1" data-test="item-01ABC">Precision Wrench</a>
+        <button type="button" data-test="add-item">Add to basket</button>
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        snap = await capture_xray_snapshot(page)
+        by_name = {el.name: el for el in snap.elements}
+
+        link_loc, link_spec = await resolve_xray_locator(page, by_name["Precision Wrench"])
+        btn_loc, btn_spec = await resolve_xray_locator(page, by_name["Add to basket"])
+
+        assert await link_loc.count() == 1
+        assert await btn_loc.count() == 1
+        assert link_spec == 'role=link[name="Precision Wrench"]'
+        assert btn_spec == 'role=button[name="Add to basket"]'
+        assert "data-test" not in link_spec
+        assert "data-test" not in btn_spec
+
+        ts_link = _ts_locator_expr(link_spec)
+        ts_btn = _ts_locator_expr(btn_spec)
+        assert ts_link == 'page.getByRole("link", { name: "Precision Wrench", exact: true })'
+        assert ts_btn == 'page.getByRole("button", { name: "Add to basket", exact: true })'
+
+    # Verify the emitted spec passes frozen standalone playwright-ablation-gate AST Rule 2 with 0 violations
+    gate_cli = Path(r"D:\Downloads\playwright-ablation-gate\dist\cli.js")
+    if gate_cli.is_file():
+        tmp_dir = REPO_ROOT / "qa-artifacts" / f"_pytest_gate_rule2_{uuid.uuid4().hex[:8]}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            spec_file = tmp_dir / "semantic_only.spec.ts"
+            spec_file.write_text(
+                "import { test, expect } from '@playwright/test';\n"
+                "test('semantic locators', async ({ page }) => {\n"
+                "  await page.goto('/');\n"
+                f"  await {ts_link}.click();\n"
+                f"  await {ts_btn}.click();\n"
+                f"  await expect({ts_btn}).toBeVisible();\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["node", str(gate_cli), str(spec_file), "--ast-only", "--json"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert proc.returncode == 0, f"Gate AST failed:\n{proc.stdout}\n{proc.stderr}"
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_v4_opacity_zero_checkboxes_captured_with_row_scoped_locator():
+    from agents.explorer_v2.xray_observer import (
+        capture_xray_snapshot,
+        compute_xray_diff,
+        resolve_xray_locator,
+    )
+    from utils.v4_idiomatic_emitter import _ts_locator_expr
+
+    html = """<!DOCTYPE html>
+    <html><head><title>Custom Checkboxes</title>
+    <style>
+      li { position: relative; list-style: none; height: 44px; padding-left: 48px; }
+      input.custom-toggle { opacity: 0; position: absolute; left: 0; top: 0; width: 40px; height: 40px; margin: 0; }
+    </style>
+    </head>
+    <body style="padding:24px;">
+      <main>
+        <ul>
+          <li><input type="checkbox" class="custom-toggle" /><label>Alpha</label></li>
+          <li><input type="checkbox" class="custom-toggle" /><label>Beta</label></li>
+        </ul>
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        before = await capture_xray_snapshot(page)
+        checkboxes = [el for el in before.elements if el.role == "checkbox"]
+        assert len(checkboxes) == 2
+        alpha_cb = next(el for el in checkboxes if el.states.get("context") == "Alpha")
+        assert alpha_cb.states.get("checked") is False
+
+        loc, spec = await resolve_xray_locator(page, alpha_cb)
+        assert await loc.count() == 1
+        assert spec == 'role=listitem[filter="Alpha"]>>role=checkbox'
+        assert _ts_locator_expr(spec) == 'page.getByRole("listitem").filter({ hasText: "Alpha" }).getByRole("checkbox")'
+
+        await loc.click()
+        after = await capture_xray_snapshot(page)
+        diff = compute_xray_diff(before, after)
+        assert diff.has_meaningful_delta is True
+        alpha_after = next(el for el in after.elements if el.role == "checkbox" and el.states.get("context") == "Alpha")
+        assert alpha_after.states.get("checked") is True
+
+
+@pytest.mark.asyncio
+async def test_v4_spinbutton_quantity_binds_to_have_value_not_price_cell():
+    from agents.explorer_v2.tao_runner import _bind_postcondition_evidence
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot
+    from schemas.execution_plan import Postcondition
+    from utils.v4_idiomatic_emitter import _build_dom_assertion_spec
+
+    html = """<!DOCTYPE html>
+    <html><head><title>Cart Table</title></head>
+    <body style="padding:24px;">
+      <main>
+        <table>
+          <tbody>
+            <tr>
+              <td>Widget</td>
+              <td><input type="number" min="1" value="1" /></td>
+              <td>$14.15</td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        snap = await capture_xray_snapshot(page)
+
+        pc_qty = Postcondition(
+            id="PC-QTY",
+            kind="text_visible",
+            description="The quantity for the product is shown as 1",
+            expected_signals=["1"],
+            required=True,
+            immutable=True,
+        )
+        ev = await _bind_postcondition_evidence(page, pc_qty, snap, [], [], {})
+        assert ev is not None
+        assert ev["role"] == "spinbutton"
+        assert ev.get("assertion_kind") == "value"
+        assert ev.get("observed_value") == "1"
+        assert "$14.15" not in str(ev.get("observed_text") or "")
+
+        pc_qty.verified_evidence = ev
+        _, stmt = _build_dom_assertion_spec(pc_qty, {})
+        assert '.toHaveValue("1")' in stmt
+        assert "$14.15" not in stmt
+
 
 
 

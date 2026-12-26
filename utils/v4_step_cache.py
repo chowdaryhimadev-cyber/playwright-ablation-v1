@@ -30,8 +30,12 @@ from agents.explorer_v2.xray_observer import (
 from schemas.execution_plan import SubGoal, TestContract
 
 _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_ROLE_FILTER_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]$')
 _BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_FILTER_ROLE_NAME_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_FILTER_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)$')
+_FILTER_TEXT_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>text="(.*)"$')
 _QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text)="(.*)"$')
 
 
@@ -142,12 +146,28 @@ def load_step_cache(cache_path: Path | str) -> ContractStepCache | None:
 
 def _locator_from_cached_spec(page: Any, locator_spec: str) -> Any:
     spec = (locator_spec or "").strip()
+    m_frn = _FILTER_ROLE_NAME_SPEC_RE.match(spec)
+    if m_frn:
+        return (
+            page.get_by_role(m_frn.group(1))
+            .filter(has_text=m_frn.group(2))
+            .get_by_role(m_frn.group(3), name=m_frn.group(4), exact=True)
+        )
+    m_fbr = _FILTER_BARE_ROLE_SPEC_RE.match(spec)
+    if m_fbr:
+        return page.get_by_role(m_fbr.group(1)).filter(has_text=m_fbr.group(2)).get_by_role(m_fbr.group(3))
+    m_ft = _FILTER_TEXT_SPEC_RE.match(spec)
+    if m_ft:
+        return page.get_by_role(m_ft.group(1)).filter(has_text=m_ft.group(2)).get_by_text(m_ft.group(3), exact=True)
     m_z = _ZONE_ROLE_SPEC_RE.match(spec)
     if m_z:
         return page.get_by_role(m_z.group(1)).get_by_role(m_z.group(2), name=m_z.group(3), exact=True)
     m_r = _ROLE_SPEC_RE.match(spec)
     if m_r:
         return page.get_by_role(m_r.group(1), name=m_r.group(2), exact=True)
+    m_rf = _ROLE_FILTER_SPEC_RE.match(spec)
+    if m_rf:
+        return page.get_by_role(m_rf.group(1)).filter(has_text=m_rf.group(2))
     m_br = _BARE_ROLE_SPEC_RE.match(spec)
     if m_br:
         return page.get_by_role(m_br.group(1))

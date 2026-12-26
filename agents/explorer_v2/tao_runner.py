@@ -347,6 +347,16 @@ def _resolve_input_value(
     return raw_value, raw_value, None, None
 
 
+def _signal_matches_text(text: str, signal: str) -> bool:
+    sig = (signal or "").strip()
+    if not text or not sig:
+        return False
+    # Short/numeric signals (e.g. "1", "2") must match as standalone tokens, never inside "$14.15".
+    if re.fullmatch(r"\d+(?:\.\d+)?", sig) or len(sig) <= 2:
+        return bool(re.search(rf"(?<![a-z0-9.$]){re.escape(sig)}(?![a-z0-9.])", text, re.I))
+    return sig.lower() in text.lower()
+
+
 def _match_signal_score(text: str, signals: list[str], runtime_vars: dict[str, dict[str, Any]]) -> int:
     if not text:
         return 0
@@ -356,8 +366,10 @@ def _match_signal_score(text: str, signals: list[str], runtime_vars: dict[str, d
         expanded = sig
         if _UNIQUE_SLUG_TOKEN in expanded and "unique_slug" in runtime_vars:
             expanded = expanded.replace(_UNIQUE_SLUG_TOKEN, str(runtime_vars["unique_slug"]["run_slug"]))
-        if expanded.lower() in low:
+        if _signal_matches_text(text, expanded):
             score += 3
+            if text.strip().lower() == expanded.strip().lower():
+                score += 2
         else:
             tokens = [t for t in re.split(r"[^a-z0-9]+", expanded.lower()) if len(t) >= 4]
             if tokens and any(t in low for t in tokens):
@@ -488,21 +500,45 @@ async def _bind_postcondition_evidence(
 
     best_el: XRayElement | None = None
     best_score = -1
+    best_is_value_match = False
+    value_signals = list(pc.expected_signals or [])
+    if not value_signals and pc.description:
+        # Extract standalone numeric value hints from description if expected_signals is empty
+        num_hits = re.findall(r"\b(\d+(?:\.\d+)?)\b", pc.description)
+        value_signals.extend(num_hits)
+
     for idx, el in enumerate(candidate_pool):
-        if not (el.name or "").strip():
+        curr_val = str(el.states.get("current_value") or "").strip()
+        is_value_input = (
+            el.role in ("spinbutton", "textbox", "combobox")
+            and bool(curr_val)
+            and curr_val != "[REDACTED]"
+        )
+        is_checkable = el.role in ("checkbox", "radio", "switch") and isinstance(el.states.get("checked"), bool)
+        if not (el.name or "").strip() and not is_value_input and not is_checkable:
             continue
         is_cited = el.node_id in cited_ids
         is_diff_added = el.stable_key in added_keys
         is_content = el.role in _CONTENT_EVIDENCE_ROLES
 
+        name_sig_score = _match_signal_score(el.name, pc.expected_signals, runtime_vars)
+        val_sig_score = (
+            _match_signal_score(curr_val, value_signals, runtime_vars)
+            if (is_value_input and pc.kind in ("element_state", "text_visible", "entity_persisted"))
+            else 0
+        )
+        matched_via_value = is_value_input and val_sig_score > 0 and val_sig_score >= name_sig_score
+        sig_score = val_sig_score if matched_via_value else name_sig_score
+
         # Reject bare non-content action controls (e.g. generic buttons/links) for error/text assertions
-        # unless their label explicitly matches expected_signals.
-        sig_score = _match_signal_score(el.name, pc.expected_signals, runtime_vars)
+        # unless their label or input value explicitly matches expected_signals.
         if pc.kind in ("error_displayed", "text_visible") and not is_content and sig_score == 0:
             continue
 
         score = sig_score
-        if pc.kind == "error_displayed" and el.role in ("alert", "status"):
+        if matched_via_value:
+            score += 3
+        elif pc.kind == "error_displayed" and el.role in ("alert", "status"):
             score += 4
         elif is_content:
             score += 2
@@ -512,14 +548,23 @@ async def _bind_postcondition_evidence(
             score += 1
 
         if pc.expected_signals and sig_score == 0:
+            # If expected_signals asks for a concrete standalone numeric value, never fall back to an
+            # unrelated cell/text node that doesn't match that numeric signal.
+            has_numeric_signal = any(re.fullmatch(r"\d+(?:\.\d+)?", s.strip()) for s in pc.expected_signals if s)
+            if has_numeric_signal:
+                continue
             # Allow semantic content fallback when signals are unseen/non-matching ONLY on cited or newly
             # appeared content nodes (alert/status/heading/text), never on unrelated bare buttons.
-            if not (is_content and (is_cited or is_diff_added or (pc.kind == "error_displayed" and el.role == "alert"))):
+            if not (
+                (is_content and (is_cited or is_diff_added or (pc.kind == "error_displayed" and el.role == "alert")))
+                or (pc.kind == "element_state" and is_checkable and is_cited)
+            ):
                 continue
 
         if score > best_score:
             best_score = score
             best_el = el
+            best_is_value_match = matched_via_value
 
     if best_el is None:
         return None
@@ -529,13 +574,14 @@ async def _bind_postcondition_evidence(
     except Exception:
         return None
 
+    obs_str = str(best_el.states.get("current_value") or "").strip() if best_is_value_match else best_el.name
     matched_rv_name: str | None = None
     if "unique_slug" in runtime_vars:
         obs_slug_val = str(runtime_vars["unique_slug"].get("observed_value") or "")
-        if obs_slug_val and obs_slug_val.lower() in best_el.name.lower():
+        if obs_slug_val and obs_slug_val.lower() in obs_str.lower():
             matched_rv_name = str(runtime_vars["unique_slug"]["var_name"])
 
-    return {
+    ev_out: dict[str, Any] = {
         "kind": pc.kind,
         "node_id": best_el.node_id,
         "locator_spec": loc_spec,
@@ -543,7 +589,7 @@ async def _bind_postcondition_evidence(
         "name": best_el.name,
         "zone": best_el.zone,
         "name_source": best_el.name_source,
-        "observed_text": best_el.name,
+        "observed_text": obs_str,
         "states": dict(best_el.states),
         "url": snapshot.url,
         "test_id": best_el.test_id,
@@ -552,6 +598,10 @@ async def _bind_postcondition_evidence(
         "uses_runtime_var": bool(matched_rv_name),
         "runtime_var_name": matched_rv_name,
     }
+    if best_is_value_match:
+        ev_out["assertion_kind"] = "value"
+        ev_out["observed_value"] = obs_str
+    return ev_out
 
 
 async def _invoke_decider(decider: TAODecider, ctx: TAODeciderContext) -> TAOAction:

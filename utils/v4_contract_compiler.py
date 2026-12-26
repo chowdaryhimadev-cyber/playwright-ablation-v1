@@ -40,8 +40,12 @@ from schemas.test_plan_ir import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_ROLE_FILTER_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]$')
 _BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_FILTER_ROLE_NAME_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_FILTER_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)$')
+_FILTER_TEXT_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>text="(.*)"$')
 _QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text)="(.*)"$')
 
 
@@ -98,6 +102,45 @@ def _locator_ir_from_spec(
 ) -> LocatorChainIR:
     spec = (locator_spec or "").strip()
 
+    m_frn = _FILTER_ROLE_NAME_SPEC_RE.match(spec)
+    if m_frn:
+        c_role, c_text, role, name = m_frn.group(1), m_frn.group(2), m_frn.group(3), m_frn.group(4)
+        return LocatorChainIR(
+            property_name=prop_name,
+            container=ContainerScopeIR(role=c_role, match_mode=MatchMode.NONE, has_text=c_text),
+            role=role,
+            observed_role=observed_role or role,
+            match_mode=MatchMode.EXACT,
+            value=name,
+            exact=True,
+            locator_source="live_captured",
+        )
+
+    m_fbr = _FILTER_BARE_ROLE_SPEC_RE.match(spec)
+    if m_fbr:
+        c_role, c_text, role = m_fbr.group(1), m_fbr.group(2), m_fbr.group(3)
+        return LocatorChainIR(
+            property_name=prop_name,
+            container=ContainerScopeIR(role=c_role, match_mode=MatchMode.NONE, has_text=c_text),
+            role=role,
+            observed_role=observed_role or role,
+            match_mode=MatchMode.NONE,
+            locator_source="live_captured",
+        )
+
+    m_ft = _FILTER_TEXT_SPEC_RE.match(spec)
+    if m_ft:
+        c_role, c_text, txt = m_ft.group(1), m_ft.group(2), m_ft.group(3)
+        return LocatorChainIR(
+            property_name=prop_name,
+            container=ContainerScopeIR(role=c_role, match_mode=MatchMode.NONE, has_text=c_text),
+            observed_role=observed_role,
+            match_mode=MatchMode.TEXT_EXACT,
+            value=txt,
+            exact=True,
+            locator_source="live_captured",
+        )
+
     m_z = _ZONE_ROLE_SPEC_RE.match(spec)
     if m_z:
         z_role, role, name = m_z.group(1), m_z.group(2), m_z.group(3)
@@ -122,6 +165,18 @@ def _locator_ir_from_spec(
             match_mode=MatchMode.EXACT,
             value=name,
             exact=True,
+            locator_source="live_captured",
+        )
+
+    m_rf = _ROLE_FILTER_SPEC_RE.match(spec)
+    if m_rf:
+        role, txt = m_rf.group(1), m_rf.group(2)
+        return LocatorChainIR(
+            property_name=prop_name,
+            role=role,
+            observed_role=observed_role or role,
+            match_mode=MatchMode.NONE,
+            has_text=txt,
             locator_source="live_captured",
         )
 
@@ -329,6 +384,24 @@ def _build_assertion_for_postcondition(
         )
         locators.append(loc_ir)
         locator_by_spec[loc_spec] = prop
+
+    if ev.get("assertion_kind") == "value":
+        obs_val = str(ev.get("observed_value") or ev.get("observed_text") or "").strip()
+        return AssertionIR(
+            obligation_id="O1",
+            provenance=ProvenanceTag.EXPLICIT_INTENT,
+            description=desc,
+            kind=AssertionKind.TO_HAVE_VALUE,
+            target_property=prop,
+            expected_value=obs_val,
+            checkpoint=AssertionCheckpoint(
+                target_node_or_container=prop,
+                assertion_type=AssertionKind.TO_HAVE_VALUE,
+                expected_value=obs_val,
+                evidence=loc_spec,
+                **ckpt_base,
+            ),
+        )
 
     states = ev.get("states") or {}
     if pc.kind == "element_state" and isinstance(states.get("checked"), bool):
