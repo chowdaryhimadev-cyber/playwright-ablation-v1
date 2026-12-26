@@ -802,40 +802,78 @@ async def run_v4_pipeline(
     origin_url = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else baseline_contract.start_url
 
     cache_metrics: dict[str, Any] | None = None
-    async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=headless)
-        context = await browser.new_context(viewport={"width": 1280, "height": 720})
-        page = await context.new_page()
-        try:
-            if use_cache:
-                cpath = default_cache_path(baseline_contract.contract_id, cache_dir=cache_dir)
-                cache_res = await replay_cached_contract(
-                    page,
-                    baseline_contract,
-                    cpath,
-                    decider or LLMTAODecider(),
-                    env_values=env_values,
-                )
-                trace = cache_res.trace
-                cache_metrics = {
-                    "cache_hits": cache_res.cache_hits,
-                    "cache_misses": cache_res.cache_misses,
-                    "llm_calls": cache_res.llm_calls,
-                    "healed_steps": cache_res.healed_steps,
-                    "cache_path": cache_res.cache_path,
-                }
-            else:
-                runner = TAORunner(decider=decider, env_values=env_values)
-                trace = await runner.run(page, baseline_contract)
-        finally:
-            await context.close()
-            await browser.close()
+    trace: TAOExecutionTrace | None = None
+    trace_path = run_dir / "v4_trace.json"
+    unexpected_exc: str | None = None
 
+    def _write_flight_recorder() -> None:
+        from agents.explorer_v2.tao_runner import _collect_secret_literals, _redact_text
+
+        secret_lits = _collect_secret_literals(env_values or {})
+        payload = {
+            "run_id": eff_run_id,
+            "contract_id": baseline_contract.contract_id,
+            "start_url": baseline_contract.start_url,
+            "tao_all_passed": trace.all_passed if trace is not None else False,
+            "tao_failure_reason": (
+                trace.failure_reason
+                if trace is not None
+                else (unexpected_exc or "TAO did not produce a trace")
+            ),
+            "steps_executed": len(trace.steps) if trace is not None else 0,
+            "planned_contract": baseline_contract.to_yaml_dict(),
+            "subgoal_outcomes": trace.subgoal_outcomes if trace is not None else [],
+            "turn_records": [r.model_dump(mode="json") for r in trace.turn_records] if trace is not None else [],
+        }
+        raw_json = json.dumps(payload, indent=2, ensure_ascii=False)
+        redacted_json = _redact_text(raw_json, secret_lits) or raw_json
+        trace_path.write_text(redacted_json, encoding="utf-8")
+
+    try:
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=headless)
+            context = await browser.new_context(viewport={"width": 1280, "height": 720})
+            page = await context.new_page()
+            try:
+                if use_cache:
+                    cpath = default_cache_path(baseline_contract.contract_id, cache_dir=cache_dir)
+                    cache_res = await replay_cached_contract(
+                        page,
+                        baseline_contract,
+                        cpath,
+                        decider or LLMTAODecider(),
+                        env_values=env_values,
+                    )
+                    trace = cache_res.trace
+                    cache_metrics = {
+                        "cache_hits": cache_res.cache_hits,
+                        "cache_misses": cache_res.cache_misses,
+                        "llm_calls": cache_res.llm_calls,
+                        "healed_steps": cache_res.healed_steps,
+                        "cache_path": cache_res.cache_path,
+                    }
+                else:
+                    runner = TAORunner(decider=decider, env_values=env_values)
+                    trace = await runner.run(page, baseline_contract)
+            finally:
+                await context.close()
+                await browser.close()
+    except Exception as exc:
+        unexpected_exc = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        _write_flight_recorder()
+
+    assert trace is not None
     summary: dict[str, Any] = {
         "engine": "v4",
         "emit_style": emit_style,
         "run_id": eff_run_id,
         "contract_id": baseline_contract.contract_id,
+        "trace_path": str(trace_path),
+        "planned_subgoals_count": len(baseline_contract.subgoals),
+        "subgoal_statuses": dict(trace.subgoal_statuses),
+        "recoverable_errors_count": len(trace.recoverable_errors),
         "tao_all_passed": trace.all_passed,
         "tao_failure_reason": trace.failure_reason,
         "steps_executed": len(trace.steps),

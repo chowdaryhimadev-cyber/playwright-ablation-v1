@@ -411,3 +411,69 @@ async def test_v4_epistemic_url_matches_binding_and_planner_sanitization():
     )
     assert ev_wrong is None
 
+
+# ======================================================================
+# 5. Forensic Flight Recorder (`v4_trace.json`) Persistence & Secret Redaction
+# ======================================================================
+
+
+@pytest.mark.asyncio
+async def test_v4_flight_recorder_writes_trace_on_failure_and_redacts_secrets(tmp_path: Path):
+    from utils.v4_contract_compiler import run_v4_pipeline
+
+    app = _StatefulSQLiteApp(tmp_path / "flight_rec.db")
+    secret_pw = "UltraSecretPass_98765!"
+    try:
+        contract = _build_e2e_contract(f"{app.base_url}/login")
+        contract_file = tmp_path / "flight_contract.yaml"
+        contract_file.write_text(contract.to_yaml_str(), encoding="utf-8")
+
+        # Deterministic failing decider: fills password with secret then repeatedly claims subgoal_done
+        # without clicking Sign In, forcing postcondition_missing + turn budget exhaustion.
+        def _failing_decider(ctx: TAODeciderContext) -> TAOAction:
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            if ctx.step_in_subgoal == 0 and "Password" in by_name:
+                return TAOAction(
+                    action="fill",
+                    node_id=by_name["Password"].node_id,
+                    value="${ENV:TEST_PASSWORD}",
+                )
+            return TAOAction(
+                action="subgoal_done",
+                evidence_node_ids=[],
+                reasoning="Attempting premature finish",
+            )
+
+        out_root = tmp_path / "v4_run_out"
+        exit_code, summary = await run_v4_pipeline(
+            contract_path=contract_file,
+            output_root=out_root,
+            decider=_failing_decider,
+            env_values={"TEST_PASSWORD": secret_pw, "TEST_INVALID_PASSWORD": "BadPass_98765!"},
+        )
+        assert exit_code == 2
+        assert summary["tao_all_passed"] is False
+        assert summary["planned_subgoals_count"] == 5
+        assert summary["recoverable_errors_count"] >= 1
+
+        trace_file = Path(summary["trace_path"])
+        assert trace_file.is_file()
+        raw_trace_text = trace_file.read_text(encoding="utf-8")
+        assert secret_pw not in raw_trace_text
+        assert "BadPass_98765!" not in raw_trace_text
+
+        trace_doc = json.loads(raw_trace_text)
+        assert trace_doc["contract_id"] == contract.contract_id
+        assert trace_doc["tao_all_passed"] is False
+        assert len(trace_doc["planned_contract"]["subgoals"]) == 5
+        assert len(trace_doc["subgoal_outcomes"]) == 1
+        assert trace_doc["subgoal_outcomes"][0]["id"] == "SG-1"
+        assert trace_doc["subgoal_outcomes"][0]["status"] == "failed"
+        assert len(trace_doc["turn_records"]) >= 2
+        assert trace_doc["turn_records"][0]["outcome"] == "ok"
+        assert any(r["outcome"] == "postcondition_missing" for r in trace_doc["turn_records"])
+        assert any("PC-1" in (r.get("error_detail") or "") for r in trace_doc["turn_records"])
+    finally:
+        app.close()
+
+

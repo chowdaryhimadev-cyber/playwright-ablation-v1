@@ -107,6 +107,41 @@ class ExecutedTAOStep(BaseModel):
     telemetry_statuses: list[dict[str, Any]] = Field(default_factory=list)
 
 
+TAOTurnOutcome = Literal[
+    "ok",
+    "recoverable_error",
+    "postcondition_missing",
+    "loop_broken",
+    "subgoal_done",
+    "subgoal_blocked",
+    "budget_exhausted",
+    "llm_error",
+]
+
+
+class TAOTurnRecord(BaseModel):
+    """Forensic flight-recorder snapshot of one TAO loop iteration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    subgoal_id: str
+    turn_index: int = Field(ge=1)
+    max_actions: int
+    url_before: str
+    title_before: str
+    visible_count: int
+    excluded_hidden_count: int
+    excluded_occluded_count: int
+    visible_sample: list[str] = Field(default_factory=list)
+    raw_action: dict[str, Any] = Field(default_factory=dict)
+    resolved_locator: str | None = None
+    outcome: TAOTurnOutcome
+    error_detail: str | None = None
+    url_after: str | None = None
+    diff_summary: dict[str, Any] = Field(default_factory=dict)
+    telemetry_summary: dict[str, Any] = Field(default_factory=dict)
+
+
 class TAOExecutionTrace(BaseModel):
     """Complete typed execution trace handed off from TAORunner to v4 Contract Compiler."""
 
@@ -120,6 +155,8 @@ class TAOExecutionTrace(BaseModel):
     failure_reason: str | None = None
     loop_breaker_triggered: bool = False
     recoverable_errors: list[str] = Field(default_factory=list)
+    turn_records: list[TAOTurnRecord] = Field(default_factory=list)
+    subgoal_outcomes: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class LLMTAODecider:
@@ -411,6 +448,129 @@ async def _invoke_decider(decider: TAODecider, ctx: TAODeciderContext) -> TAOAct
     return out
 
 
+def _collect_secret_literals(env_values: dict[str, str]) -> list[str]:
+    secrets: set[str] = set()
+    for src in (env_values, os.environ):
+        for k, v in src.items():
+            ku = str(k).upper()
+            if any(tok in ku for tok in ("PASSWORD", "PASSWD", "SECRET", "TOKEN", "API_KEY")):
+                sv = str(v or "")
+                if len(sv) >= 4:
+                    secrets.add(sv)
+    return sorted(secrets, key=len, reverse=True)
+
+
+def _redact_text(text: str | None, secret_literals: list[str]) -> str | None:
+    if text is None:
+        return None
+    out = str(text)
+    for sec in secret_literals:
+        if sec in out:
+            out = out.replace(sec, "[REDACTED]")
+    return out
+
+
+def _summarize_visible_elements(snapshot: XRaySnapshot, secret_literals: list[str], limit: int = 20) -> list[str]:
+    sample: list[str] = []
+    for el in snapshot.elements[:limit]:
+        st_parts = []
+        for k, v in el.states.items():
+            if k == "current_value" and isinstance(v, str):
+                rv = _redact_text(v, secret_literals) or ""
+                st_parts.append(f'{k}="{rv}"')
+            elif isinstance(v, bool):
+                st_parts.append(f"{k}={str(v).lower()}")
+            else:
+                st_parts.append(f'{k}="{v}"')
+        st_str = (" {" + ", ".join(st_parts) + "}") if st_parts else ""
+        sample.append(f'{el.node_id} [{el.role}] "{el.name}"{st_str}')
+    return sample
+
+
+def _sanitize_raw_action(
+    decision: TAOAction | None,
+    *,
+    elem: XRayElement | None,
+    secret_literals: list[str],
+) -> dict[str, Any]:
+    if decision is None:
+        return {}
+    val = decision.value
+    if val is not None:
+        if _ENV_TOKEN_RE.match(val.strip()):
+            safe_val: str | None = val.strip()
+        elif elem is not None and (
+            "password" in (elem.name or "").lower()
+            or "password" in (elem.locator_hint or "").lower()
+            or elem.states.get("current_value") == "[REDACTED]"
+        ):
+            safe_val = "[REDACTED]"
+        else:
+            safe_val = _redact_text(val, secret_literals)
+    else:
+        safe_val = None
+    return {
+        "action": decision.action,
+        "node_id": decision.node_id,
+        "value": safe_val,
+        "key": decision.key,
+        "url": decision.url,
+        "evidence_node_ids": list(decision.evidence_node_ids),
+        "reasoning": _redact_text(decision.reasoning, secret_literals) or "",
+        "reason": _redact_text(decision.reason, secret_literals) or "",
+    }
+
+
+def _summarize_diff(diff: XRayDiff | None) -> dict[str, Any]:
+    if diff is None:
+        return {}
+    return {
+        "has_meaningful_delta": diff.has_meaningful_delta,
+        "url_changed": list(diff.url_changed) if diff.url_changed else None,
+        "added_count": len(diff.added),
+        "removed_count": len(diff.removed),
+        "changed_count": len(diff.changed),
+    }
+
+
+def _summarize_telemetry(tel: StepTelemetry | None) -> dict[str, Any]:
+    if tel is None:
+        return {}
+    return {
+        "responses": [f"{r.method} {r.path} -> {r.status}" for r in tel.responses],
+        "console_errors": list(tel.console_errors),
+        "failed_requests": [f"{f.method} {f.path} -> {f.error_text}" for f in tel.failed_requests],
+    }
+
+
+def _build_subgoal_outcome(
+    sg: SubGoal,
+    *,
+    turns_used: int,
+    steps_recorded: int,
+    failure_reason: str | None,
+) -> dict[str, Any]:
+    return {
+        "id": sg.id,
+        "kind": sg.kind,
+        "intent": sg.intent,
+        "max_actions": sg.max_actions,
+        "status": sg.status,
+        "turns_used": turns_used,
+        "steps_recorded": steps_recorded,
+        "postconditions": [
+            {
+                "id": pc.id,
+                "kind": pc.kind,
+                "expected_signals": list(pc.expected_signals),
+                "bound": bool(pc.verified_evidence),
+            }
+            for pc in sg.postconditions
+        ],
+        "failure_reason": failure_reason,
+    }
+
+
 class TAORunner:
     """Executes a `TestContract` one `SubGoal` at a time via XRayObserver + PageTelemetryTracker."""
 
@@ -439,8 +599,48 @@ class TAORunner:
         subgoal_statuses: dict[str, str] = {}
         completed_summary: list[str] = []
         recoverable_errors: list[str] = []
+        turn_records: list[TAOTurnRecord] = []
+        subgoal_outcomes: list[dict[str, Any]] = []
+        secret_literals = _collect_secret_literals(self._env_values)
         loop_breaker_triggered = False
         global_step_idx = 0
+
+        def _append_turn(
+            *,
+            sg_obj: SubGoal,
+            t_idx: int,
+            snap_before: XRaySnapshot,
+            decision_obj: TAOAction | None,
+            elem_obj: XRayElement | None,
+            resolved_loc: str | None,
+            outcome: TAOTurnOutcome,
+            err_detail: str | None = None,
+            url_after: str | None = None,
+            diff_obj: XRayDiff | None = None,
+            tel_obj: StepTelemetry | None = None,
+        ) -> None:
+            turn_records.append(
+                TAOTurnRecord(
+                    subgoal_id=sg_obj.id,
+                    turn_index=t_idx,
+                    max_actions=sg_obj.max_actions,
+                    url_before=snap_before.url,
+                    title_before=snap_before.title,
+                    visible_count=len(snap_before.elements),
+                    excluded_hidden_count=snap_before.excluded_hidden_count,
+                    excluded_occluded_count=snap_before.excluded_occluded_count,
+                    visible_sample=_summarize_visible_elements(snap_before, secret_literals),
+                    raw_action=_sanitize_raw_action(
+                        decision_obj, elem=elem_obj, secret_literals=secret_literals
+                    ),
+                    resolved_locator=resolved_loc,
+                    outcome=outcome,
+                    error_detail=_redact_text(err_detail, secret_literals),
+                    url_after=url_after,
+                    diff_summary=_summarize_diff(diff_obj),
+                    telemetry_summary=_summarize_telemetry(tel_obj),
+                )
+            )
 
         try:
             await page.goto(working.start_url, wait_until="domcontentloaded")
@@ -485,20 +685,77 @@ class TAORunner:
                         raw_goal=working.raw_goal,
                     )
                     recoverable_feedback = ""
-                    decision = await _invoke_decider(self._decider, ctx)
-
-                    if decision.action == "subgoal_blocked":
-                        sg.status = "stalled" if loop_breaker_triggered else "failed"
-                        subgoal_statuses[sg.id] = sg.status
+                    try:
+                        decision = await _invoke_decider(self._decider, ctx)
+                    except Exception as dec_err:
+                        err_msg = f"Decider error on {sg.id} turn {turn_guard}: {dec_err}"
+                        _append_turn(
+                            sg_obj=sg,
+                            t_idx=turn_guard,
+                            snap_before=before,
+                            decision_obj=None,
+                            elem_obj=None,
+                            resolved_loc=None,
+                            outcome="llm_error",
+                            err_detail=err_msg,
+                        )
+                        sg.status = "failed"
+                        subgoal_statuses[sg.id] = "failed"
+                        subgoal_outcomes.append(
+                            _build_subgoal_outcome(
+                                sg,
+                                turns_used=turn_guard,
+                                steps_recorded=executed_count,
+                                failure_reason=_redact_text(err_msg, secret_literals),
+                            )
+                        )
                         return TAOExecutionTrace(
                             contract=working,
                             steps=executed_steps,
                             runtime_vars=runtime_vars,
                             subgoal_statuses=subgoal_statuses,
                             all_passed=False,
-                            failure_reason=f"SubGoal {sg.id} blocked: {decision.reason or 'unspecified'}",
+                            failure_reason=_redact_text(err_msg, secret_literals),
                             loop_breaker_triggered=loop_breaker_triggered,
                             recoverable_errors=recoverable_errors,
+                            turn_records=turn_records,
+                            subgoal_outcomes=subgoal_outcomes,
+                        )
+
+                    if decision.action == "subgoal_blocked":
+                        reason_msg = f"SubGoal {sg.id} blocked: {decision.reason or 'unspecified'}"
+                        _append_turn(
+                            sg_obj=sg,
+                            t_idx=turn_guard,
+                            snap_before=before,
+                            decision_obj=decision,
+                            elem_obj=None,
+                            resolved_loc=None,
+                            outcome="subgoal_blocked",
+                            err_detail=reason_msg,
+                            url_after=before.url,
+                        )
+                        sg.status = "stalled" if loop_breaker_triggered else "failed"
+                        subgoal_statuses[sg.id] = sg.status
+                        subgoal_outcomes.append(
+                            _build_subgoal_outcome(
+                                sg,
+                                turns_used=turn_guard,
+                                steps_recorded=executed_count,
+                                failure_reason=reason_msg,
+                            )
+                        )
+                        return TAOExecutionTrace(
+                            contract=working,
+                            steps=executed_steps,
+                            runtime_vars=runtime_vars,
+                            subgoal_statuses=subgoal_statuses,
+                            all_passed=False,
+                            failure_reason=reason_msg,
+                            loop_breaker_triggered=loop_breaker_triggered,
+                            recoverable_errors=recoverable_errors,
+                            turn_records=turn_records,
+                            subgoal_outcomes=subgoal_outcomes,
                         )
 
                     if decision.action == "subgoal_done":
@@ -519,17 +776,54 @@ class TAORunner:
                                 missing_required.append(pc.id)
 
                         if not missing_required:
+                            _append_turn(
+                                sg_obj=sg,
+                                t_idx=turn_guard,
+                                snap_before=before,
+                                decision_obj=decision,
+                                elem_obj=None,
+                                resolved_loc=None,
+                                outcome="subgoal_done",
+                                url_after=before.url,
+                            )
                             sg.status = "passed"
                             subgoal_statuses[sg.id] = "passed"
                             completed_summary.append(f"{sg.id} (passed): {sg.intent}")
+                            subgoal_outcomes.append(
+                                _build_subgoal_outcome(
+                                    sg,
+                                    turns_used=turn_guard,
+                                    steps_recorded=executed_count,
+                                    failure_reason=None,
+                                )
+                            )
                             break
 
                         msg = f"Cannot finish {sg.id}: required postconditions lack live evidence: {missing_required}"
+                        _append_turn(
+                            sg_obj=sg,
+                            t_idx=turn_guard,
+                            snap_before=before,
+                            decision_obj=decision,
+                            elem_obj=None,
+                            resolved_loc=None,
+                            outcome="postcondition_missing",
+                            err_detail=msg,
+                            url_after=before.url,
+                        )
                         recoverable_errors.append(msg)
                         recoverable_feedback = msg
                         if executed_count >= sg.max_actions:
                             sg.status = "failed"
                             subgoal_statuses[sg.id] = "failed"
+                            subgoal_outcomes.append(
+                                _build_subgoal_outcome(
+                                    sg,
+                                    turns_used=turn_guard,
+                                    steps_recorded=executed_count,
+                                    failure_reason=msg,
+                                )
+                            )
                             return TAOExecutionTrace(
                                 contract=working,
                                 steps=executed_steps,
@@ -539,21 +833,45 @@ class TAORunner:
                                 failure_reason=msg,
                                 loop_breaker_triggered=loop_breaker_triggered,
                                 recoverable_errors=recoverable_errors,
+                                turn_records=turn_records,
+                                subgoal_outcomes=subgoal_outcomes,
                             )
                         continue
 
                     if executed_count >= sg.max_actions:
+                        budget_msg = f"SubGoal {sg.id} exceeded max_actions={sg.max_actions}"
+                        _append_turn(
+                            sg_obj=sg,
+                            t_idx=turn_guard,
+                            snap_before=before,
+                            decision_obj=decision,
+                            elem_obj=None,
+                            resolved_loc=None,
+                            outcome="budget_exhausted",
+                            err_detail=budget_msg,
+                            url_after=before.url,
+                        )
                         sg.status = "stalled" if loop_breaker_triggered else "failed"
                         subgoal_statuses[sg.id] = sg.status
+                        subgoal_outcomes.append(
+                            _build_subgoal_outcome(
+                                sg,
+                                turns_used=turn_guard,
+                                steps_recorded=executed_count,
+                                failure_reason=budget_msg,
+                            )
+                        )
                         return TAOExecutionTrace(
                             contract=working,
                             steps=executed_steps,
                             runtime_vars=runtime_vars,
                             subgoal_statuses=subgoal_statuses,
                             all_passed=False,
-                            failure_reason=f"SubGoal {sg.id} exceeded max_actions={sg.max_actions}",
+                            failure_reason=budget_msg,
                             loop_breaker_triggered=loop_breaker_triggered,
                             recoverable_errors=recoverable_errors,
+                            turn_records=turn_records,
+                            subgoal_outcomes=subgoal_outcomes,
                         )
 
                     # Execute browser or DOM action
@@ -567,6 +885,17 @@ class TAORunner:
                     if decision.action in ("click", "fill", "select"):
                         if not decision.node_id or decision.node_id not in before_by_id:
                             msg = f"Node '{decision.node_id}' is not visible/hit-tested in current XRaySnapshot."
+                            _append_turn(
+                                sg_obj=sg,
+                                t_idx=turn_guard,
+                                snap_before=before,
+                                decision_obj=decision,
+                                elem_obj=None,
+                                resolved_loc=None,
+                                outcome="recoverable_error",
+                                err_detail=msg,
+                                url_after=before.url,
+                            )
                             recoverable_errors.append(msg)
                             recoverable_feedback = msg
                             continue
@@ -584,31 +913,73 @@ class TAORunner:
                                     f"Rejected fill on non-editable element {elem.node_id} "
                                     f"(role={elem.role!r}, name={elem.name!r})."
                                 )
+                                _append_turn(
+                                    sg_obj=sg,
+                                    t_idx=turn_guard,
+                                    snap_before=before,
+                                    decision_obj=decision,
+                                    elem_obj=elem,
+                                    resolved_loc=None,
+                                    outcome="recoverable_error",
+                                    err_detail=msg,
+                                    url_after=before.url,
+                                )
                                 recoverable_errors.append(msg)
                                 recoverable_feedback = msg
                                 continue
 
                         action_sig = f"{decision.action}:{elem.stable_key}:{decision.value or ''}"
                         if (before.url, action_sig) in blocked_zero_delta_sigs:
+                            loop_msg = f"Loop breaker stalled {sg.id}: repeated zero-delta action '{action_sig}'"
+                            _append_turn(
+                                sg_obj=sg,
+                                t_idx=turn_guard,
+                                snap_before=before,
+                                decision_obj=decision,
+                                elem_obj=elem,
+                                resolved_loc=None,
+                                outcome="loop_broken",
+                                err_detail=loop_msg,
+                                url_after=before.url,
+                            )
                             sg.status = "stalled"
                             subgoal_statuses[sg.id] = "stalled"
+                            subgoal_outcomes.append(
+                                _build_subgoal_outcome(
+                                    sg,
+                                    turns_used=turn_guard,
+                                    steps_recorded=executed_count,
+                                    failure_reason=_redact_text(loop_msg, secret_literals),
+                                )
+                            )
                             return TAOExecutionTrace(
                                 contract=working,
                                 steps=executed_steps,
                                 runtime_vars=runtime_vars,
                                 subgoal_statuses=subgoal_statuses,
                                 all_passed=False,
-                                failure_reason=(
-                                    f"Loop breaker stalled {sg.id}: repeated zero-delta action '{action_sig}'"
-                                ),
+                                failure_reason=_redact_text(loop_msg, secret_literals),
                                 loop_breaker_triggered=True,
                                 recoverable_errors=recoverable_errors,
+                                turn_records=turn_records,
+                                subgoal_outcomes=subgoal_outcomes,
                             )
 
                         try:
                             loc, loc_spec = await resolve_xray_locator(page, elem)
                         except ValueError as loc_err:
                             msg = str(loc_err)
+                            _append_turn(
+                                sg_obj=sg,
+                                t_idx=turn_guard,
+                                snap_before=before,
+                                decision_obj=decision,
+                                elem_obj=elem,
+                                resolved_loc=None,
+                                outcome="recoverable_error",
+                                err_detail=msg,
+                                url_after=before.url,
+                            )
                             recoverable_errors.append(msg)
                             recoverable_feedback = msg
                             continue
@@ -634,19 +1005,39 @@ class TAORunner:
                     else:
                         action_sig = f"{decision.action}:{decision.key or decision.url or ''}"
                         if (before.url, action_sig) in blocked_zero_delta_sigs:
+                            loop_msg = f"Loop breaker stalled {sg.id}: repeated zero-delta action '{action_sig}'"
+                            _append_turn(
+                                sg_obj=sg,
+                                t_idx=turn_guard,
+                                snap_before=before,
+                                decision_obj=decision,
+                                elem_obj=None,
+                                resolved_loc=None,
+                                outcome="loop_broken",
+                                err_detail=loop_msg,
+                                url_after=before.url,
+                            )
                             sg.status = "stalled"
                             subgoal_statuses[sg.id] = "stalled"
+                            subgoal_outcomes.append(
+                                _build_subgoal_outcome(
+                                    sg,
+                                    turns_used=turn_guard,
+                                    steps_recorded=executed_count,
+                                    failure_reason=_redact_text(loop_msg, secret_literals),
+                                )
+                            )
                             return TAOExecutionTrace(
                                 contract=working,
                                 steps=executed_steps,
                                 runtime_vars=runtime_vars,
                                 subgoal_statuses=subgoal_statuses,
                                 all_passed=False,
-                                failure_reason=(
-                                    f"Loop breaker stalled {sg.id}: repeated zero-delta action '{action_sig}'"
-                                ),
+                                failure_reason=_redact_text(loop_msg, secret_literals),
                                 loop_breaker_triggered=True,
                                 recoverable_errors=recoverable_errors,
+                                turn_records=turn_records,
+                                subgoal_outcomes=subgoal_outcomes,
                             )
                         if decision.action == "press":
                             await page.keyboard.press(decision.key or "Enter")
@@ -657,6 +1048,17 @@ class TAORunner:
                         elif decision.action == "navigate":
                             if not decision.url:
                                 msg = "navigate action requires a non-empty url."
+                                _append_turn(
+                                    sg_obj=sg,
+                                    t_idx=turn_guard,
+                                    snap_before=before,
+                                    decision_obj=decision,
+                                    elem_obj=None,
+                                    resolved_loc=None,
+                                    outcome="recoverable_error",
+                                    err_detail=msg,
+                                    url_after=before.url,
+                                )
                                 recoverable_errors.append(msg)
                                 recoverable_feedback = msg
                                 continue
@@ -677,6 +1079,8 @@ class TAORunner:
                     global_step_idx += 1
 
                     # Deterministic loop-breaker accounting
+                    turn_outcome: TAOTurnOutcome = "ok"
+                    turn_err: str | None = None
                     sig_key = (before.url, action_sig)
                     if not diff.has_meaningful_delta:
                         zero_delta_counts[sig_key] = zero_delta_counts.get(sig_key, 0) + 1
@@ -689,6 +1093,8 @@ class TAORunner:
                             )
                             recoverable_errors.append(msg)
                             recoverable_feedback = msg
+                            turn_outcome = "loop_broken"
+                            turn_err = msg
                         elif decision.action == "click":
                             empty_req = [
                                 f"{el.node_id} ({el.name or el.role})"
@@ -704,8 +1110,23 @@ class TAORunner:
                                 )
                                 recoverable_errors.append(msg)
                                 recoverable_feedback = msg
+                                turn_err = msg
                     else:
                         zero_delta_counts.pop(sig_key, None)
+
+                    _append_turn(
+                        sg_obj=sg,
+                        t_idx=turn_guard,
+                        snap_before=before,
+                        decision_obj=decision,
+                        elem_obj=elem,
+                        resolved_loc=loc_spec,
+                        outcome=turn_outcome,
+                        err_detail=turn_err,
+                        url_after=after.url,
+                        diff_obj=diff,
+                        tel_obj=step_tel,
+                    )
 
                     executed_steps.append(
                         ExecutedTAOStep(
@@ -740,17 +1161,28 @@ class TAORunner:
                     )
 
                 if sg.status != "passed":
+                    budget_fail = f"SubGoal {sg.id} did not reach passed state within turn budget."
                     sg.status = "stalled" if loop_breaker_triggered else "failed"
                     subgoal_statuses[sg.id] = sg.status
+                    subgoal_outcomes.append(
+                        _build_subgoal_outcome(
+                            sg,
+                            turns_used=turn_guard,
+                            steps_recorded=executed_count,
+                            failure_reason=budget_fail,
+                        )
+                    )
                     return TAOExecutionTrace(
                         contract=working,
                         steps=executed_steps,
                         runtime_vars=runtime_vars,
                         subgoal_statuses=subgoal_statuses,
                         all_passed=False,
-                        failure_reason=f"SubGoal {sg.id} did not reach passed state within turn budget.",
+                        failure_reason=budget_fail,
                         loop_breaker_triggered=loop_breaker_triggered,
                         recoverable_errors=recoverable_errors,
+                        turn_records=turn_records,
+                        subgoal_outcomes=subgoal_outcomes,
                     )
 
             return TAOExecutionTrace(
@@ -762,6 +1194,8 @@ class TAORunner:
                 failure_reason=None,
                 loop_breaker_triggered=loop_breaker_triggered,
                 recoverable_errors=recoverable_errors,
+                turn_records=turn_records,
+                subgoal_outcomes=subgoal_outcomes,
             )
         finally:
             tracker.detach()
