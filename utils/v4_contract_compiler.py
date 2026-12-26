@@ -806,6 +806,7 @@ async def run_v4_pipeline(
 
     cache_metrics: dict[str, Any] | None = None
     trace: TAOExecutionTrace | None = None
+    active_runner: TAORunner | None = None
     trace_path = run_dir / "v4_trace.json"
     unexpected_exc: str | None = None
 
@@ -813,6 +814,8 @@ async def run_v4_pipeline(
         from agents.explorer_v2.tao_runner import _collect_secret_literals, _redact_text
 
         secret_lits = _collect_secret_literals(env_values or {})
+        fallback_outcomes = active_runner.last_subgoal_outcomes if active_runner is not None else []
+        fallback_turns = active_runner.last_turn_records if active_runner is not None else []
         payload = {
             "run_id": eff_run_id,
             "contract_id": baseline_contract.contract_id,
@@ -825,8 +828,11 @@ async def run_v4_pipeline(
             ),
             "steps_executed": len(trace.steps) if trace is not None else 0,
             "planned_contract": baseline_contract.to_yaml_dict(),
-            "subgoal_outcomes": trace.subgoal_outcomes if trace is not None else [],
-            "turn_records": [r.model_dump(mode="json") for r in trace.turn_records] if trace is not None else [],
+            "subgoal_outcomes": trace.subgoal_outcomes if trace is not None else fallback_outcomes,
+            "turn_records": [
+                r.model_dump(mode="json")
+                for r in (trace.turn_records if trace is not None else fallback_turns)
+            ],
         }
         raw_json = json.dumps(payload, indent=2, ensure_ascii=False)
         redacted_json = _redact_text(raw_json, secret_lits) or raw_json
@@ -856,8 +862,8 @@ async def run_v4_pipeline(
                         "cache_path": cache_res.cache_path,
                     }
                 else:
-                    runner = TAORunner(decider=decider, env_values=env_values)
-                    trace = await runner.run(page, baseline_contract)
+                    active_runner = TAORunner(decider=decider, env_values=env_values)
+                    trace = await active_runner.run(page, baseline_contract)
             finally:
                 await context.close()
                 await browser.close()

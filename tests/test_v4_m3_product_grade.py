@@ -755,5 +755,314 @@ async def test_v4_two_step_cycle_breaker_and_same_form_empty_input_hint(tmp_path
         app.close()
 
 
+@pytest.mark.asyncio
+async def test_v4_table_cells_captured_and_asserted_semantically():
+    from agents.explorer_v2.tao_runner import _bind_postcondition_evidence
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot, format_for_llm, resolve_xray_locator
+    from schemas.execution_plan import Postcondition
+    from utils.v4_idiomatic_emitter import _ts_locator_expr
+
+    html = """<!DOCTYPE html>
+    <html><head><title>Inventory Grid</title></head>
+    <body style="padding:24px;">
+      <main>
+        <h1>Records</h1>
+        <table>
+          <thead>
+            <tr><th>Owner</th><th>Status</th><th>Actions</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Alice Rivera</td>
+              <td>Confirmed</td>
+              <td><button type="button">Edit</button> <button type="button">Delete</button></td>
+            </tr>
+            <tr>
+              <td></td>
+              <td>Pending</td>
+              <td><a href="#row2">Inspect</a></td>
+            </tr>
+          </tbody>
+        </table>
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        snap = await capture_xray_snapshot(page)
+
+        cell_nodes = [el for el in snap.elements if el.role == "cell"]
+        header_nodes = [el for el in snap.elements if el.role == "columnheader"]
+        cell_names = [el.name for el in cell_nodes]
+        header_names = [el.name for el in header_nodes]
+
+        assert "Owner" in header_names
+        assert "Status" in header_names
+        assert "Alice Rivera" in cell_names
+        assert "Confirmed" in cell_names
+        assert "Pending" in cell_names
+        # Button-only and link-only cells must NOT be duplicated as text cells
+        assert "Edit Delete" not in cell_names
+        assert "Inspect" not in cell_names
+
+        alice_el = next(el for el in cell_nodes if el.name == "Alice Rivera")
+        loc, spec = await resolve_xray_locator(page, alice_el)
+        assert await loc.count() == 1
+        assert spec in ('role=cell[name="Alice Rivera"]', 'text="Alice Rivera"')
+        ts_expr = _ts_locator_expr(spec)
+        assert "getByRole(\"cell\"" in ts_expr or "getByText(\"Alice Rivera\"" in ts_expr
+
+        pc_text = Postcondition(
+            id="PC-1",
+            kind="text_visible",
+            description="Record owner appears in table",
+            expected_signals=["Alice Rivera"],
+            required=True,
+            immutable=True,
+        )
+        ev = await _bind_postcondition_evidence(page, pc_text, snap, [alice_el.node_id], [], {})
+        assert ev is not None
+        assert ev["role"] == "cell"
+        assert ev["observed_text"] == "Alice Rivera"
+        assert "Alice Rivera" in format_for_llm(snap)
+
+
+@pytest.mark.asyncio
+async def test_v4_select_options_exposed_and_normalized_recovery(tmp_path: Path):
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot, format_for_llm
+    from schemas.execution_plan import Postcondition, SubGoal, TestContract
+
+    html = """<!DOCTYPE html>
+    <html><head><title>Booking Form</title></head>
+    <body style="padding:24px;">
+      <main>
+        <h1>Schedule</h1>
+        <label for="branch">Branch</label>
+        <select id="branch" name="branch">
+          <option value="east">Eastwood Clinic</option>
+          <option value="north">Northwing Center</option>
+          <option value="south">Southbay Annex</option>
+        </select>
+        <div id="chosen" role="status">Eastwood Clinic</div>
+        <script>
+          document.getElementById('branch').addEventListener('change', (e) => {
+            const sel = e.target;
+            document.getElementById('chosen').textContent = sel.options[sel.selectedIndex].text;
+          });
+        </script>
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        snap = await capture_xray_snapshot(page)
+        sel_el = next(el for el in snap.elements if el.role == "combobox")
+        assert sel_el.states.get("options") == ["Eastwood Clinic", "Northwing Center", "Southbay Annex"]
+        rendered = format_for_llm(snap)
+        assert 'options=["Eastwood Clinic", "Northwing Center", "Southbay Annex"]' in rendered
+
+    # Test both nonexistent option (recoverable_error, zero crash) and whitespace-normalized match
+    import http.server
+    import threading
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        contract = TestContract(
+            contract_id="CT-SELECT-01",
+            title="Select option recovery",
+            start_url=f"http://127.0.0.1:{port}/",
+            raw_goal="Select North Wing Center.",
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="act",
+                    intent="Select North Wing Center from dropdown",
+                    inputs={"branch": "North Wing Center"},
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="text_visible",
+                            description="Selected branch displayed",
+                            expected_signals=["Northwing Center"],
+                            required=True,
+                            immutable=True,
+                        )
+                    ],
+                    max_actions=6,
+                )
+            ],
+        ).validate_contract()
+
+        turn_num = {"n": 0}
+        seen_feedback: list[str] = []
+
+        def _decider(ctx: TAODeciderContext) -> TAOAction:
+            turn_num["n"] += 1
+            if ctx.recoverable_feedback:
+                seen_feedback.append(ctx.recoverable_feedback)
+            sel = next(el for el in ctx.snapshot.elements if el.role == "combobox")
+            if turn_num["n"] == 1:
+                # Completely nonexistent option -> must return clean recoverable_error listing options
+                return TAOAction(action="select", node_id=sel.node_id, value="Nonexistent Office")
+            if turn_num["n"] == 2:
+                # Whitespace difference ("North Wing Center" vs "Northwing Center") -> normalized recovery
+                return TAOAction(action="select", node_id=sel.node_id, value="North Wing Center")
+            status_el = next(el for el in ctx.snapshot.elements if el.role == "status")
+            return TAOAction(action="subgoal_done", evidence_node_ids=[status_el.node_id], reasoning="Selected")
+
+        import shutil
+        import uuid
+
+        out_dir = REPO_ROOT / "qa-artifacts" / f"_pytest_select_{uuid.uuid4().hex[:8]}"
+        contract_file = tmp_path / "select_contract.json"
+        contract_file.write_text(json.dumps(contract.to_yaml_dict()), encoding="utf-8")
+
+        from utils.v4_contract_compiler import run_v4_pipeline
+
+        try:
+            rc, summary = await run_v4_pipeline(
+                contract_path=contract_file,
+                decider=_decider,
+                output_root=out_dir,
+                run_id="select-test",
+                emit_style="idiomatic",
+                verify_ablation=False,
+            )
+            assert rc == 0, summary
+            assert (out_dir / "v4_trace.json").is_file()
+            assert any("Northwing Center" in fb for fb in seen_feedback)
+            spec_text = Path(summary["spec_path"]).read_text(encoding="utf-8")
+            # Generated spec must use the actual DOM label, not the mismatched whitespace string
+            assert '.selectOption("Northwing Center")' in spec_text
+        finally:
+            shutil.rmtree(out_dir, ignore_errors=True)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_v4_playwright_action_timeout_is_contained_as_recoverable_error(tmp_path: Path, monkeypatch):
+    import agents.explorer_v2.tao_runner as tao_mod
+    from schemas.execution_plan import Postcondition, SubGoal, TestContract
+    from utils.v4_contract_compiler import run_v4_pipeline
+
+    monkeypatch.setattr(tao_mod, "_DOM_ACTION_TIMEOUT_MS", 400)
+
+    html = """<!DOCTYPE html>
+    <html><head><title>Disabled Action</title></head>
+    <body style="padding:24px;">
+      <main>
+        <button id="locked" disabled>Locked Action</button>
+        <button id="unlock" type="button" onclick="document.getElementById('msg').textContent='Unlocked'">Unlock</button>
+        <div id="msg" role="status">Waiting</div>
+      </main>
+    </body></html>"""
+
+    import http.server
+    import threading
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        contract = TestContract(
+            contract_id="CT-TIMEOUT-01",
+            title="Contained timeout recovery",
+            start_url=f"http://127.0.0.1:{port}/",
+            raw_goal="Unlock status.",
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="act",
+                    intent="Click unlock",
+                    inputs={},
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="text_visible",
+                            description="Unlocked status shown",
+                            expected_signals=["Unlocked"],
+                            required=True,
+                            immutable=True,
+                        )
+                    ],
+                    max_actions=4,
+                )
+            ],
+        ).validate_contract()
+
+        calls = {"n": 0}
+
+        def _decider(ctx: TAODeciderContext) -> TAOAction:
+            calls["n"] += 1
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            if calls["n"] == 1:
+                # Clicking a disabled button triggers Playwright TimeoutError -> must be caught, not crash!
+                return TAOAction(action="click", node_id=by_name["Locked Action"].node_id)
+            if calls["n"] == 2:
+                return TAOAction(action="click", node_id=by_name["Unlock"].node_id)
+            status_el = next(el for el in ctx.snapshot.elements if el.role == "status")
+            return TAOAction(action="subgoal_done", evidence_node_ids=[status_el.node_id], reasoning="Recovered")
+
+        import shutil
+        import uuid
+
+        out_dir = REPO_ROOT / "qa-artifacts" / f"_pytest_timeout_{uuid.uuid4().hex[:8]}"
+        contract_file = tmp_path / "timeout_contract.json"
+        contract_file.write_text(json.dumps(contract.to_yaml_dict()), encoding="utf-8")
+
+        try:
+            rc, summary = await run_v4_pipeline(
+                contract_path=contract_file,
+                decider=_decider,
+                output_root=out_dir,
+                run_id="timeout-test",
+                emit_style="idiomatic",
+                verify_ablation=False,
+            )
+            assert rc == 0, summary
+            trace_path = out_dir / "v4_trace.json"
+            assert trace_path.is_file()
+            trace_data = json.loads(trace_path.read_text(encoding="utf-8"))
+            assert any(tr["outcome"] == "recoverable_error" for tr in trace_data["turn_records"])
+        finally:
+            shutil.rmtree(out_dir, ignore_errors=True)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 

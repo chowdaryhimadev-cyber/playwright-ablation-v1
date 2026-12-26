@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -159,6 +160,7 @@ _XRAY_CAPTURE_JS = r"""
     'h1', 'h2', 'h3', 'h4', 'h5', 'h6', '[role="heading"]'
   ].join(', ');
 
+  const TABLE_CELL_SELECTOR = 'td, th, [role="cell"], [role="gridcell"], [role="columnheader"]';
   const CONTENT_TEXT_SELECTOR = 'div, span, p, li, strong, small, label';
   const INTERACTIVE_ANCESTOR_SELECTOR = 'a, button, input, select, textarea, [role="button"], [role="link"], [role="menuitem"], [role="tab"]';
   const CONTENT_CLASS_TOKEN_RE = /(?:^|[^a-z0-9])(?:status|title|banner|message|msg|error|err|alert|badge|heading|toast|flash|confirm|notice|feedback|success|warning)(?:[^a-z0-9]|$)/i;
@@ -510,6 +512,28 @@ _XRAY_CAPTURE_JS = r"""
       const opt = idx >= 0 && el.options ? el.options[idx] : null;
       const val = cleanText(opt ? (opt.text || opt.value) : el.value);
       states.current_value = val ? val.slice(0, 120) : '';
+      if (el.options && el.options.length > 0) {
+        const optList = [];
+        let totalVisibleOpts = 0;
+        for (const o of Array.from(el.options)) {
+          if (o.hidden || (o.disabled && !o.selected)) continue;
+          const oStyle = window.getComputedStyle(o);
+          if (oStyle && oStyle.display === 'none') continue;
+          const lbl = cleanText(o.text || o.label || '');
+          const oval = cleanText(o.value || '');
+          if (!lbl && !oval) continue;
+          totalVisibleOpts += 1;
+          if (optList.length < 25) {
+            optList.push((lbl || oval).slice(0, 80));
+          }
+        }
+        if (totalVisibleOpts > 25) {
+          optList.push(`... (+${totalVisibleOpts - 25} more)`);
+        }
+        if (optList.length > 0) {
+          states.options = optList;
+        }
+      }
     } else if (isEditableControl && (role === 'textbox' || role === 'searchbox' || role === 'spinbutton' || role === 'combobox')) {
       states.current_value = cleanText(el.textContent).slice(0, 120);
     }
@@ -755,7 +779,84 @@ _XRAY_CAPTURE_JS = r"""
     });
   }
 
-  // Second pass: collect visible hit-tested leaf content/status/title text elements
+  // Second pass: collect visible, non-empty HTML table & ARIA data-grid cells
+  const cellCandidates = Array.from(document.querySelectorAll(TABLE_CELL_SELECTOR));
+  for (const el of cellCandidates) {
+    if (collectedSet.has(el)) continue;
+    if (el.closest(INTERACTIVE_ANCESTOR_SELECTOR)) continue;
+    if (isHiddenInAncestry(el)) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+
+    const visText = visibleTextExcludingSvg(el);
+    if (!visText || visText.length > 160) continue;
+
+    // Skip cells whose sole visible content is already captured as interactive child control(s)
+    const interactiveKids = Array.from(el.querySelectorAll(INTERACTIVE_ANCESTOR_SELECTOR)).filter(
+      k => !isHiddenInAncestry(k)
+    );
+    if (interactiveKids.length > 0) {
+      const interactiveText = cleanText(
+        interactiveKids.map(k => visibleTextExcludingSvg(k)).filter(Boolean).join(' ')
+      );
+      if (interactiveText && interactiveText.toLowerCase() === visText.toLowerCase()) {
+        continue;
+      }
+    }
+
+    const cVis = classifyVisibility(el, rect);
+    if (cVis.status === 'hidden' || cVis.status === 'occluded') continue;
+    if (cVis.status === 'offscreen') offscreenCount += 1;
+
+    const zone = resolveZone(el);
+    const tag = el.tagName.toLowerCase();
+    const explicitRole = cleanText(el.getAttribute('role')).split(/\s+/)[0].toLowerCase();
+    const role = (tag === 'th' || explicitRole === 'columnheader') ? 'columnheader' : 'cell';
+    const domPath = computeDomPath(el);
+    const cssFallback = computeUniqueCssFallback(el, tag, '', false, '', '', domPath);
+    const { locatorHint, baseKey, testId, testIdAttr } = buildLocatorHintAndBaseKey(
+      el,
+      role,
+      visText,
+      'text',
+      zone,
+      cssFallback,
+      '',
+      ''
+    );
+    const seen = (keyCounts.get(baseKey) || 0) + 1;
+    keyCounts.set(baseKey, seen);
+    const stableKey = seen === 1 ? baseKey : `${baseKey}#${seen}`;
+
+    collectedSet.add(el);
+    collectedTextKeys.add(`${zone}|${visText.toLowerCase()}`);
+
+    rawVisible.push({
+      role,
+      name: visText,
+      tag,
+      zone,
+      bbox: [
+        Math.round(rect.left),
+        Math.round(rect.top),
+        Math.round(rect.width),
+        Math.round(rect.height),
+      ],
+      states: {},
+      stable_key: stableKey,
+      locator_hint: locatorHint,
+      dom_path: domPath,
+      name_source: 'text',
+      css_fallback: cssFallback,
+      test_id: testId,
+      test_id_attr: testIdAttr,
+      tooltip_attr: '',
+      tooltip_val: '',
+      offscreen: cVis.offscreen,
+    });
+  }
+
+  // Third pass: collect visible hit-tested leaf content/status/title text elements
   const textCandidates = Array.from(document.querySelectorAll(CONTENT_TEXT_SELECTOR));
   for (const el of textCandidates) {
     if (collectedSet.has(el)) continue;
@@ -954,6 +1055,8 @@ async def resolve_xray_locator(page: Any, element: XRayElement) -> tuple[Any, st
                 f'role={element.role}[name="{element.name}"]',
             )
         )
+        if element.role in ("cell", "columnheader"):
+            candidates.append((page.get_by_text(element.name, exact=True), f'text="{element.name}"'))
         zone_role_map = {"modal": "dialog", "header": "banner", "sidebar": "complementary", "footer": "contentinfo"}
         z_role = zone_role_map.get(element.zone)
         if z_role:
@@ -1312,6 +1415,9 @@ def _format_states(states: dict[str, Any], offscreen: str | None = None) -> str:
         display_k = "value" if k == "current_value" else k
         if isinstance(v, bool):
             parts.append(f"{display_k}={str(v).lower()}")
+        elif isinstance(v, list):
+            rendered = ", ".join(json.dumps(str(item), ensure_ascii=False) for item in v)
+            parts.append(f"{display_k}=[{rendered}]")
         else:
             parts.append(f'{display_k}="{v}"')
     if offscreen:

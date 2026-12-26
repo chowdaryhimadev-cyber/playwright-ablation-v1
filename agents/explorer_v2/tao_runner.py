@@ -44,7 +44,82 @@ TAOActionType = Literal[
 _ENV_TOKEN_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
 _UNIQUE_SLUG_TOKEN = "{{unique_slug}}"
 _EDITABLE_ROLES: frozenset[str] = frozenset({"textbox", "searchbox", "spinbutton", "combobox"})
-_CONTENT_EVIDENCE_ROLES: frozenset[str] = frozenset({"text", "heading", "alert", "status"})
+_CONTENT_EVIDENCE_ROLES: frozenset[str] = frozenset({"text", "heading", "alert", "status", "cell", "columnheader"})
+_DOM_ACTION_TIMEOUT_MS = 8000
+_NAV_ACTION_TIMEOUT_MS = 15000
+
+
+def _normalize_option_text(raw: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (raw or "").lower())
+
+
+async def _select_option_smart(
+    loc: Any,
+    requested_val: str,
+    *,
+    timeout_ms: int = _DOM_ACTION_TIMEOUT_MS,
+) -> tuple[bool, str, str | None]:
+    """Select an option on `<select>` with unambiguous normalized-label recovery.
+
+    Returns `(ok, actual_dom_label, error_detail)`.
+    """
+    req = (requested_val or "").strip()
+    try:
+        raw_options: list[dict[str, str]] = await loc.evaluate(
+            """el => Array.from(el.options || [])
+                .filter(o => !o.hidden && (!o.disabled || o.selected))
+                .map(o => ({
+                  label: (o.text || o.label || '').replace(/\\s+/g, ' ').trim(),
+                  value: (o.value || '').replace(/\\s+/g, ' ').trim(),
+                }))
+                .filter(o => o.label || o.value)""",
+            timeout=timeout_ms,
+        )
+    except Exception as exc:
+        first_line = str(exc).splitlines()[0][:240] if str(exc) else type(exc).__name__
+        return False, req, f"select_option inspect failed: {type(exc).__name__}: {first_line}"
+
+    # 1. Exact label or value match
+    for opt in raw_options:
+        if opt["label"] == req or opt["value"] == req:
+            chosen = opt["label"] or opt["value"]
+            try:
+                if opt["label"]:
+                    await loc.select_option(label=opt["label"], timeout=timeout_ms)
+                else:
+                    await loc.select_option(value=opt["value"], timeout=timeout_ms)
+                return True, chosen, None
+            except Exception as exc:
+                first_line = str(exc).splitlines()[0][:240] if str(exc) else type(exc).__name__
+                return False, req, f"select_option failed: {type(exc).__name__}: {first_line}"
+
+    # 2. Unambiguous normalized match (case-insensitive, ignoring whitespace & punctuation)
+    norm_req = _normalize_option_text(req)
+    norm_matches = [
+        opt
+        for opt in raw_options
+        if norm_req
+        and (_normalize_option_text(opt["label"]) == norm_req or _normalize_option_text(opt["value"]) == norm_req)
+    ]
+    if len(norm_matches) == 1:
+        matched = norm_matches[0]
+        chosen = matched["label"] or matched["value"]
+        try:
+            if matched["label"]:
+                await loc.select_option(label=matched["label"], timeout=timeout_ms)
+            else:
+                await loc.select_option(value=matched["value"], timeout=timeout_ms)
+            return True, chosen, None
+        except Exception as exc:
+            first_line = str(exc).splitlines()[0][:240] if str(exc) else type(exc).__name__
+            return False, req, f"select_option failed: {type(exc).__name__}: {first_line}"
+
+    avail = [opt["label"] or opt["value"] for opt in raw_options[:25]]
+    return (
+        False,
+        req,
+        f"Option {req!r} not found in dropdown. Choose one of the exact available options: {json.dumps(avail, ensure_ascii=False)}",
+    )
 
 
 class TAOAction(BaseModel):
@@ -519,6 +594,9 @@ def _summarize_visible_elements(snapshot: XRaySnapshot, secret_literals: list[st
                 st_parts.append(f'{display_k}="{rv}"')
             elif isinstance(v, bool):
                 st_parts.append(f"{display_k}={str(v).lower()}")
+            elif isinstance(v, list):
+                rendered = ", ".join(json.dumps(str(item), ensure_ascii=False) for item in v)
+                st_parts.append(f"{display_k}=[{rendered}]")
             else:
                 st_parts.append(f'{display_k}="{v}"')
         if el.offscreen:
@@ -630,6 +708,8 @@ class TAORunner:
         self._quiet_ms = quiet_ms
         self._settle_timeout_ms = settle_timeout_ms
         self._max_elements_for_llm = max_elements_for_llm
+        self.last_turn_records: list[TAOTurnRecord] = []
+        self.last_subgoal_outcomes: list[dict[str, Any]] = []
 
     async def run(self, page: Any, contract: TestContract) -> TAOExecutionTrace:
         """Run all SubGoals in order, binding live postcondition evidence and failing closed on stall/error."""
@@ -643,6 +723,8 @@ class TAORunner:
         recoverable_errors: list[str] = []
         turn_records: list[TAOTurnRecord] = []
         subgoal_outcomes: list[dict[str, Any]] = []
+        self.last_turn_records = turn_records
+        self.last_subgoal_outcomes = subgoal_outcomes
         secret_literals = _collect_secret_literals(self._env_values)
         loop_breaker_triggered = False
         global_step_idx = 0
@@ -1059,24 +1141,51 @@ class TAORunner:
                             recoverable_feedback = msg
                             continue
 
-                        if decision.action == "click":
-                            await loc.click()
-                        elif decision.action == "fill":
-                            live_val, sanitized_template, secret_env_var, runtime_var_name = _resolve_input_value(
-                                decision.value or "",
-                                env_values=self._env_values,
-                                run_slug=run_slug,
-                                runtime_vars=runtime_vars,
+                        action_err: str | None = None
+                        try:
+                            if decision.action == "click":
+                                await loc.click(timeout=_DOM_ACTION_TIMEOUT_MS)
+                            elif decision.action == "fill":
+                                live_val, sanitized_template, secret_env_var, runtime_var_name = _resolve_input_value(
+                                    decision.value or "",
+                                    env_values=self._env_values,
+                                    run_slug=run_slug,
+                                    runtime_vars=runtime_vars,
+                                )
+                                await loc.fill(live_val, timeout=_DOM_ACTION_TIMEOUT_MS)
+                            elif decision.action == "select":
+                                live_val, sanitized_template, secret_env_var, runtime_var_name = _resolve_input_value(
+                                    decision.value or "",
+                                    env_values=self._env_values,
+                                    run_slug=run_slug,
+                                    runtime_vars=runtime_vars,
+                                )
+                                sel_ok, actual_label, sel_err = await _select_option_smart(
+                                    loc, live_val, timeout_ms=_DOM_ACTION_TIMEOUT_MS
+                                )
+                                if not sel_ok:
+                                    action_err = sel_err or f"select_option failed for {live_val!r}"
+                                elif secret_env_var is None and runtime_var_name is None and actual_label:
+                                    sanitized_template = actual_label
+                        except Exception as act_exc:
+                            first_line = str(act_exc).splitlines()[0][:240] if str(act_exc) else type(act_exc).__name__
+                            action_err = f"Playwright {decision.action} failed: {type(act_exc).__name__}: {first_line}"
+
+                        if action_err is not None:
+                            _append_turn(
+                                sg_obj=sg,
+                                t_idx=turn_guard,
+                                snap_before=before,
+                                decision_obj=decision,
+                                elem_obj=elem,
+                                resolved_loc=loc_spec,
+                                outcome="recoverable_error",
+                                err_detail=action_err,
+                                url_after=before.url,
                             )
-                            await loc.fill(live_val)
-                        elif decision.action == "select":
-                            live_val, sanitized_template, secret_env_var, runtime_var_name = _resolve_input_value(
-                                decision.value or "",
-                                env_values=self._env_values,
-                                run_slug=run_slug,
-                                runtime_vars=runtime_vars,
-                            )
-                            await loc.select_option(live_val)
+                            recoverable_errors.append(action_err)
+                            recoverable_feedback = action_err
+                            continue
                     else:
                         action_sig = f"{decision.action}:{decision.key or decision.direction or decision.url or ''}"
                         if (before.url, action_sig) in blocked_zero_delta_sigs:
@@ -1114,42 +1223,52 @@ class TAORunner:
                                 turn_records=turn_records,
                                 subgoal_outcomes=subgoal_outcomes,
                             )
-                        if decision.action == "press":
-                            await page.keyboard.press(decision.key or "Enter")
-                        elif decision.action == "scroll":
-                            sc_dir = (decision.direction or "down").lower()
-                            if sc_dir == "up":
-                                await page.evaluate("() => window.scrollBy(0, -Math.round(window.innerHeight * 0.75))")
-                            elif sc_dir == "top":
-                                await page.evaluate("() => window.scrollTo(0, 0)")
-                            elif sc_dir == "bottom":
-                                await page.evaluate(
-                                    "() => window.scrollTo(0, document.body.scrollHeight || document.documentElement.scrollHeight)"
-                                )
-                            else:
-                                await page.evaluate("() => window.scrollBy(0, Math.round(window.innerHeight * 0.75))")
-                        elif decision.action == "reload":
-                            await page.reload(wait_until="domcontentloaded")
-                        elif decision.action == "go_back":
-                            await page.go_back(wait_until="domcontentloaded")
-                        elif decision.action == "navigate":
-                            if not decision.url:
-                                msg = "navigate action requires a non-empty url."
-                                _append_turn(
-                                    sg_obj=sg,
-                                    t_idx=turn_guard,
-                                    snap_before=before,
-                                    decision_obj=decision,
-                                    elem_obj=None,
-                                    resolved_loc=None,
-                                    outcome="recoverable_error",
-                                    err_detail=msg,
-                                    url_after=before.url,
-                                )
-                                recoverable_errors.append(msg)
-                                recoverable_feedback = msg
-                                continue
-                            await page.goto(decision.url, wait_until="domcontentloaded")
+                        nav_action_err: str | None = None
+                        try:
+                            if decision.action == "press":
+                                await page.keyboard.press(decision.key or "Enter")
+                            elif decision.action == "scroll":
+                                sc_dir = (decision.direction or "down").lower()
+                                if sc_dir == "up":
+                                    await page.evaluate("() => window.scrollBy(0, -Math.round(window.innerHeight * 0.75))")
+                                elif sc_dir == "top":
+                                    await page.evaluate("() => window.scrollTo(0, 0)")
+                                elif sc_dir == "bottom":
+                                    await page.evaluate(
+                                        "() => window.scrollTo(0, document.body.scrollHeight || document.documentElement.scrollHeight)"
+                                    )
+                                else:
+                                    await page.evaluate("() => window.scrollBy(0, Math.round(window.innerHeight * 0.75))")
+                            elif decision.action == "reload":
+                                await page.reload(wait_until="domcontentloaded", timeout=_NAV_ACTION_TIMEOUT_MS)
+                            elif decision.action == "go_back":
+                                await page.go_back(wait_until="domcontentloaded", timeout=_NAV_ACTION_TIMEOUT_MS)
+                            elif decision.action == "navigate":
+                                if not decision.url:
+                                    nav_action_err = "navigate action requires a non-empty url."
+                                else:
+                                    await page.goto(
+                                        decision.url, wait_until="domcontentloaded", timeout=_NAV_ACTION_TIMEOUT_MS
+                                    )
+                        except Exception as nav_exc:
+                            first_line = str(nav_exc).splitlines()[0][:240] if str(nav_exc) else type(nav_exc).__name__
+                            nav_action_err = f"Playwright {decision.action} failed: {type(nav_exc).__name__}: {first_line}"
+
+                        if nav_action_err is not None:
+                            _append_turn(
+                                sg_obj=sg,
+                                t_idx=turn_guard,
+                                snap_before=before,
+                                decision_obj=decision,
+                                elem_obj=None,
+                                resolved_loc=None,
+                                outcome="recoverable_error",
+                                err_detail=nav_action_err,
+                                url_after=before.url,
+                            )
+                            recoverable_errors.append(nav_action_err)
+                            recoverable_feedback = nav_action_err
+                            continue
 
                     await tracker.wait_for_settle(
                         page,
