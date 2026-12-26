@@ -1798,6 +1798,141 @@ async def test_v5_som_vision_fallback_triggers_only_on_stall_not_normal_turns():
         srv.server_close()
 
 
+@pytest.mark.asyncio
+async def test_v521_generic_entity_postcondition_binding_and_402_token_parser():
+    """Verify generic placeholder postconditions (e.g. signals=['product']) bind cited live item links + qty='1',
+    and verify OpenRouter 402 affordable-token parsing."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from schemas.execution_plan import TestContract
+    from utils.llm_client import _parse_affordable_tokens_from_402
+
+    assert _parse_affordable_tokens_from_402(
+        RuntimeError("Error code: 402 - You requested up to 65536 tokens, but can only afford 35234.")
+    ) == 35234
+    assert _parse_affordable_tokens_from_402(RuntimeError("Normal 500 error")) is None
+
+    html = """<!doctype html><html><body>
+      <main id="app">
+        <div id="catalog">
+          <h1>Catalog</h1>
+          <a href="#item" id="item-link" onclick="showCart(); return false;">Ceramic Coffee Mug</a>
+        </div>
+        <div id="cart" style="display:none">
+          <h1>Shopping Cart</h1>
+          <table><tr>
+            <td><a href="#item-detail">Ceramic Coffee Mug</a></td>
+            <td><input type="text" aria-label="Quantity" value="1" /></td>
+          </tr></table>
+        </div>
+      </main>
+      <script>
+        function showCart() {
+          document.getElementById('catalog').style.display = 'none';
+          document.getElementById('cart').style.display = 'block';
+        }
+      </script>
+    </body></html>"""
+
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode("utf-8"))
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        contract = TestContract.from_dict(
+            {
+                "contract_id": "CT-V521-GENERIC",
+                "title": "Generic entity cart check",
+                "raw_goal": "Open a product and confirm the product appears in the cart with quantity 1.",
+                "start_url": f"http://127.0.0.1:{port}/",
+                "subgoals": [
+                    {
+                        "id": "SG-1",
+                        "order": 1,
+                        "kind": "act",
+                        "intent": "Open a product into cart",
+                        "inputs": {},
+                        "postconditions": [
+                            {
+                                "id": "PC-1",
+                                "kind": "text_visible",
+                                "description": "Shopping Cart heading visible",
+                                "expected_signals": ["Shopping Cart"],
+                                "required": True,
+                                "immutable": True,
+                            }
+                        ],
+                        "max_actions": 4,
+                    },
+                    {
+                        "id": "SG-2",
+                        "order": 2,
+                        "kind": "assert",
+                        "intent": "Confirm the product appears in the cart with quantity 1",
+                        "inputs": {},
+                        "postconditions": [
+                            {
+                                "id": "PC-2",
+                                "kind": "text_visible",
+                                "description": "The product name is visible in the cart",
+                                "expected_signals": ["product"],
+                                "required": True,
+                                "immutable": True,
+                            },
+                            {
+                                "id": "PC-3",
+                                "kind": "element_state",
+                                "description": "Quantity input shows value 1",
+                                "expected_signals": ["1"],
+                                "required": True,
+                                "immutable": True,
+                            },
+                        ],
+                        "max_actions": 4,
+                    },
+                ],
+            }
+        )
+
+        def _decider(ctx: TAODeciderContext) -> TAOAction:
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            if ctx.subgoal.id == "SG-1":
+                if "Shopping Cart" in by_name:
+                    return TAOAction(action="subgoal_done", evidence_node_ids=[by_name["Shopping Cart"].node_id])
+                return TAOAction(action="click", node_id=by_name["Ceramic Coffee Mug"].node_id)
+            qty_node = next(el for el in ctx.snapshot.elements if el.role == "textbox")
+            return TAOAction(
+                action="subgoal_done",
+                evidence_node_ids=[by_name["Ceramic Coffee Mug"].node_id, qty_node.node_id],
+            )
+
+        runner = TAORunner(decider=_decider, quiet_ms=50)
+        async with _chromium_page() as page:
+            tr = await runner.run(page, contract)
+
+        assert tr.all_passed is True, f"Expected generic-entity cart binding to pass, got: {tr.failure_reason}"
+        pc2 = tr.contract.subgoals[1].postconditions[0]
+        pc3 = tr.contract.subgoals[1].postconditions[1]
+        assert pc2.verified_evidence is not None
+        assert pc2.verified_evidence["observed_text"] == "Ceramic Coffee Mug"
+        assert pc3.verified_evidence is not None
+        assert pc3.verified_evidence["observed_value"] == "1"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 

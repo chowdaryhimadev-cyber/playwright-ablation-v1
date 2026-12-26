@@ -47,6 +47,9 @@ _ENV_TOKEN_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
 _UNIQUE_SLUG_TOKEN = "{{unique_slug}}"
 _EDITABLE_ROLES: frozenset[str] = frozenset({"textbox", "searchbox", "spinbutton", "combobox"})
 _CONTENT_EVIDENCE_ROLES: frozenset[str] = frozenset({"text", "heading", "alert", "status", "cell", "columnheader"})
+_GENERIC_PLACEHOLDER_SIGNALS: frozenset[str] = frozenset(
+    {"product", "item", "result", "record", "entry", "order", "value", "entity", "name", "title", "message", "text", "confirmation", "details"}
+)
 _ELEMENT_STATE_INTERACTIVE_ROLES: frozenset[str] = frozenset(
     {"combobox", "listbox", "checkbox", "radio", "switch", "textbox", "searchbox", "spinbutton", "button", "link", "dialog", "alertdialog", "table"}
 )
@@ -471,6 +474,7 @@ async def _bind_postcondition_evidence(
     claimed_node_ids: set[str] | None = None,
     env_values: dict[str, str] | None = None,
     filled_keys_in_subgoal: set[str] | None = None,
+    prior_entity_names: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Verify and bind live DOM/URL/network evidence for a single Postcondition."""
     by_id: dict[str, XRayElement] = {el.node_id: el for el in snapshot.elements}
@@ -614,7 +618,13 @@ async def _bind_postcondition_evidence(
         num_hits = re.findall(r"\b(\d+(?:\.\d+)?)\b", pc.description)
         value_signals.extend(num_hits)
 
-    has_concrete_signal = any(_is_concrete_value_signal(s) for s in (pc.expected_signals or []))
+    is_generic_placeholder_pc = bool(pc.expected_signals) and all(
+        str(s).strip().lower() in _GENERIC_PLACEHOLDER_SIGNALS for s in (pc.expected_signals or [])
+    )
+    has_concrete_signal = (not is_generic_placeholder_pc) and any(
+        _is_concrete_value_signal(s) for s in (pc.expected_signals or [])
+    )
+    prior_entities = [p.strip() for p in (prior_entity_names or []) if p and len(p.strip()) >= 4]
     sig_and_desc_lower = f"{' '.join(pc.expected_signals or [])} {pc.description or ''}".lower()
 
     for idx, el in enumerate(candidate_pool):
@@ -637,6 +647,18 @@ async def _bind_postcondition_evidence(
         is_cited = el.node_id in cited_ids
         is_diff_added = el.stable_key in added_keys
         is_content = el.role in _CONTENT_EVIDENCE_ROLES
+        el_name_low = (el.name or "").strip().lower()
+        matches_prior_entity = bool(
+            el_name_low
+            and prior_entities
+            and any(pe.lower() in el_name_low or el_name_low in pe.lower() for pe in prior_entities)
+        )
+        is_cited_generic_entity = (
+            is_cited
+            and bool(el_name_low)
+            and (is_content or el.role in ("link", "row", "listitem"))
+            and (is_generic_placeholder_pc or not pc.expected_signals or matches_prior_entity)
+        )
 
         name_sig_score = _match_signal_score(el.name, pc.expected_signals, runtime_vars, env_values=env_values)
         val_sig_score = (
@@ -651,6 +673,8 @@ async def _bind_postcondition_evidence(
                 role_syn_score = 3
         matched_via_value = is_value_input and val_sig_score > 0 and val_sig_score >= max(name_sig_score, role_syn_score)
         sig_score = val_sig_score if matched_via_value else max(name_sig_score, role_syn_score)
+        if sig_score == 0 and matches_prior_entity and (is_generic_placeholder_pc or not pc.expected_signals):
+            sig_score = 3
 
         # Anti-cross-binding: NEVER reuse a node already claimed by another postcondition unless
         # this postcondition's signals explicitly match that node's text/value.
@@ -658,8 +682,13 @@ async def _bind_postcondition_evidence(
             continue
 
         # Reject bare non-content action controls (e.g. generic buttons/links) for error/text assertions
-        # unless their label or input value explicitly matches expected_signals.
-        if pc.kind in ("error_displayed", "text_visible") and not is_content and sig_score == 0:
+        # unless their label/value matches expected_signals OR the agent explicitly cited a generic/prior entity node.
+        if (
+            pc.kind in ("error_displayed", "text_visible")
+            and not is_content
+            and sig_score == 0
+            and not is_cited_generic_entity
+        ):
             continue
 
         score = sig_score
@@ -668,6 +697,8 @@ async def _bind_postcondition_evidence(
         elif pc.kind == "error_displayed" and el.role in ("alert", "status"):
             score += 4
         elif is_content:
+            score += 2
+        elif is_cited_generic_entity:
             score += 2
         elif is_interactive_state:
             score += 2
@@ -681,9 +712,10 @@ async def _bind_postcondition_evidence(
             # must genuinely match — never fall back to an unrelated visible text node.
             if has_concrete_signal and pc.kind in ("text_visible", "entity_persisted", "element_state"):
                 continue
-            # Allow semantic content or cited interactive-control fallback for abstract hints.
+            # Allow semantic content, cited generic entity, or cited interactive-control fallback for abstract hints.
             if not (
                 (is_content and (is_cited or is_diff_added or (pc.kind == "error_displayed" and el.role == "alert")))
+                or is_cited_generic_entity
                 or (is_interactive_state and (is_cited or is_diff_added))
             ):
                 continue
@@ -917,6 +949,7 @@ class TAORunner:
         turn_records: list[TAOTurnRecord] = []
         subgoal_outcomes: list[dict[str, Any]] = []
         subgoal_aria_snapshots: dict[str, str] = {}
+        prior_entity_names: list[str] = []
         total_vision_fallbacks = 0
         self.last_turn_records = turn_records
         self.last_subgoal_outcomes = subgoal_outcomes
@@ -1184,6 +1217,7 @@ class TAORunner:
                                 claimed_node_ids=claimed_node_ids,
                                 env_values=self._env_values,
                                 filled_keys_in_subgoal=filled_keys_in_sg,
+                                prior_entity_names=prior_entity_names,
                             )
                             if ev is not None:
                                 pc.verified_evidence = ev
@@ -1445,6 +1479,12 @@ class TAORunner:
                         try:
                             if decision.action == "click":
                                 await loc.click(timeout=_DOM_ACTION_TIMEOUT_MS)
+                                if (
+                                    elem is not None
+                                    and elem.role in ("link", "heading", "listitem", "cell", "article")
+                                    and len((elem.name or "").strip()) >= 4
+                                ):
+                                    prior_entity_names.append(elem.name.strip())
                             elif decision.action == "fill":
                                 live_val, sanitized_template, secret_env_var, runtime_var_name = _resolve_input_value(
                                     decision.value or "",

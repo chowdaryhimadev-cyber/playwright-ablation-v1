@@ -269,7 +269,7 @@ def _request_spec_repair(
     else:
         from utils.llm_client import call_llm
 
-        raw = call_llm(prompt, tier="reasoning")
+        raw = call_llm(prompt, tier="reasoning", max_tokens=4096)
 
     parsed = _extract_repair_json(raw)
     diagnosis = str(parsed.get("diagnosis") or "Applied surgical repair").strip()

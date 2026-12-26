@@ -471,8 +471,28 @@ async def call_llm_with_tools(messages: list[dict], tools: list[dict], execute_t
                     raise # For tool loops, fail on non-rate-limit errors
 
 
-def _call_openrouter(prompt: str, model: str = "meta-llama/llama-3.3-70b-instruct", response_schema: dict = None) -> str:
-    """Call OpenRouter — new elite primary. Backoff with retry-after.
+def _parse_affordable_tokens_from_402(exc: Exception) -> int | None:
+    """Extract affordable token budget from OpenRouter HTTP 402 credit-ceiling errors."""
+    import re
+    msg = str(exc)
+    if "402" not in msg and "afford" not in msg.lower():
+        return None
+    m = re.search(r"can only afford\s+(\d+)", msg, re.IGNORECASE)
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except Exception:
+        return None
+
+
+def _call_openrouter(
+    prompt: str,
+    model: str = "meta-llama/llama-3.3-70b-instruct",
+    response_schema: dict = None,
+    max_tokens: int = 1024,
+) -> str:
+    """Call OpenRouter — new elite primary. Backoff with retry-after and 1-retry HTTP 402 max_tokens clamping.
     If response_schema is provided, forces tool-calling format for structured output."""
     from openai import OpenAI, RateLimitError
     
@@ -487,6 +507,8 @@ def _call_openrouter(prompt: str, model: str = "meta-llama/llama-3.3-70b-instruc
         max_retries=0,
     )
     delay  = BASE_DELAY
+    cur_max_tokens = max(256, int(max_tokens or 1024))
+    retried_402 = False
 
     # Claude/OpenRouter prefers explicit JSON instruction but doesn't strictly support `response_format={"type": "json_object"}` natively for all models, so we prompt heavily.
     json_prompt = (
@@ -501,6 +523,7 @@ def _call_openrouter(prompt: str, model: str = "meta-llama/llama-3.3-70b-instruc
                 "model": model,
                 "messages": [{"role": "user", "content": json_prompt}],
                 "temperature": 0.1,
+                "max_tokens": cur_max_tokens,
                 "timeout": _request_timeout(45.0),
             }
             if response_schema:
@@ -542,7 +565,15 @@ def _call_openrouter(prompt: str, model: str = "meta-llama/llama-3.3-70b-instruc
             time.sleep(wait)
             delay = min(delay * 2, MAX_DELAY)
 
-        except Exception:
+        except Exception as exc:
+            affordable = _parse_affordable_tokens_from_402(exc)
+            if not retried_402 and affordable is not None and affordable > 512:
+                clamped = min(cur_max_tokens, max(512, affordable - 128))
+                if clamped < cur_max_tokens:
+                    retried_402 = True
+                    cur_max_tokens = clamped
+                    print(f"[LLMClient] OpenRouter 402 — clamping max_tokens to {cur_max_tokens} (affordable={affordable}) and retrying once...")
+                    continue
             raise
 
 def _call_openrouter_claude(prompt: str) -> str:
@@ -656,6 +687,7 @@ def call_llm(
     override_model: str = None,
     response_schema: dict = None,
     tier: str = "fast",
+    max_tokens: int | None = None,
 ) -> str:
     """
     Primary entry point for all agents.
@@ -692,6 +724,7 @@ def call_llm(
 
     chain: list[tuple[str, callable]] = []
     eff_tier = (tier or "fast").strip().lower()
+    eff_max_tokens = int(max_tokens) if max_tokens is not None else (2048 if eff_tier == "reasoning" else 1024)
     if not override_model:
         if eff_tier == "reasoning":
             override_model = os.getenv("QA_REASONING_MODEL") or os.getenv("QA_LLM_MODEL")
@@ -703,25 +736,25 @@ def call_llm(
         chain.append((f"Anthropic ({anth_model})", lambda p, _m=anth_model: _call_anthropic(p, model=_m, response_schema=response_schema)))
         
     if override_model and os.getenv("OPENROUTER_API_KEY"):
-        chain.append((f"OpenRouter ({override_model})", lambda p, _m=override_model: _call_openrouter(p, model=_m, response_schema=response_schema)))
+        chain.append((f"OpenRouter ({override_model})", lambda p, _m=override_model, _mt=eff_max_tokens: _call_openrouter(p, model=_m, response_schema=response_schema, max_tokens=_mt)))
         for fallback_name, fallback_id in (
             ("OpenRouter (DeepSeek V3.2)", "deepseek/deepseek-v3.2"),
             ("OpenRouter (Qwen3 Coder)", "qwen/qwen3-coder"),
             ("OpenRouter (GPT-4o-mini)", "openai/gpt-4o-mini"),
         ):
             if fallback_id != override_model:
-                chain.append((fallback_name, lambda p, _m=fallback_id: _call_openrouter(p, model=_m, response_schema=response_schema)))
+                chain.append((fallback_name, lambda p, _m=fallback_id, _mt=eff_max_tokens: _call_openrouter(p, model=_m, response_schema=response_schema, max_tokens=_mt)))
     elif os.getenv("OPENROUTER_API_KEY"):
         if eff_tier == "reasoning":
             # Strong reasoning tier for Planning & Self-Correction Repair
-            chain.append(("OpenRouter (GPT-4o)", lambda p: _call_openrouter(p, model="openai/gpt-4o", response_schema=response_schema)))
-            chain.append(("OpenRouter (DeepSeek V3.2)", lambda p: _call_openrouter(p, model="deepseek/deepseek-v3.2", response_schema=response_schema)))
-            chain.append(("OpenRouter (Qwen3 Coder)", lambda p: _call_openrouter(p, model="qwen/qwen3-coder", response_schema=response_schema)))
+            chain.append(("OpenRouter (GPT-4o)", lambda p, _mt=eff_max_tokens: _call_openrouter(p, model="openai/gpt-4o", response_schema=response_schema, max_tokens=_mt)))
+            chain.append(("OpenRouter (DeepSeek V3.2)", lambda p, _mt=eff_max_tokens: _call_openrouter(p, model="deepseek/deepseek-v3.2", response_schema=response_schema, max_tokens=_mt)))
+            chain.append(("OpenRouter (Qwen3 Coder)", lambda p, _mt=eff_max_tokens: _call_openrouter(p, model="qwen/qwen3-coder", response_schema=response_schema, max_tokens=_mt)))
         else:
             # Fast tier for routine TAO turns
-            chain.append(("OpenRouter (DeepSeek V3.2)", lambda p: _call_openrouter(p, model="deepseek/deepseek-v3.2", response_schema=response_schema)))
-            chain.append(("OpenRouter (Qwen3 Coder)", lambda p: _call_openrouter(p, model="qwen/qwen3-coder", response_schema=response_schema)))
-            chain.append(("OpenRouter (DeepSeek V4.1 Flash)", lambda p: _call_openrouter(p, model="deepseek/deepseek-v4.1-flash", response_schema=response_schema)))
+            chain.append(("OpenRouter (DeepSeek V3.2)", lambda p, _mt=eff_max_tokens: _call_openrouter(p, model="deepseek/deepseek-v3.2", response_schema=response_schema, max_tokens=_mt)))
+            chain.append(("OpenRouter (Qwen3 Coder)", lambda p, _mt=eff_max_tokens: _call_openrouter(p, model="qwen/qwen3-coder", response_schema=response_schema, max_tokens=_mt)))
+            chain.append(("OpenRouter (DeepSeek V4.1 Flash)", lambda p, _mt=eff_max_tokens: _call_openrouter(p, model="deepseek/deepseek-v4.1-flash", response_schema=response_schema, max_tokens=_mt)))
 
     if os.getenv("GEMINI_API_KEY"):
         chain.append(("Gemini Flash", lambda p: _call_gemini(p, response_schema=response_schema)))
@@ -772,8 +805,13 @@ def call_llm(
         f"[LLMClient] All providers in fallback chain exhausted. Last error: {last_error}"
     )
 
-def call_multimodal_llm(prompt: str, image_base64: str, model: str = "google/gemini-2.5-flash") -> str:
-    """Call an LLM with both text and image exclusively via OpenRouter cheap vision model."""
+def call_multimodal_llm(
+    prompt: str,
+    image_base64: str,
+    model: str = "google/gemini-2.5-flash",
+    max_tokens: int = 1024,
+) -> str:
+    """Call an LLM with both text and image via OpenRouter vision model with bounded max_tokens and 1-retry 402 clamping."""
     json_prompt = (
         f"{prompt}\n\n"
         "IMPORTANT: Respond ONLY with a valid JSON object. No markdown, no explanation. "
@@ -783,27 +821,36 @@ def call_multimodal_llm(prompt: str, image_base64: str, model: str = "google/gem
     from openai import OpenAI
     or_key = os.getenv("OPENROUTER_API_KEY", "")
     if not or_key:
-        return call_llm(prompt) # fallback if no openrouter key
+        return call_llm(prompt, max_tokens=max_tokens) # fallback if no openrouter key
         
     client = OpenAI(base_url="https://openrouter.ai/api/v1", api_key=or_key, timeout=120.0, max_retries=0)
+    cur_max_tokens = max(256, int(max_tokens or 1024))
     
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=[{
-                "role": "user", 
-                "content": [
-                    {"type": "text", "text": json_prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_base64}"}}
-                ]
-            }],
-            temperature=0.1,
-            max_tokens=8192
-        )
-        text = _strip_markdown(response.choices[0].message.content)
-        _log_llm_interaction(prompt, text, f"Multimodal-OpenRouter-{model}")
-        return text
-    except Exception as e:
-        print(f"[LLMClient] Multimodal OpenRouter Gemini Flash call failed: {e}")
-        return call_llm(prompt)
+    for attempt in range(2):
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[{
+                    "role": "user", 
+                    "content": [
+                        {"type": "text", "text": json_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_base64}"}}
+                    ]
+                }],
+                temperature=0.1,
+                max_tokens=cur_max_tokens,
+            )
+            text = _strip_markdown(response.choices[0].message.content)
+            _log_llm_interaction(prompt, text, f"Multimodal-OpenRouter-{model}")
+            return text
+        except Exception as e:
+            affordable = _parse_affordable_tokens_from_402(e)
+            if attempt == 0 and affordable is not None and affordable > 512:
+                clamped = min(cur_max_tokens, max(512, affordable - 128))
+                if clamped < cur_max_tokens:
+                    cur_max_tokens = clamped
+                    print(f"[LLMClient] Multimodal OpenRouter 402 — clamping max_tokens to {cur_max_tokens} and retrying once...")
+                    continue
+            print(f"[LLMClient] Multimodal OpenRouter call failed: {e}")
+            return call_llm(prompt, max_tokens=cur_max_tokens)
 
