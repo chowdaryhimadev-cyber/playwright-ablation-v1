@@ -2090,6 +2090,176 @@ test('login', async ({ page }) => {
         srv.server_close()
 
 
+def test_v523_emitter_combobox_postcondition_and_action_order_fidelity():
+    """Verify combobox/attr-named visibility postconditions emit `toBeVisible()` (never `toContainText(attrName)`),
+    chronological fill->click order is preserved even if a post-submit duplicate re-fill occurred,
+    and native JS dialog steps emit `page.once("dialog", ...)`."""
+    from agents.explorer_v2.tao_runner import ExecutedTAOStep, TAOExecutionTrace
+    from schemas.execution_plan import TestContract
+    from utils.v4_idiomatic_emitter import emit_idiomatic_spec
+
+    contract = TestContract.from_dict(
+        {
+            "contract_id": "CT-V523-EMIT",
+            "title": "Combobox visibility and chronological order",
+            "raw_goal": "Open form, fill amount, submit, and handle dialog.",
+            "start_url": "http://127.0.0.1:9000/app",
+            "subgoals": [
+                {
+                    "id": "SG-1",
+                    "order": 1,
+                    "kind": "act",
+                    "intent": "Open user selector",
+                    "inputs": {},
+                    "postconditions": [
+                        {
+                            "id": "PC-1",
+                            "kind": "element_state",
+                            "description": "User select dropdown is visible",
+                            "expected_signals": ["dropdown"],
+                            "required": True,
+                            "immutable": True,
+                            "verified_evidence": {
+                                "kind": "element_state",
+                                "node_id": "x2",
+                                "locator_spec": "css=#acctPicker",
+                                "role": "combobox",
+                                "name": "acctPicker",
+                                "name_source": "attr",
+                                "observed_text": "acctPicker",
+                                "states": {"editable": True},
+                                "url": "http://127.0.0.1:9000/app",
+                            },
+                        }
+                    ],
+                    "max_actions": 4,
+                },
+                {
+                    "id": "SG-2",
+                    "order": 2,
+                    "kind": "act",
+                    "intent": "Submit amount and accept dialog",
+                    "inputs": {"amount": "500"},
+                    "postconditions": [
+                        {
+                            "id": "PC-2",
+                            "kind": "text_visible",
+                            "description": "Confirmation message visible",
+                            "expected_signals": ["Saved 500"],
+                            "required": True,
+                            "immutable": True,
+                            "verified_evidence": {
+                                "kind": "text_visible",
+                                "node_id": "x9",
+                                "locator_spec": 'text="Saved 500"',
+                                "role": "text",
+                                "name": "Saved 500",
+                                "name_source": "text",
+                                "observed_text": "Saved 500",
+                                "states": {},
+                                "url": "http://127.0.0.1:9000/app",
+                            },
+                        }
+                    ],
+                    "max_actions": 6,
+                },
+            ],
+        }
+    )
+
+    steps = [
+        ExecutedTAOStep(step_index=1, subgoal_id="SG-1", action="click", locator_spec='role=button[name="Open"]'),
+        ExecutedTAOStep(step_index=2, subgoal_id="SG-2", action="click", locator_spec='role=button[name="Send"]>>nth=0'),
+        ExecutedTAOStep(
+            step_index=3, subgoal_id="SG-2", action="fill", locator_spec='placeholder="amount"', input_template="500"
+        ),
+        ExecutedTAOStep(
+            step_index=4,
+            subgoal_id="SG-2",
+            action="click",
+            locator_spec='role=button[name="Send"]>>nth=1',
+            dialogs_handled=[{"type": "alert", "message": "Item added"}],
+        ),
+        # Trailing post-submit duplicate re-fill must NOT delete step 3 or emit after step 4
+        ExecutedTAOStep(
+            step_index=5, subgoal_id="SG-2", action="fill", locator_spec='placeholder="amount"', input_template="500"
+        ),
+    ]
+    trace = TAOExecutionTrace(
+        contract=contract,
+        steps=steps,
+        subgoal_statuses={"SG-1": "passed", "SG-2": "passed"},
+        all_passed=True,
+    )
+    spec_code = emit_idiomatic_spec(trace)
+
+    assert 'toContainText("acctPicker")' not in spec_code
+    assert 'await expect(page.locator("#acctPicker")).toBeVisible();' in spec_code
+    assert 'page.once("dialog", (dialog) => { void dialog.accept(); });' in spec_code
+
+    idx_tab = spec_code.index('.nth(0).click()')
+    idx_fill = spec_code.index('.fill("500")')
+    idx_submit = spec_code.index('.nth(1).click()')
+    assert idx_tab < idx_fill < idx_submit
+    assert spec_code.count('.fill("500")') == 1
+
+
+@pytest.mark.asyncio
+async def test_v523_zero_delta_click_reports_html5_invalid_field_and_handles_js_dialog():
+    """Verify zero-delta click diagnostics surface native HTML5 `:invalid` validation messages,
+    unnamed ARIA links never steal named probe links, and `PageTelemetryTracker` accepts & records JS dialogs."""
+    from agents.explorer_v2.xray_observer import (
+        PageTelemetryTracker,
+        capture_xray_snapshot,
+        compute_xray_diff,
+        diagnose_zero_delta_click,
+    )
+
+    html = """<!doctype html><html><body>
+      <main>
+        <a href="#slide"><img src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==" /></a>
+        <a href="#" id="add-btn" onclick="alert('Item added!'); return false;">Add item</a>
+        <form onsubmit="document.getElementById('res').textContent='Booked'; return false;">
+          <label for="req-date">Target Date</label>
+          <input id="req-date" type="text" required />
+          <button type="submit" id="sub-btn">Confirm</button>
+        </form>
+        <p id="res"></p>
+      </main>
+    </body></html>"""
+
+    async with _chromium_page() as page:
+        tracker = PageTelemetryTracker(page)
+        try:
+            await page.set_content(html)
+            snap = await capture_xray_snapshot(page)
+            names = [el.name for el in snap.elements]
+            # Unnamed image link must NOT steal "Add item"
+            assert "Add item" in names
+
+            # 1. Zero-delta click on submit with empty `required` field -> reports HTML5 validationMessage
+            sub_el = next(el for el in snap.elements if el.name == "Confirm")
+            await page.locator("#sub-btn").click()
+            tel_1 = tracker.drain_step_telemetry()
+            diag = await diagnose_zero_delta_click(page, sub_el, tel_1)
+            assert "HTML5 form validation blocked submit" in diag
+            assert "Target Date" in diag
+
+            # 2. Clicking `Add item` triggers native JS `alert('Item added!')` -> auto-accepted & recorded as meaningful delta
+            await page.get_by_role("link", name="Add item", exact=True).click()
+            await tracker.wait_for_settle(page, quiet_ms=50, timeout_ms=500)
+            snap_after = await capture_xray_snapshot(page)
+            tel_2 = tracker.drain_step_telemetry()
+            assert len(tel_2.dialogs) == 1
+            assert tel_2.dialogs[0].dialog_type == "alert"
+            assert tel_2.dialogs[0].message == "Item added!"
+            diff_2 = compute_xray_diff(snap, snap_after, tel_2)
+            assert diff_2.has_meaningful_delta is True
+        finally:
+            tracker.detach()
+
+
+
 
 
 

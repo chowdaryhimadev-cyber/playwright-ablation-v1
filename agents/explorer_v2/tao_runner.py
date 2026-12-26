@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 
 from agents.explorer_v2.xray_observer import (
+    DialogEvent,
     NetworkResponseEvent,
     PageTelemetryTracker,
     StepTelemetry,
@@ -24,6 +25,7 @@ from agents.explorer_v2.xray_observer import (
     capture_som_screenshot_base64,
     capture_xray_snapshot,
     compute_xray_diff,
+    diagnose_zero_delta_click,
     format_for_llm,
     resolve_xray_locator,
 )
@@ -210,6 +212,7 @@ class ExecutedTAOStep(BaseModel):
     after_url: str = ""
     has_meaningful_delta: bool = True
     telemetry_statuses: list[dict[str, Any]] = Field(default_factory=list)
+    dialogs_handled: list[dict[str, str]] = Field(default_factory=list)
 
 
 TAOTurnOutcome = Literal[
@@ -483,9 +486,19 @@ async def _bind_postcondition_evidence(
     env_values: dict[str, str] | None = None,
     filled_keys_in_subgoal: set[str] | None = None,
     prior_entity_names: list[str] | None = None,
+    subgoal_dialogs: list[DialogEvent] | None = None,
 ) -> dict[str, Any] | None:
     """Verify and bind live DOM/URL/network evidence for a single Postcondition."""
     by_id: dict[str, XRayElement] = {el.node_id: el for el in snapshot.elements}
+
+    if pc.kind == "dialog_handled" and subgoal_dialogs:
+        last_dlg = subgoal_dialogs[-1]
+        return {
+            "kind": "dialog_handled",
+            "dialog_type": last_dlg.dialog_type,
+            "dialog_message": last_dlg.message,
+            "url": snapshot.url,
+        }
 
     if pc.kind == "url_matches":
         url_path = urlsplit(snapshot.url).path or "/"
@@ -885,6 +898,7 @@ def _summarize_telemetry(tel: StepTelemetry | None) -> dict[str, Any]:
         return {}
     return {
         "responses": [f"{r.method} {r.path} -> {r.status}" for r in tel.responses],
+        "dialogs": [f'{d.dialog_type}("{d.message}")' for d in tel.dialogs],
         "console_errors": list(tel.console_errors),
         "failed_requests": [f"{f.method} {f.path} -> {f.error_text}" for f in tel.failed_requests],
     }
@@ -1036,6 +1050,7 @@ class TAORunner:
                 subgoal_start_url = page.url
                 actions_taken_in_sg: list[str] = []
                 subgoal_responses: list[NetworkResponseEvent] = []
+                subgoal_dialogs: list[DialogEvent] = []
                 subgoal_added_keys: set[str] = set()
                 filled_keys_in_sg: set[str] = set()
                 zero_delta_counts: dict[tuple[str, str], int] = {}
@@ -1249,6 +1264,7 @@ class TAORunner:
                                 env_values=self._env_values,
                                 filled_keys_in_subgoal=filled_keys_in_sg,
                                 prior_entity_names=prior_entity_names,
+                                subgoal_dialogs=subgoal_dialogs,
                             )
                             if ev is not None:
                                 pc.verified_evidence = ev
@@ -1730,6 +1746,7 @@ class TAORunner:
                     after = await capture_xray_snapshot(page)
                     step_tel = tracker.drain_step_telemetry()
                     subgoal_responses.extend(step_tel.responses)
+                    subgoal_dialogs.extend(step_tel.dialogs)
                     diff = compute_xray_diff(before, after, step_tel)
                     for added_el in diff.added:
                         subgoal_added_keys.add(added_el.stable_key)
@@ -1792,15 +1809,23 @@ class TAORunner:
                         zero_delta_counts.pop(sig_key, None)
                         consecutive_zero_delta_turns = 0
 
-                    # Universal same-form empty-input hint when submit click/Enter stays on the exact same URL
-                    # (skip when subgoal expects an error banner on the same page and a real delta occurred).
-                    expects_error_here = any(pc.kind == "error_displayed" for pc in sg.postconditions)
+                    # Universal zero-delta / blocked-submit click diagnostics (HTML5 :invalid, hit-point occlusion, JS dialogs)
                     same_path_after_submit = (
                         (decision.action == "click" or (decision.action == "press" and (decision.key or "").lower() == "enter"))
                         and urlsplit(after.url).path == urlsplit(before.url).path
-                        and (not expects_error_here or not diff.has_meaningful_delta)
                     )
-                    if same_path_after_submit and turn_outcome != "loop_broken":
+                    if (decision.action == "click" and not diff.has_meaningful_delta) or same_path_after_submit:
+                        click_diag = await diagnose_zero_delta_click(page, elem, step_tel)
+                        if not diff.has_meaningful_delta or "HTML5 form validation blocked submit" in click_diag or "JS dialog handled" in click_diag:
+                            if not recoverable_feedback:
+                                recoverable_feedback = click_diag
+                            else:
+                                recoverable_feedback = f"{recoverable_feedback} {click_diag}"
+                            if not diff.has_meaningful_delta and not turn_err:
+                                turn_err = click_diag
+
+                    # Universal same-form empty-input hint ONLY when zero delta occurred (never after a successful SPA submit that reset inputs!)
+                    if same_path_after_submit and not diff.has_meaningful_delta and turn_outcome != "loop_broken":
                         empty_editable = [
                             f'{el.node_id} "{el.name or el.role}"'
                             for el in after.elements
@@ -1817,8 +1842,8 @@ class TAORunner:
                                 recoverable_feedback = hint_msg
                             else:
                                 recoverable_feedback = f"{recoverable_feedback} {hint_msg}"
-                            if not diff.has_meaningful_delta:
-                                recoverable_errors.append(hint_msg)
+                            recoverable_errors.append(hint_msg)
+                            if not turn_err:
                                 turn_err = hint_msg
 
                     _append_turn(
@@ -1862,6 +1887,10 @@ class TAORunner:
                             telemetry_statuses=[
                                 {"method": r.method, "path": r.path, "status": r.status}
                                 for r in step_tel.responses
+                            ],
+                            dialogs_handled=[
+                                {"type": d.dialog_type, "message": d.message}
+                                for d in step_tel.dialogs
                             ],
                         )
                     )

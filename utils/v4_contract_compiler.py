@@ -443,7 +443,13 @@ def _build_assertion_for_postcondition(
         )
 
     obs_text = str(ev.get("observed_text") or "").strip()
-    if obs_text:
+    ev_role = str(ev.get("role") or "").lower()
+    ev_src = str(ev.get("name_source") or "").lower()
+    is_form_or_synthetic_name = (
+        ev_role in ("combobox", "listbox", "textbox", "searchbox", "spinbutton", "checkbox", "radio", "switch")
+        or ev_src in ("attr", "icon_class", "tooltip", "placeholder", "none")
+    )
+    if obs_text and not is_form_or_synthetic_name:
         return AssertionIR(
             obligation_id="O1",
             provenance=ProvenanceTag.EXPLICIT_INTENT,

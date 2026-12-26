@@ -241,8 +241,14 @@ def _build_dom_assertion_spec(
         return (matcher, loc_expr, ""), f"await expect({loc_expr}).{matcher}();"
 
     obs_text = str(ev.get("observed_text") or "").strip()
-    if obs_text:
-        if ev.get("name_source") == "aria":
+    ev_role = str(ev.get("role") or "").lower()
+    ev_src = str(ev.get("name_source") or "").lower()
+    is_form_or_synthetic_name = (
+        ev_role in ("combobox", "listbox", "textbox", "searchbox", "spinbutton", "checkbox", "radio", "switch")
+        or ev_src in ("attr", "icon_class", "tooltip", "placeholder", "none")
+    )
+    if obs_text and not is_form_or_synthetic_name:
+        if ev_src == "aria":
             return (
                 ("toHaveAccessibleName", loc_expr, obs_text),
                 f"await expect({loc_expr}).toHaveAccessibleName({_ts_str(obs_text)});",
@@ -296,8 +302,9 @@ def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
 
     for sg in contract.subgoals:
         raw_sg_steps = steps_by_sg.get(sg.id) or []
-        # Prune failed zero-delta exploration clicks (e.g. blocked submit while required field was empty)
-        # and redundant earlier fills overwritten on the exact same locator before any effective click.
+        # Prune failed zero-delta exploration clicks (e.g. blocked submit while required field was empty),
+        # fills overwritten on the exact same locator BEFORE any intermediate state-mutating action,
+        # and trailing post-submit duplicate re-fills of an already-submitted (locator, value) with no subsequent submit.
         sg_steps: list[ExecutedTAOStep] = []
         for idx_s, st in enumerate(raw_sg_steps):
             if st.action == "scroll":
@@ -305,11 +312,43 @@ def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
             if st.action == "click" and not st.has_meaningful_delta:
                 continue
             if st.action == "fill" and st.locator_spec:
-                overwritten_later = any(
-                    later.action == "fill" and later.locator_spec == st.locator_spec
-                    for later in raw_sg_steps[idx_s + 1 :]
-                )
-                if overwritten_later:
+                overwritten_before_action = False
+                for later in raw_sg_steps[idx_s + 1 :]:
+                    if later.action == "scroll" or (later.action == "click" and not later.has_meaningful_delta):
+                        continue
+                    if later.action == "fill" and later.locator_spec == st.locator_spec:
+                        overwritten_before_action = True
+                        break
+                    if later.action != "fill":
+                        break
+                if overwritten_before_action:
+                    continue
+                prior_effective = [
+                    prev
+                    for prev in raw_sg_steps[:idx_s]
+                    if prev.action != "scroll" and not (prev.action == "click" and not prev.has_meaningful_delta)
+                ]
+                later_effective = [
+                    lat
+                    for lat in raw_sg_steps[idx_s + 1 :]
+                    if lat.action != "scroll" and not (lat.action == "click" and not lat.has_meaningful_delta)
+                ]
+                has_later_submit = any(lat.action in ("click", "press", "select") for lat in later_effective)
+                already_submitted_same_fill = False
+                if not has_later_submit:
+                    seen_same_fill = False
+                    for prev in prior_effective:
+                        if (
+                            prev.action == "fill"
+                            and prev.locator_spec == st.locator_spec
+                            and prev.input_template == st.input_template
+                            and prev.secret_env_var == st.secret_env_var
+                        ):
+                            seen_same_fill = True
+                        elif seen_same_fill and prev.action in ("click", "press"):
+                            already_submitted_same_fill = True
+                            break
+                if already_submitted_same_fill:
                     continue
             sg_steps.append(st)
         step_title = f"{sg.id}: {sg.intent}"
@@ -330,6 +369,8 @@ def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
             action_expr = _step_action_expr(st)
             if st.action == "click" and st.locator_spec:
                 lines.append(f"    await expect({_ts_locator_expr(st.locator_spec)}).toBeVisible();")
+            if getattr(st, "dialogs_handled", None):
+                lines.append('    page.once("dialog", (dialog) => { void dialog.accept(); });')
             attached_net_pcs = net_pcs_by_step.get(idx) or []
             if attached_net_pcs:
                 # Wrap the triggering action in Promise.all([page.waitForResponse(...), trigger])

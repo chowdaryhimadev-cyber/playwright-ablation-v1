@@ -471,6 +471,12 @@ async def call_llm_with_tools(messages: list[dict], tools: list[dict], execute_t
                     raise # For tool loops, fail on non-rate-limit errors
 
 
+def _is_insufficient_credits_402(exc: Exception) -> bool:
+    """Return True when OpenRouter fails with HTTP 402 wallet exhaustion (`Insufficient credits`)."""
+    msg = str(exc).lower()
+    return "402" in msg and ("insufficient credits" in msg or "openrouter_credits" in msg)
+
+
 def _parse_affordable_tokens_from_402(exc: Exception) -> int | None:
     """Extract affordable token budget from OpenRouter HTTP 402 credit-ceiling errors."""
     import re
@@ -766,7 +772,10 @@ def call_llm(
         raise RuntimeError("[LLMClient] No providers configured! Checked ANTHROPIC_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY, GROQ_API_KEY in .env.")
 
     last_error = None
+    skip_openrouter = False
     for provider_name, provider_fn in chain:
+        if skip_openrouter and provider_name.startswith("OpenRouter ("):
+            continue
         # Each adapter owns retries; replaying it here multiplies requests.
         try:
             res = provider_fn(prompt)
@@ -793,7 +802,14 @@ def call_llm(
             return res
         except Exception as exc:
             last_error = exc
-            print(f"[LLMClient] {provider_name} exhausted or failed. Trying next provider...")
+            if provider_name.startswith("OpenRouter (") and _is_insufficient_credits_402(exc):
+                skip_openrouter = True
+                print(
+                    "[LLMClient] openrouter_credits_exhausted_falling_back: OpenRouter returned HTTP 402 Insufficient credits; "
+                    "skipping remaining OpenRouter entries and falling back to next configured provider..."
+                )
+            else:
+                print(f"[LLMClient] {provider_name} exhausted or failed. Trying next provider...")
 
     if isinstance(last_error, StructuredOutputError):
         raise StructuredOutputError(str(last_error)) from None
@@ -851,6 +867,24 @@ def call_multimodal_llm(
                     cur_max_tokens = clamped
                     print(f"[LLMClient] Multimodal OpenRouter 402 — clamping max_tokens to {cur_max_tokens} and retrying once...")
                     continue
-            print(f"[LLMClient] Multimodal OpenRouter call failed: {e}")
+            if _is_insufficient_credits_402(e):
+                print("[LLMClient] openrouter_credits_exhausted_falling_back: Multimodal OpenRouter hit HTTP 402; checking Gemini vision / fallback...")
+            else:
+                print(f"[LLMClient] Multimodal OpenRouter call failed: {e}")
+            gem_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+            if gem_key and "Example" not in gem_key:
+                try:
+                    import base64 as _b64
+                    import google.generativeai as genai
+
+                    genai.configure(api_key=gem_key)
+                    g_model = genai.GenerativeModel("gemini-2.5-flash")
+                    img_part = {"mime_type": "image/png", "data": _b64.b64decode(image_base64)}
+                    g_resp = g_model.generate_content([json_prompt, img_part], request_options={"retry": None, "timeout": _request_timeout(60.0)})
+                    g_txt = _strip_markdown(g_resp.text)
+                    _log_llm_interaction(prompt, g_txt, "Multimodal-Gemini-2.5-Flash")
+                    return g_txt
+                except Exception as ge:
+                    print(f"[LLMClient] Multimodal Gemini fallback failed: {ge}")
             return call_llm(prompt, max_tokens=cur_max_tokens)
 

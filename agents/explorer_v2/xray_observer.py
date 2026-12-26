@@ -106,13 +106,22 @@ class NetworkFailureEvent:
 
 
 @dataclass(frozen=True)
+class DialogEvent:
+    """Native JavaScript dialog (`alert`, `confirm`, `prompt`, `beforeunload`) observed and accepted during a step."""
+
+    dialog_type: str
+    message: str
+
+
+@dataclass(frozen=True)
 class StepTelemetry:
-    """Network responses, failed requests, and console/page errors drained after an action."""
+    """Network responses, failed requests, native dialogs, and console/page errors drained after an action."""
 
     responses: list[NetworkResponseEvent] = field(default_factory=list)
     failed_requests: list[NetworkFailureEvent] = field(default_factory=list)
     console_errors: list[str] = field(default_factory=list)
     page_errors: list[str] = field(default_factory=list)
+    dialogs: list[DialogEvent] = field(default_factory=list)
 
     @property
     def has_non_get_response(self) -> bool:
@@ -770,10 +779,18 @@ def _build_elements_from_aria_and_probe(
                 if p.get("role") == role and (p.get("name") or "").strip().lower() == norm_name:
                     used_probe_indices.add(idx)
                     return p
-        # Pass 2: exact role + zone match for unnamed or dynamically named controls (e.g. textbox/combobox/spinbutton)
+        # Pass 2: exact role + zone match ONLY for genuinely unnamed probe controls (never steal a named probe link/button!)
         if not norm_name:
             for idx, p in enumerate(probe_items):
                 if idx in used_probe_indices:
+                    continue
+                p_has_accessible_name = bool((p.get("name") or "").strip()) and p.get("name_source") in (
+                    "text",
+                    "aria",
+                    "label",
+                    "svg_title",
+                )
+                if p_has_accessible_name:
                     continue
                 if p.get("role") == role and (p.get("zone") == zone or zone == "main"):
                     used_probe_indices.add(idx)
@@ -1200,6 +1217,7 @@ class PageTelemetryTracker:
         self._failed_requests: list[NetworkFailureEvent] = []
         self._console_errors: list[str] = []
         self._page_errors: list[str] = []
+        self._dialogs: list[DialogEvent] = []
 
         if page is not None:
             self.attach(page)
@@ -1229,6 +1247,7 @@ class PageTelemetryTracker:
         page.on("requestfailed", self._on_request_failed)
         page.on("console", self._on_console)
         page.on("pageerror", self._on_page_error)
+        page.on("dialog", self._on_dialog)
         return self
 
     def detach(self) -> None:
@@ -1243,6 +1262,7 @@ class PageTelemetryTracker:
             ("requestfailed", self._on_request_failed),
             ("console", self._on_console),
             ("pageerror", self._on_page_error),
+            ("dialog", self._on_dialog),
         ):
             try:
                 page.remove_listener(evt, fn)
@@ -1334,6 +1354,21 @@ class PageTelemetryTracker:
             first_line = txt.splitlines()[0].strip()
             self._page_errors.append(first_line[:300])
 
+    def _on_dialog(self, dialog: Any) -> None:
+        dtype = str(getattr(dialog, "type", "alert") or "alert")
+        if callable(getattr(dialog, "type", None)):
+            dtype = str(dialog.type() or "alert")
+        msg = str(getattr(dialog, "message", "") or "")
+        if callable(getattr(dialog, "message", None)):
+            msg = str(dialog.message() or "")
+        self._dialogs.append(DialogEvent(dialog_type=dtype.lower(), message=msg.strip()[:240]))
+        self._last_activity_ts = time.monotonic()
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(dialog.accept())
+        except Exception:
+            pass
+
     async def wait_for_settle(
         self,
         page: Any | None = None,
@@ -1357,18 +1392,79 @@ class PageTelemetryTracker:
             await asyncio.sleep(poll_s)
 
     def drain_step_telemetry(self) -> StepTelemetry:
-        """Return and clear all network/console/page events accumulated since the previous drain."""
+        """Return and clear all network/console/page/dialog events accumulated since the previous drain."""
         step = StepTelemetry(
             responses=list(self._responses),
             failed_requests=list(self._failed_requests),
             console_errors=list(self._console_errors),
             page_errors=list(self._page_errors),
+            dialogs=list(self._dialogs),
         )
         self._responses.clear()
         self._failed_requests.clear()
         self._console_errors.clear()
         self._page_errors.clear()
+        self._dialogs.clear()
         return step
+
+
+async def diagnose_zero_delta_click(
+    page: Any,
+    element: XRayElement | None,
+    telemetry: StepTelemetry | None = None,
+) -> str:
+    """Inspect native HTML5 `:invalid` form validation, hit-point occlusion, and JS dialogs after a same-URL/zero-delta click."""
+    bbox = list(element.bbox) if (element is not None and element.bbox[2] >= 2 and element.bbox[3] >= 2) else None
+    probe_js = """(bbox) => {
+      const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+      const invalids = Array.from(document.querySelectorAll('input:invalid, select:invalid, textarea:invalid'))
+        .filter((el) => {
+          const st = window.getComputedStyle(el);
+          return !el.hidden && st.display !== 'none' && st.visibility !== 'hidden';
+        })
+        .slice(0, 4)
+        .map((el) => {
+          const lbl = (el.labels && el.labels.length)
+            ? clean(Array.from(el.labels).map((l) => l.textContent).join(' '))
+            : clean(el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || el.id || el.tagName);
+          return `${lbl}: "${clean(el.validationMessage || 'invalid')}"`;
+        });
+      let hitDesc = '';
+      if (Array.isArray(bbox) && bbox.length === 4) {
+        const cx = Math.max(0, Math.min((window.innerWidth || 1280) - 1, bbox[0] + bbox[2] * 0.5));
+        const cy = Math.max(0, Math.min((window.innerHeight || 720) - 1, bbox[1] + bbox[3] * 0.5));
+        const hit = document.elementFromPoint(cx, cy);
+        if (hit) {
+          const htag = hit.tagName ? hit.tagName.toLowerCase() : '';
+          const hrole = clean(hit.getAttribute && hit.getAttribute('role'));
+          const hcls = typeof hit.className === 'string' ? clean(hit.className).slice(0, 50) : '';
+          hitDesc = `${htag}${hrole ? '[role=' + hrole + ']' : ''}${hit.id ? '#' + hit.id : ''}${hcls ? '.' + hcls.split(' ')[0] : ''}`;
+        }
+      }
+      return { url: window.location.href, invalids, hitDesc };
+    }"""
+    parts: list[str] = []
+    if telemetry and telemetry.dialogs:
+        d_str = "; ".join(f'{d.dialog_type}("{d.message}") [accepted]' for d in telemetry.dialogs)
+        parts.append(f"JS dialog handled: {d_str}")
+    try:
+        res = await page.evaluate(probe_js, bbox)
+        invalids = res.get("invalids") or []
+        if invalids:
+            parts.append(
+                "HTML5 form validation blocked submit on invalid/empty field(s): ["
+                + "; ".join(str(x) for x in invalids)
+                + "] — fill the required field cleanly (and press Escape/Tab if a popup/datepicker cleared or obscured it) before clicking submit."
+            )
+        hit_desc = str(res.get("hitDesc") or "")
+        if hit_desc and element is not None and element.tag and not hit_desc.startswith(element.tag.lower()):
+            parts.append(f"Click target center currently hits `{hit_desc}` at url={res.get('url', '')}.")
+        elif not parts:
+            parts.append(f"Click produced zero DOM/URL delta at url={res.get('url', '')}.")
+    except Exception:
+        if not parts:
+            parts.append("Click produced zero DOM/URL delta.")
+    return " ".join(parts)
 
 
 def _diff_element_pair(before_el: XRayElement, after_el: XRayElement) -> dict[str, tuple[Any, Any]]:
@@ -1462,12 +1558,14 @@ def compute_xray_diff(
     removed = [el for el in before.elements if el.stable_key not in matched_before_keys]
 
     non_get_fired = bool(telemetry and telemetry.has_non_get_response)
+    dialog_fired = bool(telemetry and telemetry.dialogs)
     has_meaningful_delta = bool(
         url_changed is not None
         or added
         or removed
         or changed
         or non_get_fired
+        or dialog_fired
     )
 
     return XRayDiff(
@@ -1522,8 +1620,12 @@ def format_for_llm(
         or telemetry.failed_requests
         or telemetry.console_errors
         or telemetry.page_errors
+        or telemetry.dialogs
     ):
         lines.append("[TELEMETRY]")
+        if telemetry.dialogs:
+            dlg_items = [f'{d.dialog_type}("{d.message}") [accepted]' for d in telemetry.dialogs]
+            lines.append("  DIALOG: " + " | ".join(dlg_items))
         if telemetry.responses or telemetry.failed_requests:
             net_items = [
                 f"{r.method} {r.path} -> {r.status} {'OK' if r.ok else 'ERR'} ({r.duration_ms}ms)"
