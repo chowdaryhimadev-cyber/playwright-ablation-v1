@@ -1501,6 +1501,56 @@ async def diagnose_zero_delta_click(
     return " ".join(parts)
 
 
+async def diagnose_click_interception(
+    page: Any,
+    element: XRayElement | None,
+) -> dict[str, Any]:
+    """Inspect `document.activeElement` and floating popover/datepicker/menu overlays covering `element`."""
+    bbox = list(element.bbox) if (element is not None and element.bbox[2] >= 2 and element.bbox[3] >= 2) else None
+    probe_js = """(bbox) => {
+      const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+      const ae = document.activeElement;
+      const activeDesc = ae && ae !== document.body
+        ? `${ae.tagName.toLowerCase()}${ae.id ? '#' + ae.id : ''}${ae.getAttribute('name') ? '[name=' + ae.getAttribute('name') + ']' : ''}`
+        : '';
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 720;
+      const overlays = [];
+      for (const el of Array.from(document.querySelectorAll('[role="dialog"], [role="listbox"], [role="grid"], [role="menu"], table, div'))) {
+        const st = window.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
+        const pos = st.position;
+        const isRoleOverlay = ['dialog', 'listbox', 'grid', 'menu'].includes((el.getAttribute('role') || '').toLowerCase());
+        const isFloating = (pos === 'fixed' || pos === 'absolute') && (parseInt(st.zIndex, 10) > 0 || el.tagName.toLowerCase() === 'table' || Boolean(el.querySelector('table')));
+        if (!isRoleOverlay && !isFloating) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 40 || r.height < 40 || r.right <= 0 || r.left >= vw || r.bottom <= 0 || r.top >= vh) continue;
+        let coversTarget = false;
+        if (Array.isArray(bbox) && bbox.length === 4) {
+          const cx = bbox[0] + bbox[2] * 0.5;
+          const cy = bbox[1] + bbox[3] * 0.5;
+          coversTarget = cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom;
+        }
+        if (coversTarget || isRoleOverlay) {
+          const cls = typeof el.className === 'string' ? clean(el.className).split(' ')[0] : '';
+          overlays.push(`${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}${cls ? '.' + cls : ''}${coversTarget ? ' (covers target)' : ''}`);
+          if (overlays.length >= 3) break;
+        }
+      }
+      return { activeElement: activeDesc, overlays };
+    }"""
+    try:
+        res = await page.evaluate(probe_js, bbox)
+        if isinstance(res, dict):
+            return {
+                "active_element": str(res.get("activeElement") or ""),
+                "overlays": list(res.get("overlays") or []),
+            }
+    except Exception:
+        pass
+    return {"active_element": "", "overlays": []}
+
+
 def _diff_element_pair(before_el: XRayElement, after_el: XRayElement) -> dict[str, tuple[Any, Any]]:
     changes: dict[str, tuple[Any, Any]] = {}
     if before_el.name != after_el.name:

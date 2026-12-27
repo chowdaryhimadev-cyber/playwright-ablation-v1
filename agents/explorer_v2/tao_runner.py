@@ -25,6 +25,7 @@ from agents.explorer_v2.xray_observer import (
     capture_som_screenshot_base64,
     capture_xray_snapshot,
     compute_xray_diff,
+    diagnose_click_interception,
     diagnose_zero_delta_click,
     format_for_llm,
     resolve_xray_locator,
@@ -1067,6 +1068,7 @@ class TAORunner:
                 eff_max_actions = sg.max_actions
                 max_turns = eff_max_actions + 4
                 vision_fallbacks_in_sg = 0
+                eff_max_vision_fallbacks = self._max_vision_fallbacks_per_subgoal
                 vision_bonus_applied = False
                 consecutive_zero_delta_turns = 0
                 total_errors_or_missing_in_sg = 0
@@ -1078,7 +1080,7 @@ class TAORunner:
                     turn_vision_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning", "subgoal_blocked"] | None = None
                     if (
                         pending_vision_trigger is None
-                        and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal
+                        and vision_fallbacks_in_sg < eff_max_vision_fallbacks
                         and turn_guard >= max(4, eff_max_actions - 2)
                         and executed_count >= max(3, eff_max_actions - 2)
                     ):
@@ -1113,7 +1115,7 @@ class TAORunner:
                     decision: TAOAction | None = None
                     if (
                         pending_vision_trigger is not None
-                        and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal
+                        and vision_fallbacks_in_sg < eff_max_vision_fallbacks
                         and (self._vision_decider is not None or isinstance(self._decider, LLMTAODecider))
                     ):
                         fired_trigger = pending_vision_trigger
@@ -1463,7 +1465,7 @@ class TAORunner:
                             recoverable_errors.append(msg)
                             recoverable_feedback = msg
                             total_errors_or_missing_in_sg += 1
-                            if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                            if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < eff_max_vision_fallbacks:
                                 pending_vision_trigger = pending_vision_trigger or "repeated_error"
                             continue
                         elem = before_by_id[decision.node_id]
@@ -1616,7 +1618,7 @@ class TAORunner:
                             recoverable_errors.append(msg)
                             recoverable_feedback = msg
                             total_errors_or_missing_in_sg += 1
-                            if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                            if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < eff_max_vision_fallbacks:
                                 pending_vision_trigger = pending_vision_trigger or "repeated_error"
                             continue
 
@@ -1655,8 +1657,44 @@ class TAORunner:
                                 elif secret_env_var is None and runtime_var_name is None and actual_label:
                                     sanitized_template = actual_label
                         except Exception as act_exc:
-                            first_line = str(act_exc).splitlines()[0][:240] if str(act_exc) else type(act_exc).__name__
+                            raw_err = str(act_exc)
+                            err_lines = [ln.strip() for ln in raw_err.splitlines() if ln.strip()]
+                            first_line = err_lines[0][:240] if err_lines else type(act_exc).__name__
+                            intercept_lines = [
+                                ln[:220]
+                                for ln in err_lines[1:]
+                                if any(
+                                    tok in ln.lower()
+                                    for tok in (
+                                        "intercepts pointer events",
+                                        "element is not visible",
+                                        "outside of the viewport",
+                                        "element is disabled",
+                                        "waiting for",
+                                    )
+                                )
+                            ][:2]
                             action_err = f"Playwright {decision.action} failed: {type(act_exc).__name__}: {first_line}"
+                            if intercept_lines:
+                                action_err += " | Call log: " + " ; ".join(intercept_lines)
+                            if decision.action == "click":
+                                ic_info = await diagnose_click_interception(page, elem)
+                                active_el = ic_info.get("active_element") or ""
+                                overlays = ic_info.get("overlays") or []
+                                is_intercepted = any("intercepts pointer events" in ln.lower() for ln in intercept_lines) or bool(overlays)
+                                if active_el or overlays:
+                                    action_err += f" | activeElement={active_el or 'none'} overlays={overlays}"
+                                if is_intercepted:
+                                    action_err += (
+                                        ' | Blocking overlay/popover detected: Escape may not close it. '
+                                        'Many datepickers and dropdowns only close on blur—try `press` with `key: "Tab"` (or `"Enter"`) '
+                                        'OR click a neutral non-interactive area (like a visible page heading outside the popup) to dismiss it, '
+                                        'then verify any previously filled field still holds its value.'
+                                    )
+                                    if eff_max_vision_fallbacks < 2:
+                                        eff_max_vision_fallbacks = 2
+                                    if vision_fallbacks_in_sg < eff_max_vision_fallbacks:
+                                        pending_vision_trigger = pending_vision_trigger or "repeated_error"
 
                         if action_err is not None:
                             _append_turn(
@@ -1675,7 +1713,7 @@ class TAORunner:
                             recoverable_errors.append(action_err)
                             recoverable_feedback = action_err
                             total_errors_or_missing_in_sg += 1
-                            if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                            if total_errors_or_missing_in_sg >= 2 and vision_fallbacks_in_sg < eff_max_vision_fallbacks:
                                 pending_vision_trigger = pending_vision_trigger or "repeated_error"
                             continue
                     else:
@@ -1819,8 +1857,25 @@ class TAORunner:
                         if vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
                             pending_vision_trigger = "loop_broken"
                     elif not diff.has_meaningful_delta:
-                        consecutive_zero_delta_turns += 1
-                        if consecutive_zero_delta_turns >= 2 and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal:
+                        if turn_vision_used:
+                            if eff_max_vision_fallbacks < 2:
+                                eff_max_vision_fallbacks = 2
+                            consecutive_zero_delta_turns = 0
+                        else:
+                            consecutive_zero_delta_turns += 1
+                        if decision.action == "press" and (decision.key or "").lower() == "escape":
+                            ic_info = await diagnose_click_interception(page, None)
+                            if ic_info.get("overlays") or ic_info.get("active_element"):
+                                esc_hint = (
+                                    f"Escape did NOT close the blocking overlay (activeElement={ic_info.get('active_element') or 'none'}, "
+                                    f"overlays={ic_info.get('overlays') or []}). Many datepickers and dropdowns only close on blur—"
+                                    'try `press` with `key: "Tab"` (or `"Enter"`) OR click a neutral non-interactive area '
+                                    "(like a visible page heading outside the popup) to dismiss it, then verify the previously filled field still holds its value."
+                                )
+                                recoverable_feedback = f"{recoverable_feedback} {esc_hint}".strip()
+                                if not turn_vision_used and vision_fallbacks_in_sg < eff_max_vision_fallbacks:
+                                    pending_vision_trigger = pending_vision_trigger or "zero_delta"
+                        if consecutive_zero_delta_turns >= 2 and vision_fallbacks_in_sg < eff_max_vision_fallbacks:
                             pending_vision_trigger = pending_vision_trigger or "zero_delta"
                         zero_delta_counts[sig_key] = zero_delta_counts.get(sig_key, 0) + 1
                         if zero_delta_counts[sig_key] >= 2:

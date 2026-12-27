@@ -2513,6 +2513,115 @@ async def test_v524_subgoal_blocked_triggers_vision_and_emitter_guards_tab_switc
         srv.server_close()
 
 
+@pytest.mark.asyncio
+async def test_v525_stubborn_popover_dismissal_via_tab_and_emitter_preservation(tmp_path):
+    """Verify a floating datepicker popup that ignores Escape and closes on Tab/blur:
+    1) reports exact pointer-interception telemetry + Tab/blur dismissal hint,
+    2) dismisses cleanly via `press('Tab')` so the covered radio button becomes clickable,
+    3) preserves `await page.keyboard.press("Tab");` in the emitted `.spec.ts` passing the single AST gate."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from schemas.execution_plan import TestContract
+    from utils.v4_idiomatic_emitter import emit_and_validate_v4_idiomatic
+
+    html = """<!doctype html><html><body style="padding:24px;font-family:sans-serif;">
+      <main>
+        <h1>Schedule Form</h1>
+        <label for="dt">Visit Date</label>
+        <input id="dt" type="text" onfocus="openPop()" onblur="closePop()" />
+        <div id="pop" role="dialog" style="display:none;position:fixed;left:16px;top:64px;width:280px;height:140px;background:#fff;border:2px solid #333;z-index:999;">
+          <table><tr><td class="day">28</td><td class="day">29</td><td class="day">30</td></tr></table>
+        </div>
+        <div style="margin-top:20px;">
+          <label><input id="opt-b" type="radio" name="tier" value="Standard" /> Standard Tier</label>
+        </div>
+        <button id="next-btn" type="button" style="margin-top:40px;">Next</button>
+      </main>
+      <script>
+        function openPop() { document.getElementById('pop').style.display = 'block'; }
+        function closePop() { document.getElementById('pop').style.display = 'none'; }
+        document.getElementById('dt').addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') { e.preventDefault(); }
+        });
+      </script>
+    </body></html>"""
+
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode("utf-8"))
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        contract = TestContract.from_dict(
+            {
+                "contract_id": "CT-V525-POPOVER",
+                "title": "Stubborn datepicker dismissal via Tab",
+                "raw_goal": "Fill visit date and select Standard Tier.",
+                "start_url": f"http://127.0.0.1:{port}/",
+                "subgoals": [
+                    {
+                        "id": "SG-1",
+                        "order": 1,
+                        "kind": "act",
+                        "intent": "Fill visit date, dismiss popover, and select Standard Tier",
+                        "inputs": {"date": "30/12/2026"},
+                        "postconditions": [
+                            {
+                                "id": "PC-1",
+                                "kind": "element_state",
+                                "description": "Standard Tier radio is checked",
+                                "expected_signals": ["Standard Tier"],
+                                "required": True,
+                                "immutable": True,
+                            }
+                        ],
+                        "max_actions": 6,
+                    }
+                ],
+            }
+        )
+        state = {"step": 0, "saw_escape_hint": False}
+
+        def _decider(ctx: TAODeciderContext) -> TAOAction:
+            if "Escape did NOT close the blocking overlay" in (ctx.recoverable_feedback or ""):
+                state["saw_escape_hint"] = True
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            state["step"] += 1
+            if state["step"] == 1:
+                return TAOAction(action="fill", node_id=by_name["Visit Date"].node_id, value="30/12/2026")
+            if state["step"] == 2:
+                return TAOAction(action="press", key="Escape")
+            if state["step"] == 3:
+                return TAOAction(action="press", key="Tab")
+            if "Standard Tier" in by_name and not by_name["Standard Tier"].states.get("checked"):
+                return TAOAction(action="click", node_id=by_name["Standard Tier"].node_id)
+            return TAOAction(action="subgoal_done", evidence_node_ids=[by_name["Standard Tier"].node_id])
+
+        runner = TAORunner(decider=_decider, quiet_ms=50)
+        async with _chromium_page() as page:
+            tr = await runner.run(page, contract)
+
+        assert tr.all_passed is True, f"Expected Tab dismissal to unblock radio, got: {tr.failure_reason}"
+        assert state["saw_escape_hint"] is True
+        spec_path, ast_report = emit_and_validate_v4_idiomatic(tr, tmp_path / "out")
+        spec_code = spec_path.read_text(encoding="utf-8")
+        assert 'await page.keyboard.press("Tab");' in spec_code
+        assert ast_report["passed"] is True, f"AST gate failed: {ast_report}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 
