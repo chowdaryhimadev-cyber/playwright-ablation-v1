@@ -176,6 +176,23 @@ def validate_repaired_spec_guardrails(
     return len(errors) == 0, errors, ast_report
 
 
+def _extract_final_subgoal_aria_snapshot(trace_payload: dict[str, Any] | None) -> tuple[str, str]:
+    """Return `(subgoal_id, aria_snapshot)` for the final SubGoal captured in `v4_trace.json`."""
+    if not trace_payload:
+        return "", ""
+    aria_map = trace_payload.get("subgoal_aria_snapshots") or {}
+    if not isinstance(aria_map, dict) or not aria_map:
+        return "", ""
+
+    def _sg_order_key(item: tuple[str, Any]) -> tuple[int, str]:
+        m = re.search(r"(\d+)$", str(item[0]))
+        return (int(m.group(1)) if m else 0, str(item[0]))
+
+    ordered = sorted(aria_map.items(), key=_sg_order_key)
+    sg_id, snap = ordered[-1]
+    return str(sg_id), str(snap or "")[:3000]
+
+
 def _summarize_trace_for_repair(trace_payload: dict[str, Any] | None) -> str:
     if not trace_payload:
         return "No trace available."
@@ -485,6 +502,8 @@ def run_v4_verify_and_repair_loop(
     initial_pw = dict(pw_res)
     initial_ab: dict[str, Any] | None = None
     ab_res: dict[str, Any] | None = None
+    skip_next_ablation = False
+    last_ablation_rollback_feedback = ""
 
     while True:
         # Phase A: Handle Live Playwright failure
@@ -639,10 +658,12 @@ def run_v4_verify_and_repair_loop(
                 "repair_history": repair_history,
             }
 
-        _run_reset()
-        ab_res = ab_run(spec_path)
-        if initial_ab is None:
-            initial_ab = dict(ab_res)
+        if not skip_next_ablation or ab_res is None:
+            _run_reset()
+            ab_res = ab_run(spec_path)
+            if initial_ab is None:
+                initial_ab = dict(ab_res)
+        skip_next_ablation = False
 
         verdict_up = str(ab_res.get("verdict") or "").upper()
         if verdict_up == "KILLED":
@@ -669,25 +690,60 @@ def run_v4_verify_and_repair_loop(
                 "repair_history": repair_history,
             }
 
-        # Bounded Ablation Tightening Repair
+        # Bounded Ablation Tightening Repair (with 1 immediate guardrail-feedback retry + final page aria_snapshot)
         runtime_rounds_used += 1
         total_round_idx = ast_rounds_used + runtime_rounds_used
         orig_bytes = spec_path.read_bytes()
         orig_code = orig_bytes.decode("utf-8")
+        orig_action_count = count_spec_actions(orig_code)
         surv = ab_res.get("survived_mutations") or []
         err_ctx = (
             f"Per-Action Ablation verdict={verdict_up} "
             f"(killed={ab_res.get('killed_count')}/{ab_res.get('mutants_run')}, score={ab_res.get('post_hardening_score')}):\n"
-            + json.dumps(surv[:4], indent=2, ensure_ascii=False)
+            + json.dumps(surv[:8], indent=2, ensure_ascii=False)
+            + f"\n\nMANDATORY ACTION PRESERVATION: Copy ALL {orig_action_count} existing action lines verbatim—do NOT delete, merge, "
+            "or simplify any existing click/fill/check/select/press line. ONLY add web-first `expect(...)` assertions for the surviving actions."
         )
-        try:
-            diagnosis, cand_code = _request_spec_repair(
-                trigger="ablation_survived",
-                current_spec=orig_code,
-                error_context=err_ctx,
-                trace_summary=trace_summary,
-                llm_callable=repair_llm_callable,
+        if last_ablation_rollback_feedback:
+            err_ctx += f"\n\nPREVIOUS ROUND FEEDBACK:\n{last_ablation_rollback_feedback}"
+            last_ablation_rollback_feedback = ""
+
+        ab_trace_summary = trace_summary
+        final_sg_id, final_sg_aria = _extract_final_subgoal_aria_snapshot(trace_payload)
+        if final_sg_aria:
+            ab_trace_summary = (
+                f"{trace_summary}\n\nFINAL PAGE ARIA SNAPSHOT ({final_sg_id} — EXACT ECHOED CONFIRMATION VALUES):\n"
+                f"{final_sg_aria}"
             )
+
+        ok_guard = False
+        guard_errs: list[str] = []
+        diagnosis = ""
+        cand_code = ""
+        guardrail_retries = 0
+        try:
+            for guard_attempt in range(2):
+                diagnosis, cand_code = _request_spec_repair(
+                    trigger="ablation_survived",
+                    current_spec=orig_code,
+                    error_context=err_ctx,
+                    trace_summary=ab_trace_summary,
+                    llm_callable=repair_llm_callable,
+                )
+                ok_guard, guard_errs, _ = validate_repaired_spec_guardrails(
+                    orig_code, cand_code, spec_path, trigger="ablation_survived", env_values=env_values
+                )
+                if ok_guard:
+                    break
+                if guard_attempt == 0:
+                    guardrail_retries += 1
+                    err_ctx = (
+                        err_ctx
+                        + "\n\nREJECTED BY ANTI-CHEAT GUARDRAIL:\n"
+                        + "\n".join(guard_errs)
+                        + f"\nCopy ALL {orig_action_count} existing action lines verbatim—do NOT delete, merge, or simplify "
+                        "any existing click/fill/check/select/press line. ONLY add web-first `expect(...)` assertions at the end for the surviving actions."
+                    )
         except Exception as llm_exc:
             repair_history.append(
                 {
@@ -696,6 +752,7 @@ def run_v4_verify_and_repair_loop(
                     "classification": "TEST_BUG",
                     "diagnosis": f"Repair LLM error: {llm_exc}",
                     "accepted": False,
+                    "guardrail_retries": guardrail_retries,
                 }
             )
             return {
@@ -709,9 +766,6 @@ def run_v4_verify_and_repair_loop(
                 "repair_history": repair_history,
             }
 
-        ok_guard, guard_errs, _ = validate_repaired_spec_guardrails(
-            orig_code, cand_code, spec_path, trigger="ablation_survived", env_values=env_values
-        )
         if not ok_guard:
             repair_history.append(
                 {
@@ -720,9 +774,14 @@ def run_v4_verify_and_repair_loop(
                     "classification": "TEST_BUG",
                     "diagnosis": diagnosis,
                     "accepted": False,
+                    "guardrail_retries": guardrail_retries,
                     "guardrail_errors": guard_errs,
                 }
             )
+            if runtime_rounds_used < max_repair_rounds:
+                skip_next_ablation = True
+                last_ablation_rollback_feedback = "Previous round rejected by guardrail: " + "; ".join(guard_errs)
+                continue
             return {
                 "exit_code": 1,
                 "verdict": verdict_up,
@@ -740,6 +799,7 @@ def run_v4_verify_and_repair_loop(
         if not recheck_pw.get("passed"):
             # Rollback byte-exact if tightening broke baseline Playwright
             spec_path.write_bytes(orig_bytes)
+            pw_fail_snippet = ((recheck_pw.get("stdout") or "") + "\n" + (recheck_pw.get("stderr") or ""))[-600:].strip()
             repair_history.append(
                 {
                     "round": total_round_idx,
@@ -747,10 +807,17 @@ def run_v4_verify_and_repair_loop(
                     "classification": "TEST_BUG",
                     "diagnosis": diagnosis,
                     "accepted": False,
+                    "guardrail_retries": guardrail_retries,
                     "rolled_back": True,
                     "reason": "Tightened spec failed Live Playwright; rolled back byte-exact.",
                 }
             )
+            if runtime_rounds_used < max_repair_rounds:
+                skip_next_ablation = True
+                last_ablation_rollback_feedback = (
+                    f"Tightened spec failed Live Playwright and was rolled back:\n{pw_fail_snippet}"
+                )
+                continue
             return {
                 "exit_code": 1,
                 "verdict": verdict_up,
@@ -770,6 +837,7 @@ def run_v4_verify_and_repair_loop(
                 "classification": "TEST_BUG",
                 "diagnosis": diagnosis,
                 "accepted": True,
+                "guardrail_retries": guardrail_retries,
                 "playwright_passed_after": True,
             }
         )

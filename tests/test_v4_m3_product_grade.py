@@ -2621,6 +2621,120 @@ async def test_v525_stubborn_popover_dismissal_via_tab_and_emitter_preservation(
         srv.server_close()
 
 
+def test_v526_ablation_repair_retries_after_action_drop_guardrail_and_preserves_actions(tmp_path):
+    """Verify `ablation_survived` performs an immediate guardrail-feedback retry when an action is dropped,
+    includes the final SubGoal's `aria_snapshot`, preserves 100% of actions, and reaches `KILLED 1.0`."""
+    from utils.v4_repair_loop import count_spec_actions, run_v4_verify_and_repair_loop
+
+    spec_path = tmp_path / "booking.spec.ts"
+    orig_spec = """import { test, expect } from '@playwright/test';
+
+test('CT-BOOK: Booking workflow', async ({ page }) => {
+  await page.goto('/book');
+  await page.getByLabel('Enable Alerts', { exact: true }).check();
+  await page.getByLabel('Notes', { exact: true }).fill('Priority request');
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Booking Confirmed', exact: true })).toBeVisible();
+});
+"""
+    spec_path.write_text(orig_spec, encoding="utf-8")
+
+    # Attempt 1 drops `.check()` (3 -> 2 actions) -> must be rejected by guardrail
+    bad_drop_spec = """import { test, expect } from '@playwright/test';
+
+test('CT-BOOK: Booking workflow', async ({ page }) => {
+  await page.goto('/book');
+  await page.getByLabel('Notes', { exact: true }).fill('Priority request');
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Booking Confirmed', exact: true })).toBeVisible();
+  await expect(page.getByText('Priority request', { exact: true })).toBeVisible();
+});
+"""
+    # Attempt 2 preserves all 3 actions and adds echoed confirmation assertions from final aria_snapshot
+    good_spec = """import { test, expect } from '@playwright/test';
+
+test('CT-BOOK: Booking workflow', async ({ page }) => {
+  await page.goto('/book');
+  await page.getByLabel('Enable Alerts', { exact: true }).check();
+  await page.getByLabel('Notes', { exact: true }).fill('Priority request');
+  await page.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Booking Confirmed', exact: true })).toBeVisible();
+  await expect(page.getByText('Alerts: Enabled', { exact: true })).toBeVisible();
+  await expect(page.getByText('Priority request', { exact: true })).toBeVisible();
+});
+"""
+
+    prompts_seen: list[str] = []
+
+    def _mock_llm(prompt: str) -> str:
+        prompts_seen.append(prompt)
+        if len(prompts_seen) == 1:
+            return json.dumps({"diagnosis": "Attempt 1 dropped an action", "updated_spec": bad_drop_spec})
+        return json.dumps({"diagnosis": "Preserved all 3 actions and asserted echoed summary", "updated_spec": good_spec})
+
+    ab_calls = {"n": 0}
+
+    def _mock_ablation(p: Path) -> dict:
+        ab_calls["n"] += 1
+        if ab_calls["n"] == 1:
+            return {
+                "verdict": "SURVIVED",
+                "killed_count": 1,
+                "mutants_run": 3,
+                "post_hardening_score": 0.3333,
+                "survived_mutations": [{"actionIndex": 0, "action": "Locator.check(Enable Alerts)", "verdict": "SURVIVED"}],
+            }
+        return {
+            "verdict": "KILLED",
+            "killed_count": 3,
+            "mutants_run": 3,
+            "post_hardening_score": 1.0,
+            "survived_mutations": [],
+        }
+
+    trace_payload = {
+        "start_url": "http://127.0.0.1:9000/book",
+        "planned_contract": {"raw_goal": "Book with alerts enabled and notes"},
+        "turn_records": [],
+        "subgoal_aria_snapshots": {
+            "SG-1": "- heading \"Step 1\"",
+            "SG-2": "- heading \"Step 2\"",
+            "SG-3": "- heading \"Step 3\"",
+            "SG-4": "- heading \"Step 4\"",
+            "SG-5": "- heading \"Step 5\"",
+            "SG-6": "- heading \"Booking Confirmed\"\n- paragraph: Alerts: Enabled\n- paragraph: Priority request",
+        },
+    }
+
+    res = run_v4_verify_and_repair_loop(
+        spec_path,
+        out_dir=tmp_path,
+        origin_url="http://127.0.0.1:9000",
+        use_auth=False,
+        verify_ablation=True,
+        max_mutations=8,
+        reset_state_cmd=None,
+        env_values={},
+        trace_payload=trace_payload,
+        max_repair_rounds=2,
+        repair_llm_callable=_mock_llm,
+        playwright_runner=lambda _p: {"passed": True, "returncode": 0, "stdout": "1 passed", "stderr": ""},
+        ablation_runner=_mock_ablation,
+    )
+
+    assert res["verdict"] == "PASSED"
+    assert res["final_ablation"]["verdict"] == "KILLED"
+    assert res["final_ablation"]["post_hardening_score"] == 1.0
+    assert len(prompts_seen) == 2
+    assert "FINAL PAGE ARIA SNAPSHOT (SG-6" in prompts_seen[0]
+    assert "Alerts: Enabled" in prompts_seen[0]
+    assert "REJECTED BY ANTI-CHEAT GUARDRAIL" in prompts_seen[1]
+    assert "Copy ALL 3 existing action lines verbatim" in prompts_seen[1]
+    assert count_spec_actions(spec_path.read_text(encoding="utf-8")) == 3
+    assert res["repair_history"][0]["guardrail_retries"] == 1
+
+
+
 
 
 
