@@ -2259,6 +2259,261 @@ async def test_v523_zero_delta_click_reports_html5_invalid_field_and_handles_js_
             tracker.detach()
 
 
+@pytest.mark.asyncio
+async def test_v524_aria_parser_keeps_multiword_table_cells_and_inline_label_radios():
+    """Verify native `aria_snapshot()` preserves multi-word table cells (inline & nested)
+    AND inline `<label><input type='radio'> Option</label>` controls in INTERACTIVE CONTROLS."""
+    from agents.explorer_v2.xray_observer import (
+        _build_elements_from_aria_and_probe,
+        capture_xray_snapshot,
+        format_for_llm,
+    )
+
+    # 1. Pure parser + merger check for nested & unmatched ARIA table cells
+    aria_yaml = """- table:
+  - rowgroup:
+    - row "Pic Title Price":
+      - cell "Pic"
+      - cell "Title"
+      - cell "Price"
+  - rowgroup:
+    - row "Alpha Widget Pro 360":
+      - cell:
+        - img
+      - cell "Alpha Widget Pro"
+      - cell:
+        - paragraph: "360 USD"
+"""
+    probe_stub = {
+        "has_open_modal": False,
+        "named_link_hrefs": [],
+        "elements": [
+            {
+                "role": "columnheader",
+                "tag": "th",
+                "zone": "main",
+                "name": "Title",
+                "name_source": "text",
+                "bbox": [10, 10, 80, 20],
+                "offscreen": None,
+                "states": {},
+            }
+        ],
+    }
+    merged = _build_elements_from_aria_and_probe(aria_yaml, probe_stub)
+    cell_names = [el.name for el in merged if el.role in ("cell", "gridcell", "columnheader", "rowheader")]
+    assert "Alpha Widget Pro" in cell_names
+    assert "360 USD" in cell_names
+    assert "Title" in cell_names
+
+    # 2. Real Chromium check for inline `<label><input type="radio"> Option B</label>` + table cell
+    html = """<!doctype html><html><body>
+      <main>
+        <form>
+          <label class="radio-inline"><input type="radio" name="plan" value="A" checked /> Plan Alpha</label>
+          <label class="radio-inline"><input type="radio" name="plan" value="B" /> Plan Beta</label>
+        </form>
+        <table>
+          <thead><tr><th>Item</th><th>Cost</th></tr></thead>
+          <tbody><tr><td><img width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==" /></td><td>Deluxe Travel Mug</td><td>45</td></tr></tbody>
+        </table>
+      </main>
+    </body></html>"""
+    async with _chromium_page() as page:
+        await page.set_content(html)
+        snap = await capture_xray_snapshot(page)
+        radios = [el for el in snap.elements if el.role == "radio"]
+        assert any(el.name == "Plan Beta" for el in radios)
+        cells = [el for el in snap.elements if el.role in ("cell", "columnheader")]
+        assert any(el.name == "Deluxe Travel Mug" for el in cells)
+        rendered = format_for_llm(snap)
+        idx_int = rendered.index("INTERACTIVE CONTROLS")
+        idx_txt = rendered.index("VISIBLE TEXT & CONTENT")
+        assert idx_int < rendered.index('[radio] "Plan Beta"') < idx_txt
+
+
+@pytest.mark.asyncio
+async def test_v524_subgoal_blocked_triggers_vision_and_emitter_guards_tab_switch_fill():
+    """Verify `subgoal_blocked` escalates once to 1-shot SoM vision fallback (`vision_trigger='subgoal_blocked'`)
+    before exiting, AND `emit_idiomatic_spec` emits a web-first readiness wait on the new tab's submit button
+    before `.fill(...)` on a reused input locator."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from agents.explorer_v2.tao_runner import ExecutedTAOStep, TAOExecutionTrace
+    from schemas.execution_plan import TestContract
+    from utils.v4_idiomatic_emitter import emit_idiomatic_spec
+
+    # 1. Emitter SPA tab-switch readiness wait check
+    tab_contract = TestContract.from_dict(
+        {
+            "contract_id": "CT-V524-TAB",
+            "title": "SPA tab switch readiness",
+            "raw_goal": "Switch tabs and fill amount twice.",
+            "start_url": "http://127.0.0.1:9000/tabs",
+            "subgoals": [
+                {
+                    "id": "SG-1",
+                    "order": 1,
+                    "kind": "act",
+                    "intent": "Tab A submit",
+                    "inputs": {"amount": "100"},
+                    "postconditions": [
+                        {
+                            "id": "PC-1",
+                            "kind": "text_visible",
+                            "description": "Tab A done",
+                            "expected_signals": ["Tab A OK"],
+                            "required": True,
+                            "immutable": True,
+                            "verified_evidence": {
+                                "kind": "text_visible",
+                                "node_id": "x9",
+                                "locator_spec": 'text="Tab A OK"',
+                                "role": "text",
+                                "name": "Tab A OK",
+                                "name_source": "text",
+                                "observed_text": "Tab A OK",
+                                "states": {},
+                                "url": "http://127.0.0.1:9000/tabs",
+                            },
+                        }
+                    ],
+                    "max_actions": 5,
+                },
+                {
+                    "id": "SG-2",
+                    "order": 2,
+                    "kind": "act",
+                    "intent": "Tab B submit",
+                    "inputs": {"amount": "50"},
+                    "postconditions": [
+                        {
+                            "id": "PC-2",
+                            "kind": "text_visible",
+                            "description": "Tab B done",
+                            "expected_signals": ["Tab B OK"],
+                            "required": True,
+                            "immutable": True,
+                            "verified_evidence": {
+                                "kind": "text_visible",
+                                "node_id": "x10",
+                                "locator_spec": 'text="Tab B OK"',
+                                "role": "text",
+                                "name": "Tab B OK",
+                                "name_source": "text",
+                                "observed_text": "Tab B OK",
+                                "states": {},
+                                "url": "http://127.0.0.1:9000/tabs",
+                            },
+                        }
+                    ],
+                    "max_actions": 5,
+                },
+            ],
+        }
+    )
+    tab_steps = [
+        ExecutedTAOStep(step_index=1, subgoal_id="SG-1", action="click", locator_spec='role=button[name="Tab A"]'),
+        ExecutedTAOStep(step_index=2, subgoal_id="SG-1", action="fill", locator_spec='placeholder="amount"', input_template="100"),
+        ExecutedTAOStep(step_index=3, subgoal_id="SG-1", action="click", locator_spec='role=button[name="Send A"]'),
+        ExecutedTAOStep(step_index=4, subgoal_id="SG-2", action="click", locator_spec='role=button[name="Tab B"]'),
+        ExecutedTAOStep(step_index=5, subgoal_id="SG-2", action="fill", locator_spec='placeholder="amount"', input_template="50"),
+        ExecutedTAOStep(step_index=6, subgoal_id="SG-2", action="click", locator_spec='role=button[name="Send B"]'),
+    ]
+    spec_ts = emit_idiomatic_spec(
+        TAOExecutionTrace(
+            contract=tab_contract,
+            steps=tab_steps,
+            subgoal_statuses={"SG-1": "passed", "SG-2": "passed"},
+            all_passed=True,
+        )
+    )
+    idx_tab_b = spec_ts.index('getByRole("button", { name: "Tab B", exact: true }).click()')
+    idx_wait_send_b = spec_ts.index('expect(page.getByRole("button", { name: "Send B", exact: true })).toBeVisible()')
+    idx_fill_50 = spec_ts.index('.fill("50")')
+    assert idx_tab_b < idx_wait_send_b < idx_fill_50
+
+    # 2. `subgoal_blocked` escalates once to Vision (`vision_trigger="subgoal_blocked"`) and recovers
+    html = """<!doctype html><html><body>
+      <main>
+        <button id="reveal" type="button" onclick="document.getElementById('status').textContent='Unblocked OK';">Reveal</button>
+        <div id="status" role="status"></div>
+      </main>
+    </body></html>"""
+
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode("utf-8"))
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        blk_contract = TestContract.from_dict(
+            {
+                "contract_id": "CT-V524-BLK",
+                "title": "Blocked escalates to Vision",
+                "raw_goal": "Reveal status.",
+                "start_url": f"http://127.0.0.1:{port}/",
+                "subgoals": [
+                    {
+                        "id": "SG-1",
+                        "order": 1,
+                        "kind": "act",
+                        "intent": "Reveal status",
+                        "inputs": {},
+                        "postconditions": [
+                            {
+                                "id": "PC-1",
+                                "kind": "text_visible",
+                                "description": "Unblocked OK visible",
+                                "expected_signals": ["Unblocked OK"],
+                                "required": True,
+                                "immutable": True,
+                            }
+                        ],
+                        "max_actions": 4,
+                    }
+                ],
+            }
+        )
+        vis_called = {"n": 0}
+
+        def _blocking_decider(ctx: TAODeciderContext) -> TAOAction:
+            by_name = {el.name: el for el in ctx.snapshot.elements}
+            if "Unblocked OK" in by_name:
+                return TAOAction(action="subgoal_done", evidence_node_ids=[by_name["Unblocked OK"].node_id])
+            return TAOAction(action="subgoal_blocked", reason="Control looks missing in text view")
+
+        def _vision_recover(prompt: str, img_b64: str) -> str:
+            import re as _re
+
+            vis_called["n"] += 1
+            m = _re.search(r'(x\d+)\s+\[button\]\s+"Reveal"', prompt)
+            assert m
+            return json.dumps({"action": "click", "node_id": m.group(1)})
+
+        runner = TAORunner(decider=_blocking_decider, vision_decider=_vision_recover, quiet_ms=50)
+        async with _chromium_page() as page:
+            tr = await runner.run(page, blk_contract)
+
+        assert tr.all_passed is True
+        assert vis_called["n"] == 1
+        assert tr.vision_fallbacks_used == 1
+        assert any(r.vision_fallback_used and r.vision_trigger == "subgoal_blocked" for r in tr.turn_records)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+
 
 
 

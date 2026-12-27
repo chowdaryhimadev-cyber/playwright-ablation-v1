@@ -249,7 +249,7 @@ class TAOTurnRecord(BaseModel):
     diff_summary: dict[str, Any] = Field(default_factory=dict)
     telemetry_summary: dict[str, Any] = Field(default_factory=dict)
     vision_fallback_used: bool = False
-    vision_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning"] | None = None
+    vision_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning", "subgoal_blocked"] | None = None
 
 
 class TAOExecutionTrace(BaseModel):
@@ -1012,7 +1012,7 @@ class TAORunner:
             diff_obj: XRayDiff | None = None,
             tel_obj: StepTelemetry | None = None,
             vision_used: bool = False,
-            vis_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning"] | None = None,
+            vis_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning", "subgoal_blocked"] | None = None,
         ) -> None:
             turn_records.append(
                 TAOTurnRecord(
@@ -1070,12 +1070,12 @@ class TAORunner:
                 vision_bonus_applied = False
                 consecutive_zero_delta_turns = 0
                 total_errors_or_missing_in_sg = 0
-                pending_vision_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning"] | None = None
+                pending_vision_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning", "subgoal_blocked"] | None = None
 
                 while turn_guard < max_turns:
                     turn_guard += 1
                     turn_vision_used = False
-                    turn_vision_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning"] | None = None
+                    turn_vision_trigger: Literal["loop_broken", "repeated_error", "zero_delta", "budget_warning", "subgoal_blocked"] | None = None
                     if (
                         pending_vision_trigger is None
                         and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal
@@ -1209,6 +1209,33 @@ class TAORunner:
 
                     if decision.action == "subgoal_blocked":
                         reason_msg = f"SubGoal {sg.id} blocked: {decision.reason or 'unspecified'}"
+                        # Before honoring subgoal_blocked from the fast text decider, escalate once to SoM Vision
+                        # so the multimodal model can spot occluded controls (e.g. open datepickers/popups) or unlabeled icons.
+                        if (
+                            not turn_vision_used
+                            and vision_fallbacks_in_sg < self._max_vision_fallbacks_per_subgoal
+                            and (self._vision_decider is not None or isinstance(self._decider, LLMTAODecider))
+                        ):
+                            esc_msg = (
+                                f"Text decider reported subgoal_blocked ({decision.reason or 'unspecified'}); "
+                                "escalating to 1-shot SoM vision fallback to inspect for blocking overlays or missed controls."
+                            )
+                            _append_turn(
+                                sg_obj=sg,
+                                t_idx=turn_guard,
+                                snap_before=before,
+                                decision_obj=decision,
+                                elem_obj=None,
+                                resolved_loc=None,
+                                outcome="recoverable_error",
+                                err_detail=esc_msg,
+                                url_after=before.url,
+                            )
+                            recoverable_errors.append(esc_msg)
+                            recoverable_feedback = esc_msg
+                            pending_vision_trigger = "subgoal_blocked"
+                            continue
+
                         _append_turn(
                             sg_obj=sg,
                             t_idx=turn_guard,
@@ -1219,6 +1246,8 @@ class TAORunner:
                             outcome="subgoal_blocked",
                             err_detail=reason_msg,
                             url_after=before.url,
+                            vision_used=turn_vision_used,
+                            vis_trigger=turn_vision_trigger,
                         )
                         sg.status = "stalled" if loop_breaker_triggered else "failed"
                         subgoal_statuses[sg.id] = sg.status
@@ -1241,6 +1270,8 @@ class TAORunner:
                             recoverable_errors=recoverable_errors,
                             turn_records=turn_records,
                             subgoal_outcomes=subgoal_outcomes,
+                            subgoal_aria_snapshots=subgoal_aria_snapshots,
+                            vision_fallbacks_used=total_vision_fallbacks,
                         )
 
                     if decision.action == "subgoal_done":

@@ -279,6 +279,11 @@ def _request_spec_repair(
             "Your job: make the minimal surgical fix to locators, ordering, or assertions so the test passes reliably.\n"
             "- Keep all core user-goal actions intact.\n"
             "- Use semantic Playwright locators (`getByRole`, `getByLabel`, `getByPlaceholder`, `getByText`, `getByTestId`).\n"
+            "- If a post-submit confirmation assertion (`toContainText` / `toHaveText` / `toBeVisible`) timed out, "
+            "do NOT just rewrite the failing confirmation assertion again. Inspect the 2-3 preceding actions for an SPA "
+            "tab/modal transition race (e.g., clicking a tab and immediately filling an input whose placeholder/label "
+            "matches the previous tab before the new tab's form/submit button mounts) and insert a web-first "
+            "`await expect(<new form submit button or label>).toBeVisible()` gate BEFORE `.fill(...)`.\n"
         )
 
     prompt = (

@@ -300,6 +300,7 @@ def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
     for st in trace.steps:
         steps_by_sg.setdefault(st.subgoal_id, []).append(st)
 
+    previously_filled_locators: set[str] = set()
     for sg in contract.subgoals:
         raw_sg_steps = steps_by_sg.get(sg.id) or []
         # Prune failed zero-delta exploration clicks (e.g. blocked submit while required field was empty),
@@ -369,6 +370,30 @@ def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
             action_expr = _step_action_expr(st)
             if st.action == "click" and st.locator_spec:
                 lines.append(f"    await expect({_ts_locator_expr(st.locator_spec)}).toBeVisible();")
+            # SPA tab-switch readiness guard: when filling an input after an earlier click in this SubGoal
+            # (or reusing an input locator already filled in a prior SubGoal), wait for the newly mounted
+            # form's distinct submit button to become visible BEFORE filling so fast replay never types into
+            # an outgoing SPA tab's input.
+            if st.action == "fill" and st.locator_spec:
+                prior_click_locs = {
+                    prev.locator_spec
+                    for prev in sg_steps[:idx]
+                    if prev.action == "click" and prev.locator_spec
+                }
+                if prior_click_locs or st.locator_spec in previously_filled_locators:
+                    next_submit_loc = next(
+                        (
+                            lat.locator_spec
+                            for lat in sg_steps[idx + 1 :]
+                            if lat.action == "click"
+                            and lat.locator_spec
+                            and lat.locator_spec not in prior_click_locs
+                        ),
+                        None,
+                    )
+                    if next_submit_loc:
+                        lines.append(f"    await expect({_ts_locator_expr(next_submit_loc)}).toBeVisible();")
+                previously_filled_locators.add(st.locator_spec)
             if getattr(st, "dialogs_handled", None):
                 lines.append('    page.once("dialog", (dialog) => { void dialog.accept(); });')
             attached_net_pcs = net_pcs_by_step.get(idx) or []

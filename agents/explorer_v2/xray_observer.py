@@ -219,7 +219,7 @@ _XRAY_METADATA_PROBE_JS = r"""
     }
     if (isCheckable(el) && !(hasOpenModal && !el.closest(MODAL_SEL))) {
       const ht = hit.tagName ? hit.tagName.toLowerCase() : '';
-      if (ht === 'label' && el.id && hit.getAttribute('for') === el.id) return true;
+      if (ht === 'label' && ((el.id && hit.getAttribute('for') === el.id) || hit.contains(el))) return true;
       if (el.parentElement && (hit === el.parentElement || el.parentElement.contains(hit))) return true;
     }
     return false;
@@ -564,11 +564,14 @@ _ARIA_INTERACTIVE_ROLES: frozenset[str] = frozenset(
         "menuitem",
         "heading",
         "cell",
+        "gridcell",
+        "rowheader",
         "columnheader",
         "alert",
         "status",
     }
 )
+_CELL_ROLE_FAMILY: frozenset[str] = frozenset({"cell", "gridcell", "rowheader", "columnheader"})
 _ARIA_NODE_LINE_RE = re.compile(
     r'^(\s*)-\s+([a-zA-Z][a-zA-Z0-9_-]*)(?:\s+"((?:[^"\\]|\\.)*)")?((?:\s+\[[^\]]+\])*)\s*(?::\s*(.*))?$'
 )
@@ -641,6 +644,7 @@ def _parse_aria_snapshot(
     zone_stack: list[tuple[int, ScreenZone]] = [(-1, "main")]
     container_stack: list[tuple[int, str, str]] = []
     skip_text_until_indent: int | None = None
+    pending_unnamed_cell: tuple[int, dict[str, Any]] | None = None
     inline_run: list[tuple[int, ScreenZone, str]] = []
 
     def _flush_inline() -> None:
@@ -662,6 +666,8 @@ def _parse_aria_snapshot(
 
         if skip_text_until_indent is not None and indent <= skip_text_until_indent:
             skip_text_until_indent = None
+        if pending_unnamed_cell is not None and indent <= pending_unnamed_cell[0]:
+            pending_unnamed_cell = None
         while len(zone_stack) > 1 and indent <= zone_stack[-1][0]:
             zone_stack.pop()
         while container_stack and indent <= container_stack[-1][0]:
@@ -682,6 +688,15 @@ def _parse_aria_snapshot(
         name = re.sub(r"\s+", " ", name).strip()
 
         cur_zone = zone_stack[-1][1]
+
+        # Stitch nested text/paragraph inside an unnamed `- cell:` / `- gridcell:` block
+        if pending_unnamed_cell is not None and indent > pending_unnamed_cell[0]:
+            if role in ("text", "strong", "emphasis", "paragraph", "generic") and trailing_val and not trailing_val.startswith("/"):
+                child_txt = re.sub(r"\s+", " ", _unquote_aria_val(trailing_val)).strip()
+                if child_txt:
+                    prev_nm = pending_unnamed_cell[1]["name"]
+                    pending_unnamed_cell[1]["name"] = f"{prev_nm} {child_txt}".strip()[:140]
+                    continue
 
         if role in _ARIA_LANDMARK_ROLES:
             _flush_inline()
@@ -719,16 +734,17 @@ def _parse_aria_snapshot(
             if "[selected]" in attrs_raw:
                 aria_states["selected"] = True
             c_role, c_text = (container_stack[-1][1], container_stack[-1][2]) if container_stack else ("", "")
-            interactive_nodes.append(
-                {
-                    "role": role,
-                    "name": name[:140],
-                    "zone": cur_zone,
-                    "aria_states": aria_states,
-                    "container_role": c_role,
-                    "container_text": c_text,
-                }
-            )
+            node_dict = {
+                "role": role,
+                "name": name[:140],
+                "zone": cur_zone,
+                "aria_states": aria_states,
+                "container_role": c_role,
+                "container_text": c_text,
+            }
+            interactive_nodes.append(node_dict)
+            if role in _CELL_ROLE_FAMILY and not node_dict["name"]:
+                pending_unnamed_cell = (indent, node_dict)
             skip_text_until_indent = indent
             continue
 
@@ -769,6 +785,11 @@ def _build_elements_from_aria_and_probe(
     named_link_hrefs: set[str] = set(probe.get("named_link_hrefs") or [])
     used_probe_indices: set[int] = set()
 
+    def _roles_compatible(aria_role: str, probe_role: str) -> bool:
+        if aria_role == probe_role:
+            return True
+        return aria_role in _CELL_ROLE_FAMILY and probe_role in _CELL_ROLE_FAMILY
+
     def _match_probe(role: str, name: str, zone: ScreenZone) -> dict[str, Any] | None:
         norm_name = (name or "").strip().lower()
         # Pass 1: exact (role, name) match
@@ -776,7 +797,7 @@ def _build_elements_from_aria_and_probe(
             for idx, p in enumerate(probe_items):
                 if idx in used_probe_indices:
                     continue
-                if p.get("role") == role and (p.get("name") or "").strip().lower() == norm_name:
+                if _roles_compatible(role, str(p.get("role") or "")) and (p.get("name") or "").strip().lower() == norm_name:
                     used_probe_indices.add(idx)
                     return p
         # Pass 2: exact role + zone match ONLY for genuinely unnamed probe controls (never steal a named probe link/button!)
@@ -792,7 +813,7 @@ def _build_elements_from_aria_and_probe(
                 )
                 if p_has_accessible_name:
                     continue
-                if p.get("role") == role and (p.get("zone") == zone or zone == "main"):
+                if _roles_compatible(role, str(p.get("role") or "")) and (p.get("zone") == zone or zone == "main"):
                     used_probe_indices.add(idx)
                     return p
         # Pass 3: substring match on same role (e.g. ARIA name includes nested badge or whitespace diff)
@@ -801,7 +822,7 @@ def _build_elements_from_aria_and_probe(
                 if idx in used_probe_indices:
                     continue
                 pname = (p.get("name") or "").strip().lower()
-                if p.get("role") == role and pname and (norm_name in pname or pname in norm_name):
+                if _roles_compatible(role, str(p.get("role") or "")) and pname and (norm_name in pname or pname in norm_name):
                     used_probe_indices.add(idx)
                     return p
         return None
@@ -830,10 +851,23 @@ def _build_elements_from_aria_and_probe(
             if (href and href in named_link_hrefs) or (not matched.get("test_id") and not matched.get("tooltip_val")):
                 continue
 
-        # If the live hit-testing probe ran and excluded this element (hidden or backdrop-occluded), respect hit-testing
+        # If the live hit-testing probe ran and excluded this element (hidden or backdrop-occluded), respect hit-testing —
+        # EXCEPT preserve named non-empty ARIA table data cells (`cell`/`gridcell`/`rowheader`/`columnheader`) when no modal is open
+        # (unless the cell's text is purely interactive child controls, e.g. Edit/Delete buttons already captured in probe_items).
         if matched is None and probe_items:
-            continue
+            if not (role in _CELL_ROLE_FAMILY and aria_name and not has_modal):
+                continue
+            low_cname = aria_name.lower()
+            if any(
+                p.get("role") in ("button", "link")
+                and (p.get("name") or "").strip()
+                and (p.get("name") or "").strip().lower() in low_cname.split()
+                for p in probe_items
+            ):
+                continue
 
+        if role in _CELL_ROLE_FAMILY and matched and matched.get("role") == "columnheader":
+            role = "columnheader"
         eff_zone: ScreenZone = matched["zone"] if matched else zone
         eff_name = aria_name or (str(matched.get("name") or "") if matched else "")
         if aria_name:
