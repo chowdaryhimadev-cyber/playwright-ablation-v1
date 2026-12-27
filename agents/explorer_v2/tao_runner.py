@@ -48,6 +48,93 @@ TAOActionType = Literal[
 
 _ENV_TOKEN_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
 _UNIQUE_SLUG_TOKEN = "{{unique_slug}}"
+_GOAL_EXPECTS_ERROR_RE = re.compile(
+    r"\b(?:"
+    r"error(?:\s+(?:message|banner|alert|state|page|toast|response))?"
+    r"|fail(?:s|ed|ure|ing)?"
+    r"|invalid"
+    r"|denied"
+    r"|rejected?"
+    r"|unauthorized"
+    r"|forbidden"
+    r"|wrong\s+(?:password|credentials?|username|email|login)"
+    r"|incorrect\s+(?:password|credentials?|username|email|login)"
+    r"|500|502|503|504|5xx|400|401|403|404|422"
+    r"|internal\s+server\s+error"
+    r"|crash(?:es|ed)?"
+    r"|exception"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _goal_expects_error_state(goal: str) -> bool:
+    """Return True ONLY when a plain-English goal explicitly asks to verify an error/5xx/rejection state."""
+    return bool(_GOAL_EXPECTS_ERROR_RE.search(goal or ""))
+
+
+goal_expects_error_state = _goal_expects_error_state
+
+
+def _contract_expects_error_state(contract: TestContract) -> bool:
+    """Return True when the contract's goal or postconditions explicitly expect an error/4xx/5xx state."""
+    if _goal_expects_error_state(contract.raw_goal):
+        return True
+    for sg in contract.subgoals:
+        for pc in sg.postconditions:
+            if pc.kind == "error_displayed":
+                return True
+            if pc.kind == "network_status" and any(
+                re.search(r"\b[45]\d{2}\b", str(sig)) for sig in (pc.expected_signals or [])
+            ):
+                return True
+    return False
+
+
+def _extract_step_app_bug_signals(
+    tel: StepTelemetry | None,
+    *,
+    subgoal_id: str,
+    page_url: str = "",
+) -> list[dict[str, Any]]:
+    """Extract live HTTP >= 500 responses and uncaught `pageerror` events from a StepTelemetry drain."""
+    if tel is None:
+        return []
+    signals: list[dict[str, Any]] = []
+    for resp in tel.responses:
+        if int(resp.status) >= 500:
+            signals.append(
+                {
+                    "kind": "http_5xx",
+                    "status": int(resp.status),
+                    "method": str(resp.method).upper(),
+                    "path": str(resp.path),
+                    "url": str(resp.url or resp.path),
+                    "subgoal_id": subgoal_id,
+                }
+            )
+    for perr in tel.page_errors:
+        msg = str(perr or "").strip()
+        if msg:
+            signals.append(
+                {
+                    "kind": "pageerror",
+                    "message": msg[:300],
+                    "url": page_url,
+                    "subgoal_id": subgoal_id,
+                }
+            )
+    return signals
+
+
+def _format_app_bug_reason(signals: list[dict[str, Any]]) -> str:
+    """Build a concise, deterministic human-readable APP_BUG reason string from captured signals."""
+    if not signals:
+        return "Application returned HTTP 5xx or uncaught runtime pageerror."
+    first = signals[0]
+    if first.get("kind") == "http_5xx":
+        return f"HTTP {first.get('status')} on {first.get('method', 'REQUEST')} {first.get('url') or first.get('path', '')}".strip()
+    return f"Uncaught pageerror: {str(first.get('message') or 'runtime exception')[:180]}"
 _EDITABLE_ROLES: frozenset[str] = frozenset({"textbox", "searchbox", "spinbutton", "combobox"})
 _CONTENT_EVIDENCE_ROLES: frozenset[str] = frozenset({"text", "heading", "alert", "status", "cell", "columnheader"})
 _GENERIC_PLACEHOLDER_SIGNALS: frozenset[str] = frozenset(
@@ -270,6 +357,9 @@ class TAOExecutionTrace(BaseModel):
     subgoal_outcomes: list[dict[str, Any]] = Field(default_factory=list)
     subgoal_aria_snapshots: dict[str, str] = Field(default_factory=dict)
     vision_fallbacks_used: int = 0
+    app_bug_detected: bool = False
+    app_bug_reason: str | None = None
+    app_bug_signals: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class LLMTAODecider:
@@ -958,10 +1048,12 @@ class TAORunner:
         self.last_subgoal_outcomes: list[dict[str, Any]] = []
         self.last_subgoal_aria_snapshots: dict[str, str] = {}
         self.last_vision_fallbacks_used: int = 0
+        self.last_app_bug_signals: list[dict[str, Any]] = []
 
     async def run(self, page: Any, contract: TestContract) -> TAOExecutionTrace:
         """Run all SubGoals in order, binding live postcondition evidence and failing closed on stall/error."""
         working = TestContract.from_dict(contract.to_yaml_dict(), validate=True)
+        expects_error_state = _contract_expects_error_state(working)
         tracker = PageTelemetryTracker(page)
         run_slug = f"{int(time.time() * 1000):x}"[-6:] + uuid.uuid4().hex[:4]
         runtime_vars: dict[str, dict[str, Any]] = {}
@@ -972,12 +1064,14 @@ class TAORunner:
         turn_records: list[TAOTurnRecord] = []
         subgoal_outcomes: list[dict[str, Any]] = []
         subgoal_aria_snapshots: dict[str, str] = {}
+        app_bug_signals: list[dict[str, Any]] = []
         prior_entity_names: list[str] = []
         total_vision_fallbacks = 0
         self.last_turn_records = turn_records
         self.last_subgoal_outcomes = subgoal_outcomes
         self.last_subgoal_aria_snapshots = subgoal_aria_snapshots
         self.last_vision_fallbacks_used = 0
+        self.last_app_bug_signals = app_bug_signals
         secret_literals = _collect_secret_literals(self._env_values)
         loop_breaker_triggered = False
         global_step_idx = 0
@@ -1043,7 +1137,28 @@ class TAORunner:
         try:
             await page.goto(working.start_url, wait_until="domcontentloaded")
             await tracker.wait_for_settle(page, quiet_ms=self._quiet_ms, timeout_ms=self._settle_timeout_ms)
-            tracker.drain_step_telemetry()
+            init_tel = tracker.drain_step_telemetry()
+            init_bug_sigs = _extract_step_app_bug_signals(init_tel, subgoal_id="INIT", page_url=page.url)
+            if init_bug_sigs and not expects_error_state:
+                app_bug_signals.extend(init_bug_sigs)
+                bug_reason = _format_app_bug_reason(init_bug_sigs)
+                return TAOExecutionTrace(
+                    contract=working,
+                    steps=executed_steps,
+                    runtime_vars=runtime_vars,
+                    subgoal_statuses=subgoal_statuses,
+                    all_passed=False,
+                    failure_reason=bug_reason,
+                    loop_breaker_triggered=False,
+                    recoverable_errors=recoverable_errors,
+                    turn_records=turn_records,
+                    subgoal_outcomes=subgoal_outcomes,
+                    subgoal_aria_snapshots=subgoal_aria_snapshots,
+                    vision_fallbacks_used=total_vision_fallbacks,
+                    app_bug_detected=True,
+                    app_bug_reason=bug_reason,
+                    app_bug_signals=app_bug_signals,
+                )
 
             for sg in working.subgoals:
                 sg.status = "in_progress"
@@ -1277,6 +1392,49 @@ class TAORunner:
                         )
 
                     if decision.action == "subgoal_done":
+                        if not expects_error_state:
+                            sg_5xx = [
+                                {
+                                    "kind": "http_5xx",
+                                    "status": int(r.status),
+                                    "method": str(r.method).upper(),
+                                    "path": str(r.path),
+                                    "url": str(r.url or r.path),
+                                    "subgoal_id": sg.id,
+                                }
+                                for r in subgoal_responses
+                                if int(r.status) >= 500
+                            ]
+                            if sg_5xx:
+                                app_bug_signals.extend(sg_5xx)
+                                bug_reason = _format_app_bug_reason(sg_5xx)
+                                sg.status = "failed"
+                                subgoal_statuses[sg.id] = "failed"
+                                subgoal_outcomes.append(
+                                    _build_subgoal_outcome(
+                                        sg,
+                                        turns_used=turn_guard,
+                                        steps_recorded=executed_count,
+                                        failure_reason=bug_reason,
+                                    )
+                                )
+                                return TAOExecutionTrace(
+                                    contract=working,
+                                    steps=executed_steps,
+                                    runtime_vars=runtime_vars,
+                                    subgoal_statuses=subgoal_statuses,
+                                    all_passed=False,
+                                    failure_reason=bug_reason,
+                                    loop_breaker_triggered=loop_breaker_triggered,
+                                    recoverable_errors=recoverable_errors,
+                                    turn_records=turn_records,
+                                    subgoal_outcomes=subgoal_outcomes,
+                                    subgoal_aria_snapshots=subgoal_aria_snapshots,
+                                    vision_fallbacks_used=total_vision_fallbacks,
+                                    app_bug_detected=True,
+                                    app_bug_reason=bug_reason,
+                                    app_bug_signals=app_bug_signals,
+                                )
                         missing_required: list[str] = []
                         missing_details: list[str] = []
                         claimed_node_ids: set[str] = set()
@@ -1984,6 +2142,39 @@ class TAORunner:
                         f"#{executed_count} {decision.action}({loc_spec or decision.key or decision.url or ''}) "
                         f"delta={diff.has_meaningful_delta}"
                     )
+
+                    # Fail closed immediately on HTTP >= 500 or uncaught pageerror for happy-path goals
+                    step_bug_sigs = _extract_step_app_bug_signals(step_tel, subgoal_id=sg.id, page_url=after.url)
+                    if step_bug_sigs and not expects_error_state:
+                        app_bug_signals.extend(step_bug_sigs)
+                        bug_reason = _format_app_bug_reason(step_bug_sigs)
+                        sg.status = "failed"
+                        subgoal_statuses[sg.id] = "failed"
+                        subgoal_outcomes.append(
+                            _build_subgoal_outcome(
+                                sg,
+                                turns_used=turn_guard,
+                                steps_recorded=executed_count,
+                                failure_reason=bug_reason,
+                            )
+                        )
+                        return TAOExecutionTrace(
+                            contract=working,
+                            steps=executed_steps,
+                            runtime_vars=runtime_vars,
+                            subgoal_statuses=subgoal_statuses,
+                            all_passed=False,
+                            failure_reason=bug_reason,
+                            loop_breaker_triggered=loop_breaker_triggered,
+                            recoverable_errors=recoverable_errors,
+                            turn_records=turn_records,
+                            subgoal_outcomes=subgoal_outcomes,
+                            subgoal_aria_snapshots=subgoal_aria_snapshots,
+                            vision_fallbacks_used=total_vision_fallbacks,
+                            app_bug_detected=True,
+                            app_bug_reason=bug_reason,
+                            app_bug_signals=app_bug_signals,
+                        )
 
                 if sg.status != "passed":
                     budget_fail = f"SubGoal {sg.id} did not reach passed state within turn budget."

@@ -957,6 +957,13 @@ async def run_v4_pipeline(
                 if trace is not None
                 else (active_runner.last_vision_fallbacks_used if active_runner is not None else 0)
             ),
+            "app_bug_detected": bool(trace.app_bug_detected) if trace is not None else False,
+            "app_bug_reason": trace.app_bug_reason if trace is not None else None,
+            "app_bug_signals": (
+                list(trace.app_bug_signals)
+                if trace is not None
+                else list(active_runner.last_app_bug_signals if active_runner is not None else [])
+            ),
         }
         raw_json = json.dumps(payload, indent=2, ensure_ascii=False)
         redacted_json = _redact_text(raw_json, secret_lits) or raw_json
@@ -1031,6 +1038,16 @@ async def run_v4_pipeline(
         summary["saved_cookies_count"] = saved_cookies_count or 0
 
     if not trace.all_passed:
+        if getattr(trace, "app_bug_detected", False):
+            bug_reason = trace.app_bug_reason or trace.failure_reason or "Server returned HTTP 5xx or uncaught pageerror."
+            summary["verdict"] = "APP_BUG"
+            summary["app_bug_reason"] = bug_reason
+            summary["classification_reason"] = bug_reason
+            summary["app_bug_signals"] = list(trace.app_bug_signals or [])
+            summary["repair_rounds_used"] = 0
+            summary["repair_history"] = []
+            (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            return 1, summary
         (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         return 2, summary
 
@@ -1097,6 +1114,10 @@ async def run_v4_pipeline(
     summary["verdict"] = loop_res["verdict"]
     if loop_res.get("classification_reason"):
         summary["classification_reason"] = loop_res["classification_reason"]
+    if loop_res.get("app_bug_reason"):
+        summary["app_bug_reason"] = loop_res["app_bug_reason"]
+    if loop_res.get("app_bug_signals"):
+        summary["app_bug_signals"] = loop_res["app_bug_signals"]
 
     if trace_payload is not None and loop_res["repair_history"]:
         trace_payload["repair_history"] = loop_res["repair_history"]

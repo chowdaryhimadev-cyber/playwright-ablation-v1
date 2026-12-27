@@ -459,3 +459,271 @@ def test_pillar3_pr_markdown_reporter_mixed_batch_and_exit_codes(tmp_path: Path)
         check=False,
     )
     assert proc_clean.returncode == 0, f"Expected exit 0 when every spec is KILLED 1.0, got {proc_clean.returncode}"
+
+
+def test_v531_http_500_raises_app_bug_with_zero_repairs_not_test_bug(tmp_path: Path) -> None:
+    """Verify HTTP 500 during happy-path TAO or Playwright replay raises APP_BUG immediately with 0 repairs."""
+    from utils.v4_repair_loop import classify_playwright_failure, run_v4_verify_and_repair_loop
+
+    class _Faulty500Server:
+        def __init__(self) -> None:
+            self._server: ThreadingHTTPServer | None = None
+            self._thread: threading.Thread | None = None
+            self.base_url: str = ""
+
+        def start(self) -> str:
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def _send(self, code: int, body: str, ctype: str = "text/html; charset=utf-8") -> None:
+                    raw = body.encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_GET(self) -> None:
+                    self._send(
+                        200,
+                        """<!doctype html><html><body>
+                          <h1>Record Board</h1>
+                          <form id="f">
+                            <label for="rec">Record name</label>
+                            <input id="rec" type="text" />
+                            <button type="submit">Save record</button>
+                          </form>
+                          <div role="status" id="st"></div>
+                          <script>
+                            document.getElementById('f').addEventListener('submit', async (e) => {
+                              e.preventDefault();
+                              const r = await fetch('/api/records', { method: 'POST', body: '{}' });
+                              document.getElementById('st').textContent = r.ok ? 'Saved' : 'Save failed';
+                            });
+                          </script>
+                        </body></html>""",
+                    )
+
+                def do_POST(self) -> None:
+                    self._send(500, '{"error":"internal_db_failure"}', "application/json")
+
+            self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            host, port = self._server.server_address
+            self.base_url = f"http://{host}:{port}"
+            self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+            self._thread.start()
+            return self.base_url
+
+        def stop(self) -> None:
+            if self._server is not None:
+                self._server.shutdown()
+                self._server.server_close()
+
+    class _SubmitRecordDecider:
+        def __init__(self) -> None:
+            self._step = 0
+
+        def __call__(self, ctx: TAODeciderContext) -> TAOAction:
+            self._step += 1
+            if self._step == 1:
+                tb = next(e for e in ctx.snapshot.elements if e.role == "textbox")
+                return TAOAction(action="fill", node_id=tb.node_id, value="Alpha Record", reason="fill record")
+            if self._step == 2:
+                btn = next(e for e in ctx.snapshot.elements if e.role == "button")
+                return TAOAction(action="click", node_id=btn.node_id, reason="submit record")
+            return TAOAction(action="subgoal_done", reason="done")
+
+    srv = _Faulty500Server()
+    base_url = srv.start()
+    try:
+        contract = TestContract(
+            contract_id="CT-500",
+            title="Create record in board",
+            raw_goal="Type Alpha Record into Record name, click Save record, and confirm it is saved.",
+            start_url=f"{base_url}/",
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="act",
+                    intent="Submit Alpha Record",
+                    max_actions=5,
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="text_visible",
+                            description="Saved confirmation is visible",
+                            expected_signals=["Saved"],
+                        )
+                    ],
+                )
+            ],
+        )
+        cfile = tmp_path / "fault_500.yaml"
+        cfile.write_text(contract.to_yaml_str(), encoding="utf-8")
+        out_root = tmp_path / "run_500"
+        rc, summary = asyncio.run(
+            run_v4_pipeline(
+                contract_path=cfile,
+                output_root=out_root,
+                decider=_SubmitRecordDecider(),
+                max_repair_rounds=2,
+            )
+        )
+        assert rc == 1, f"Expected non-zero exit code 1 on HTTP 500, got {rc}: {summary}"
+        assert summary["verdict"] == "APP_BUG"
+        assert summary["repair_rounds_used"] == 0
+        assert "500" in str(summary.get("app_bug_reason") or "")
+        assert "/api/records" in str(summary.get("app_bug_reason") or "")
+        assert len(summary.get("app_bug_signals") or []) >= 1
+        assert summary["app_bug_signals"][0]["status"] == 500
+
+        # Verify v4_verdict.json maps cleanly to APP BUG DETECTED (APP_BUG) in prReporter.js
+        gate_cli = resolve_standalone_gate_cli()
+        assert gate_cli is not None
+        pr_proc = subprocess.run(
+            ["node", str(gate_cli.parent / "prReporter.js"), str(out_root / "v4_verdict.json")],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert pr_proc.returncode == 1
+        assert "APP BUG DETECTED (APP_BUG)" in pr_proc.stdout
+        assert "500" in pr_proc.stdout
+    finally:
+        srv.stop()
+
+    # Layer 2 check: even if Playwright visually passed, captured 5xx signal raises APP_BUG with 0 repairs
+    spec_f = tmp_path / "visual_pass_500.spec.ts"
+    spec_f.write_text(
+        "import { test, expect } from '@playwright/test';\n"
+        "test('save', async ({ page }) => {\n"
+        "  await page.goto('/');\n"
+        "  await page.getByRole('button', { name: 'Save' }).click();\n"
+        "  await expect(page.getByRole('heading')).toBeVisible();\n"
+        "});\n",
+        encoding="utf-8",
+    )
+    repair_called = False
+
+    def _forbid_repair(_prompt: str) -> str:
+        nonlocal repair_called
+        repair_called = True
+        return "{}"
+
+    loop_res = run_v4_verify_and_repair_loop(
+        spec_f,
+        out_dir=tmp_path,
+        origin_url="http://127.0.0.1:9999",
+        use_auth=False,
+        verify_ablation=True,
+        max_mutations=4,
+        reset_state_cmd=None,
+        env_values=None,
+        trace_payload={"planned_contract": {"raw_goal": "Save record and confirm it persists."}},
+        max_repair_rounds=2,
+        repair_llm_callable=_forbid_repair,
+        playwright_runner=lambda _p: {
+            "passed": True,
+            "returncode": 0,
+            "stdout": "1 passed",
+            "stderr": "",
+            "app_bug_signals": [
+                {"kind": "http_5xx", "status": 500, "method": "POST", "url": "http://127.0.0.1:9999/api/items"}
+            ],
+        },
+        ablation_runner=lambda _p: {"verdict": "KILLED", "post_hardening_score": 1.0},
+    )
+    assert loop_res["verdict"] == "APP_BUG"
+    assert loop_res["exit_code"] == 1
+    assert loop_res["repair_rounds_used"] == 0
+    assert repair_called is False
+
+    # Intentional error-path goal is still allowed to test 500 / failure states
+    cls_err, _ = classify_playwright_failure(
+        "HTTP 500 Internal Server Error",
+        "",
+        goal="Submit invalid payload and verify the 500 error message is shown.",
+    )
+    assert cls_err == "TEST_BUG"
+
+
+def test_v531_repair_guardrail_rejects_enshrining_error_banner_as_expected_assertion(tmp_path: Path) -> None:
+    """Verify repair guardrail blocks introducing error-banner assertions on happy-path goals and rolls back byte-exact."""
+    from utils.v4_repair_loop import run_v4_verify_and_repair_loop, validate_repaired_spec_guardrails
+
+    orig_spec = (
+        "import { test, expect } from '@playwright/test';\n"
+        "test('add item', async ({ page }) => {\n"
+        "  await page.goto('/ledger');\n"
+        "  await page.getByLabel('Item name', { exact: true }).fill('Budget Item');\n"
+        "  await page.getByRole('button', { name: 'Add item', exact: true }).click();\n"
+        "  await expect(page.getByText('Budget Item', { exact: true })).toBeVisible();\n"
+        "});\n"
+    )
+    enshrined_spec = (
+        "import { test, expect } from '@playwright/test';\n"
+        "test('add item', async ({ page }) => {\n"
+        "  await page.goto('/ledger');\n"
+        "  await page.getByLabel('Item name', { exact: true }).fill('Budget Item');\n"
+        "  await page.getByRole('button', { name: 'Add item', exact: true }).click();\n"
+        "  await expect(page.getByRole('status')).toHaveText('Save failed');\n"
+        "});\n"
+    )
+    spec_file = tmp_path / "ledger.spec.ts"
+    spec_file.write_text(orig_spec, encoding="utf-8")
+
+    # 1. Happy-path goal: MUST reject enshrining 'Save failed'
+    ok_happy, errs_happy, _ = validate_repaired_spec_guardrails(
+        orig_spec,
+        enshrined_spec,
+        spec_file,
+        trigger="ablation_survived",
+        goal="Add Budget Item to the ledger and confirm it appears in the list.",
+    )
+    assert ok_happy is False
+    assert any("attempted to enshrine an application error state" in e for e in errs_happy)
+
+    # 2. Explicit error-path goal: MUST allow asserting 'Save failed'
+    ok_err_goal, errs_err_goal, _ = validate_repaired_spec_guardrails(
+        orig_spec,
+        enshrined_spec,
+        spec_file,
+        trigger="ablation_survived",
+        goal="Trigger a server failure and verify the Save failed error message is displayed.",
+    )
+    assert ok_err_goal is True, f"Intentional error-path assertion was wrongly blocked: {errs_err_goal}"
+
+    # 3. End-to-end repair loop escalates to APP_BUG and preserves original bytes on disk
+    orig_bytes = spec_file.read_bytes()
+    loop_res = run_v4_verify_and_repair_loop(
+        spec_file,
+        out_dir=tmp_path,
+        origin_url="http://127.0.0.1:9999",
+        use_auth=False,
+        verify_ablation=True,
+        max_mutations=4,
+        reset_state_cmd=None,
+        env_values=None,
+        trace_payload={"planned_contract": {"raw_goal": "Add Budget Item to the ledger and confirm it appears in the list."}},
+        max_repair_rounds=2,
+        repair_llm_callable=lambda _p: json.dumps(
+            {"diagnosis": "Asserted Save failed status banner", "updated_spec": enshrined_spec}
+        ),
+        playwright_runner=lambda _p: {"passed": True, "returncode": 0, "stdout": "1 passed", "stderr": ""},
+        ablation_runner=lambda _p: {
+            "verdict": "SURVIVED",
+            "killed_count": 0,
+            "mutants_run": 1,
+            "post_hardening_score": 0.0,
+            "survived_mutations": [{"actionIndex": 0, "action": 'Locator.click(role=button[name="Add item"])'}],
+        },
+    )
+    assert loop_res["verdict"] == "APP_BUG"
+    assert loop_res["exit_code"] == 1
+    assert spec_file.read_bytes() == orig_bytes
+    assert "Save failed" not in spec_file.read_text(encoding="utf-8")
+

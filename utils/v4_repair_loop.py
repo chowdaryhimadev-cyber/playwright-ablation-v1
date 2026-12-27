@@ -13,9 +13,12 @@ import json
 import os
 import re
 import subprocess
+import time
+import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
+from agents.explorer_v2.tao_runner import _goal_expects_error_state
 from utils.v4_idiomatic_emitter import validate_spec_with_single_ast_gate
 from validators.standalone_ablation_gate import run_standalone_ablation_gate
 
@@ -30,17 +33,128 @@ _APP_BUG_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:Uncaught\s+(?:TypeError|ReferenceError|SyntaxError|RangeError)|Application error:\s*a client-side exception|Unhandled Runtime Error)\b", re.IGNORECASE),
     re.compile(r"\bERR_CONNECTION_REFUSED\b|\bERR_NAME_NOT_RESOLVED\b", re.IGNORECASE),
 )
+_ERROR_ENSHRINEMENT_RE = re.compile(
+    r"\b(?:"
+    r"save\s+failed"
+    r"|failed"
+    r"|error"
+    r"|500|502|503|504"
+    r"|internal\s+server\s+error"
+    r"|something\s+went\s+wrong"
+    r"|unavailable"
+    r"|exception"
+    r"|bad\s+gateway"
+    r"|service\s+unavailable"
+    r")\b",
+    re.IGNORECASE,
+)
+_QUOTED_OR_REGEX_LIT_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\'|/([^/\n\\]+(?:\\.[^/\n\\]*)*)/[gimsuy]*')
+
+
+def _extract_app_bug_signals_from_trace_zip(trace_zip_path: Path) -> list[dict[str, Any]]:
+    """Inspect a Playwright `trace.zip` to extract live HTTP >= 500 responses and uncaught `pageerror` events."""
+    signals: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    if not trace_zip_path.is_file():
+        return signals
+    try:
+        with zipfile.ZipFile(trace_zip_path, "r") as zf:
+            for member in zf.namelist():
+                if member.endswith(".network"):
+                    for line in zf.read(member).decode("utf-8", errors="replace").splitlines():
+                        if not line.strip():
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except Exception:
+                            continue
+                        if ev.get("type") != "resource-snapshot":
+                            continue
+                        snap = ev.get("snapshot") or {}
+                        req = snap.get("request") or {}
+                        resp = snap.get("response") or {}
+                        status = int(resp.get("status") or 0)
+                        if status >= 500:
+                            method = str(req.get("method") or "GET").upper()
+                            url = str(req.get("url") or "")
+                            key = ("http_5xx", str(status), f"{method} {url}")
+                            if key not in seen:
+                                seen.add(key)
+                                signals.append(
+                                    {"kind": "http_5xx", "status": status, "method": method, "url": url}
+                                )
+                elif member.endswith(".trace"):
+                    for line in zf.read(member).decode("utf-8", errors="replace").splitlines():
+                        if not line.strip():
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except Exception:
+                            continue
+                        ev_type = str(ev.get("type") or "")
+                        if ev_type == "error":
+                            msg = str(ev.get("message") or "").strip()
+                            if msg:
+                                key = ("pageerror", msg[:120], "")
+                                if key not in seen:
+                                    seen.add(key)
+                                    signals.append({"kind": "pageerror", "message": msg[:300]})
+                        elif ev_type == "event" and ev.get("method") == "pageError":
+                            err_obj = (ev.get("params") or {}).get("error") or {}
+                            msg = str(err_obj.get("message") or err_obj or "").strip()
+                            if msg:
+                                key = ("pageerror", msg[:120], "")
+                                if key not in seen:
+                                    seen.add(key)
+                                    signals.append({"kind": "pageerror", "message": msg[:300]})
+    except Exception:
+        pass
+    return signals
+
+
+def _collect_playwright_trace_app_bugs(out_dir: Path, since_epoch: float) -> list[dict[str, Any]]:
+    """Find `trace.zip` artifacts written during the just-completed Playwright run and extract 5xx/pageerror signals."""
+    tr_root = out_dir / "test-results"
+    if not tr_root.is_dir():
+        return []
+    zips = [
+        p
+        for p in tr_root.rglob("trace.zip")
+        if p.is_file() and p.stat().st_mtime >= (since_epoch - 2.0)
+    ]
+    zips.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    signals: list[dict[str, Any]] = []
+    for zp in zips[:3]:
+        signals.extend(_extract_app_bug_signals_from_trace_zip(zp))
+    return signals
 
 
 def classify_playwright_failure(
     pw_stdout: str,
     pw_stderr: str,
     trace_payload: dict[str, Any] | None = None,
+    *,
+    goal: str = "",
+    pw_app_bug_signals: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
-    """Deterministically classify a Playwright failure as `APP_BUG` or `TEST_BUG`.
+    """Deterministically classify a Playwright run/failure as `APP_BUG` or `TEST_BUG`.
 
-    Returns `(classification, reason)`. Never masks genuine 5xx/pageerror/server crashes as test bugs.
+    Returns `(classification, reason)`. Never masks genuine 5xx/pageerror/server crashes as test bugs
+    unless the user goal explicitly asks to verify an error/5xx state.
     """
+    eff_goal = goal or str(((trace_payload or {}).get("planned_contract") or {}).get("raw_goal") or "")
+    if _goal_expects_error_state(eff_goal):
+        return "TEST_BUG", "Goal explicitly targets an error/failure state; treating Playwright mismatch as TEST_BUG."
+
+    for sig in pw_app_bug_signals or []:
+        if sig.get("kind") == "http_5xx":
+            return (
+                "APP_BUG",
+                f"HTTP {sig.get('status')} on {sig.get('method', 'REQUEST')} {sig.get('url') or sig.get('path', '')}".strip(),
+            )
+        if sig.get("kind") == "pageerror":
+            return "APP_BUG", f"Uncaught pageerror during Playwright replay: {str(sig.get('message') or '')[:180]}"
+
     combined = f"{pw_stdout or ''}\n{pw_stderr or ''}"
     for pat in _APP_BUG_PATTERNS:
         m = pat.search(combined)
@@ -48,6 +162,14 @@ def classify_playwright_failure(
             return "APP_BUG", f"Detected runtime application/server error in Playwright output: {m.group(0)!r}"
 
     if trace_payload:
+        for sig in trace_payload.get("app_bug_signals") or []:
+            if sig.get("kind") == "http_5xx":
+                return (
+                    "APP_BUG",
+                    f"HTTP {sig.get('status')} on {sig.get('method', 'REQUEST')} {sig.get('url') or sig.get('path', '')}".strip(),
+                )
+            if sig.get("kind") == "pageerror":
+                return "APP_BUG", f"Uncaught pageerror during exploration: {str(sig.get('message') or '')[:180]}"
         for tr in trace_payload.get("turn_records") or []:
             tel = tr.get("telemetry_summary") or {}
             for resp in tel.get("responses") or []:
@@ -59,6 +181,9 @@ def classify_playwright_failure(
                     return "APP_BUG", f"Application runtime error observed: {str(perr)[:180]}"
 
     return "TEST_BUG", "Failure appears to be a locator, timing, or assertion issue in the generated test."
+
+
+classify_failure = classify_playwright_failure
 
 
 def count_spec_actions(code: str) -> int:
@@ -97,6 +222,7 @@ def validate_repaired_spec_guardrails(
     *,
     trigger: str,
     env_values: dict[str, str] | None = None,
+    goal: str = "",
 ) -> tuple[bool, list[str], dict[str, Any]]:
     """Mechanically enforce anti-cheat guardrails before accepting any LLM-repaired `.spec.ts`."""
     errors: list[str] = []
@@ -162,6 +288,33 @@ def validate_repaired_spec_guardrails(
                     "Anti-cheat guardrail rejected repair: pre-submit self-echo `expect(sameInput).toHaveValue(...)` "
                     "is forbidden for killing a surviving `.fill()` mutant. Verify a post-action outcome instead."
                 )
+                break
+
+    # 3c. Anti-bug-enshrinement guard: on happy-path goals, forbid introducing new assertions matching error/failure banners
+    if not _goal_expects_error_state(goal):
+        orig_norm_lines = {re.sub(r"\s+", " ", ln.strip()) for ln in (original_code or "").splitlines()}
+        orig_lower = (original_code or "").lower()
+        goal_lower = (goal or "").lower()
+        for ln in (candidate_code or "").splitlines():
+            norm_ln = re.sub(r"\s+", " ", ln.strip())
+            if not norm_ln or norm_ln.startswith("//") or norm_ln in orig_norm_lines:
+                continue
+            if not re.search(r"\b(?:expect\s*\(|toHaveText\s*\(|toContainText\s*\(|getByText\s*\()", norm_ln):
+                continue
+            for lit_m in _QUOTED_OR_REGEX_LIT_RE.finditer(norm_ln):
+                lit_val = (lit_m.group(1) or lit_m.group(2) or lit_m.group(3) or "").strip()
+                if not lit_val:
+                    continue
+                err_m = _ERROR_ENSHRINEMENT_RE.search(lit_val)
+                if err_m:
+                    phrase = err_m.group(0).strip()
+                    if phrase.lower() not in orig_lower and phrase.lower() not in goal_lower:
+                        errors.append(
+                            "Anti-cheat guardrail rejected repair: attempted to enshrine an application error state "
+                            f"({lit_val!r}) as an expected assertion on a happy-path goal."
+                        )
+                        break
+            if any("attempted to enshrine an application error state" in e for e in errors):
                 break
 
     # 4. Single AST Gate verification (waitForTimeout, networkidle, force:true, conditional expect, etc.)
@@ -374,8 +527,9 @@ def _run_playwright_spec(
         pw_env["NO_AUTH"] = "0" if use_auth else "1"
         pw_env["USE_AUTH"] = "1" if use_auth else "0"
     npx_bin = "npx.cmd" if os.name == "nt" else "npx"
+    started_at = time.time()
     proc = subprocess.run(
-        [npx_bin, "playwright", "test", spec_path.name, "--reporter=line"],
+        [npx_bin, "playwright", "test", spec_path.name, "--reporter=line", "--trace=on"],
         cwd=str(REPO_ROOT),
         env=pw_env,
         capture_output=True,
@@ -383,11 +537,13 @@ def _run_playwright_spec(
         timeout=120,
         check=False,
     )
+    pw_app_bug_signals = _collect_playwright_trace_app_bugs(out_dir, started_at)
     return {
         "passed": proc.returncode == 0,
         "returncode": proc.returncode,
         "stdout": (proc.stdout or "")[-2500:],
         "stderr": (proc.stderr or "")[-1200:],
+        "app_bug_signals": pw_app_bug_signals,
     }
 
 
@@ -438,6 +594,8 @@ def run_v4_verify_and_repair_loop(
 
     repair_history: list[dict[str, Any]] = []
     trace_summary = _summarize_trace_for_repair(trace_payload)
+    raw_goal = str(((trace_payload or {}).get("planned_contract") or {}).get("raw_goal") or "")
+    expects_error_state = _goal_expects_error_state(raw_goal)
     ast_rounds_used = 0
     runtime_rounds_used = 0
     final_ast_report = initial_ast_report
@@ -477,7 +635,7 @@ def run_v4_verify_and_repair_loop(
                     llm_callable=repair_llm_callable,
                 )
                 ok_guard, guard_errs, ast_after = validate_repaired_spec_guardrails(
-                    orig_code, cand_code, spec_path, trigger="ast_fail", env_values=env_values
+                    orig_code, cand_code, spec_path, trigger="ast_fail", env_values=env_values, goal=raw_goal
                 )
             except Exception as llm_exc:
                 diagnosis, ok_guard, guard_errs, ast_after = f"Repair LLM error: {llm_exc}", False, [str(llm_exc)], initial_ast_report
@@ -536,12 +694,41 @@ def run_v4_verify_and_repair_loop(
     last_ablation_rollback_feedback = ""
 
     while True:
+        # Phase 0b: Fail closed immediately if Live Playwright or TAO trace observed HTTP 5xx / pageerror on a happy-path goal
+        pw_signals = list(pw_res.get("app_bug_signals") or [])
+        trace_signals = list((trace_payload or {}).get("app_bug_signals") or [])
+        if not expects_error_state:
+            cls_pre, cls_pre_reason = classify_playwright_failure(
+                str(pw_res.get("stdout") or "") if not pw_res.get("passed") else "",
+                str(pw_res.get("stderr") or "") if not pw_res.get("passed") else "",
+                trace_payload,
+                goal=raw_goal,
+                pw_app_bug_signals=pw_signals,
+            )
+            if cls_pre == "APP_BUG":
+                all_bug_sigs = pw_signals or trace_signals
+                return {
+                    "exit_code": 1,
+                    "verdict": "APP_BUG",
+                    "app_bug_reason": cls_pre_reason,
+                    "classification_reason": cls_pre_reason,
+                    "app_bug_signals": all_bug_sigs,
+                    "initial_playwright": initial_pw,
+                    "final_playwright": pw_res,
+                    "initial_ablation": initial_ab,
+                    "final_ablation": ab_res,
+                    "repair_rounds_used": ast_rounds_used + runtime_rounds_used,
+                    "repair_history": repair_history,
+                }
+
         # Phase A: Handle Live Playwright failure
         if not pw_res.get("passed"):
             cls, cls_reason = classify_playwright_failure(
                 str(pw_res.get("stdout") or ""),
                 str(pw_res.get("stderr") or ""),
                 trace_payload,
+                goal=raw_goal,
+                pw_app_bug_signals=pw_signals,
             )
             if cls == "APP_BUG":
                 repair_history.append(
@@ -557,7 +744,9 @@ def run_v4_verify_and_repair_loop(
                 return {
                     "exit_code": 1,
                     "verdict": "APP_BUG",
+                    "app_bug_reason": cls_reason,
                     "classification_reason": cls_reason,
+                    "app_bug_signals": pw_signals or trace_signals,
                     "initial_playwright": initial_pw,
                     "final_playwright": pw_res,
                     "initial_ablation": initial_ab,
@@ -605,7 +794,7 @@ def run_v4_verify_and_repair_loop(
                         llm_callable=repair_llm_callable,
                     )
                     ok_guard, guard_errs, _ = validate_repaired_spec_guardrails(
-                        orig_code, cand_code, spec_path, trigger="playwright_fail", env_values=env_values
+                        orig_code, cand_code, spec_path, trigger="playwright_fail", env_values=env_values, goal=raw_goal
                     )
                     if ok_guard:
                         break
@@ -632,16 +821,31 @@ def run_v4_verify_and_repair_loop(
                 }
 
             if not ok_guard:
+                spec_path.write_bytes(orig_bytes)
+                enshrined_err = next((e for e in guard_errs if "attempted to enshrine an application error state" in e), "")
                 repair_history.append(
                     {
                         "round": total_round_idx,
                         "trigger": "playwright_fail",
-                        "classification": "TEST_BUG",
+                        "classification": "APP_BUG" if enshrined_err else "TEST_BUG",
                         "diagnosis": diagnosis,
                         "accepted": False,
                         "guardrail_errors": guard_errs,
                     }
                 )
+                if enshrined_err:
+                    return {
+                        "exit_code": 1,
+                        "verdict": "APP_BUG",
+                        "app_bug_reason": enshrined_err,
+                        "classification_reason": enshrined_err,
+                        "initial_playwright": initial_pw,
+                        "final_playwright": pw_res,
+                        "initial_ablation": initial_ab,
+                        "final_ablation": ab_res,
+                        "repair_rounds_used": total_round_idx,
+                        "repair_history": repair_history,
+                    }
                 continue
 
             spec_path.write_text(cand_code, encoding="utf-8")
@@ -762,7 +966,7 @@ def run_v4_verify_and_repair_loop(
                     llm_callable=repair_llm_callable,
                 )
                 ok_guard, guard_errs, _ = validate_repaired_spec_guardrails(
-                    orig_code, cand_code, spec_path, trigger="ablation_survived", env_values=env_values
+                    orig_code, cand_code, spec_path, trigger="ablation_survived", env_values=env_values, goal=raw_goal
                 )
                 if ok_guard:
                     break
@@ -798,17 +1002,32 @@ def run_v4_verify_and_repair_loop(
             }
 
         if not ok_guard:
+            spec_path.write_bytes(orig_bytes)
+            enshrined_err = next((e for e in guard_errs if "attempted to enshrine an application error state" in e), "")
             repair_history.append(
                 {
                     "round": total_round_idx,
                     "trigger": "ablation_survived",
-                    "classification": "TEST_BUG",
+                    "classification": "APP_BUG" if enshrined_err else "TEST_BUG",
                     "diagnosis": diagnosis,
                     "accepted": False,
                     "guardrail_retries": guardrail_retries,
                     "guardrail_errors": guard_errs,
                 }
             )
+            if enshrined_err:
+                return {
+                    "exit_code": 1,
+                    "verdict": "APP_BUG",
+                    "app_bug_reason": enshrined_err,
+                    "classification_reason": enshrined_err,
+                    "initial_playwright": initial_pw,
+                    "final_playwright": pw_res,
+                    "initial_ablation": initial_ab,
+                    "final_ablation": ab_res,
+                    "repair_rounds_used": total_round_idx,
+                    "repair_history": repair_history,
+                }
             if runtime_rounds_used < max_repair_rounds:
                 skip_next_ablation = True
                 last_ablation_rollback_feedback = "Previous round rejected by guardrail: " + "; ".join(guard_errs)
