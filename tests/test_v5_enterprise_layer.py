@@ -1,0 +1,461 @@
+"""Phase 3 Enterprise Layer verification suite (`v5.3-enterprise-layer`).
+
+Covers:
+  1. Multi-role `storageState` save (`--save-auth-profile`) + authenticated reload (`--auth-profile`)
+     + emitted `test.use({ storageState: ... })` passing AST Gate & Per-Action Ablation Gate + secret hygiene.
+  2. Real subprocess MCP stdio handshake (`python mcp_server.py`) via official `mcp` SDK client:
+     `tools/list` returns all 3 tools + live `verify_playwright_spec` calls (`KILLED` and `SURVIVED` attribution).
+  3. CI PR Markdown reporter (`dist/prReporter.js`) classifying a mixed batch (`KILLED`, `SURVIVED`, `APP_BUG`,
+     `AST_ERROR`) and enforcing strict CI exit codes (`1` vs `0`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import subprocess
+import sys
+import threading
+from urllib.parse import parse_qs, urlsplit
+from pathlib import Path
+from typing import Any
+
+from agents.explorer_v2.tao_runner import TAOAction, TAODeciderContext
+from schemas.execution_plan import Postcondition, SubGoal, TestContract
+from utils.v4_contract_compiler import REPO_ROOT, resolve_auth_profile_path, run_v4_pipeline
+from validators.standalone_ablation_gate import resolve_standalone_gate_cli
+
+
+class _MultiRoleAppServer:
+    """Self-contained local cookie-authenticated multi-role app for deterministic storageState E2E testing."""
+
+    def __init__(self) -> None:
+        self.secret_tokens = {
+            "admin": "tok_secret_admin_99887766",
+            "member": "tok_secret_member_11223344",
+        }
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.base_url: str = ""
+
+    def start(self) -> str:
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _read_role(self) -> str | None:
+                raw_cookie = self.headers.get("Cookie") or ""
+                jar = SimpleCookie()
+                jar.load(raw_cookie)
+                morsel = jar.get("qa_session_token")
+                if not morsel:
+                    return None
+                val = morsel.value
+                for role_name, secret_val in outer.secret_tokens.items():
+                    if val == secret_val:
+                        return role_name
+                return None
+
+            def _send_html(self, status: int, body: str, extra_headers: dict[str, str] | None = None) -> None:
+                payload = body.encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self) -> None:
+                parsed = urlsplit(self.path)
+                if parsed.path == "/login":
+                    self._send_html(
+                        200,
+                        """<!doctype html>
+                        <html><body>
+                          <h1>Portal Sign In</h1>
+                          <form method="POST" action="/login">
+                            <label for="acct">Account</label>
+                            <input id="acct" name="account" type="text" />
+                            <button type="submit">Enter Portal</button>
+                          </form>
+                        </body></html>""",
+                    )
+                    return
+
+                if parsed.path == "/workspace":
+                    role = self._read_role()
+                    if not role:
+                        self.send_response(302)
+                        self.send_header("Location", "/login")
+                        self.end_headers()
+                        return
+                    controls = (
+                        '<button id="actBtn" onclick="document.getElementById(\'out\').textContent=\'Policy published by admin\'">Publish Policy</button>'
+                        if role == "admin"
+                        else '<p>Read-only member view</p>'
+                    )
+                    self._send_html(
+                        200,
+                        f"""<!doctype html>
+                        <html><body>
+                          <h1>Workspace ({role})</h1>
+                          {controls}
+                          <div id="out" role="status">Idle</div>
+                        </body></html>""",
+                    )
+                    return
+
+                self._send_html(404, "<h1>Not Found</h1>")
+
+            def do_POST(self) -> None:
+                parsed = urlsplit(self.path)
+                if parsed.path == "/login":
+                    length = int(self.headers.get("Content-Length") or "0")
+                    raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
+                    fields = parse_qs(raw_body)
+                    acct = (fields.get("account") or [""])[0].strip().lower()
+                    if acct in outer.secret_tokens:
+                        tok = outer.secret_tokens[acct]
+                        self.send_response(302)
+                        self.send_header("Set-Cookie", f"qa_session_token={tok}; Path=/; HttpOnly")
+                        self.send_header("Location", "/workspace")
+                        self.end_headers()
+                        return
+                    self._send_html(401, "<h1>Unauthorized</h1>")
+                    return
+                self._send_html(404, "<h1>Not Found</h1>")
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        host, port = self._server.server_address
+        self.base_url = f"http://{host}:{port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self.base_url
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+
+
+class _ScriptedRoleDecider:
+    """Deterministic callable decider used to test storageState save & authenticated execution without live LLM variance."""
+
+    def __init__(self, account_to_fill: str | None = None) -> None:
+        self.account_to_fill = account_to_fill
+        self._filled = False
+        self._clicked = False
+
+    def __call__(self, ctx: TAODeciderContext) -> TAOAction:
+        snap = ctx.snapshot
+        if self.account_to_fill:
+            if not self._filled:
+                tb = next((e for e in snap.elements if e.role == "textbox"), None)
+                assert tb is not None, f"Expected login textbox, got {snap.elements}"
+                self._filled = True
+                return TAOAction(action="fill", node_id=tb.node_id, value=self.account_to_fill, reason="fill account")
+            if not self._clicked:
+                btn = next((e for e in snap.elements if e.role == "button"), None)
+                assert btn is not None
+                self._clicked = True
+                return TAOAction(action="click", node_id=btn.node_id, reason="submit login")
+            hd = next((e for e in snap.elements if "Workspace" in e.name), None)
+            ev_ids = [hd.node_id] if hd else []
+            return TAOAction(action="subgoal_done", evidence_node_ids=ev_ids, reason="logged in")
+
+        if not self._clicked:
+            btn = next((e for e in snap.elements if e.role == "button" and "Publish" in e.name), None)
+            assert btn is not None, f"Expected authenticated Publish Policy button without login wall, got {snap.elements}"
+            self._clicked = True
+            return TAOAction(action="click", node_id=btn.node_id, reason="publish policy as authenticated admin")
+        st = next((e for e in snap.elements if "Policy published by admin" in e.name), None)
+        ev_ids = [st.node_id] if st else []
+        return TAOAction(action="subgoal_done", evidence_node_ids=ev_ids, reason="published")
+
+
+def test_pillar1_multirole_storage_state_save_reload_and_ablation(tmp_path: Path) -> None:
+    app = _MultiRoleAppServer()
+    base_url = app.start()
+    admin_profile = "_pytest_v53_admin"
+    member_profile = "_pytest_v53_member"
+    admin_path = resolve_auth_profile_path(admin_profile)
+    member_path = resolve_auth_profile_path(member_profile)
+
+    try:
+        # 1. Save both admin and member storageState profiles
+        for role_name, prof_name in (("admin", admin_profile), ("member", member_profile)):
+            login_contract = TestContract(
+                contract_id=f"CT-10{1 if role_name == 'admin' else 2}",
+                title=f"Sign in as {role_name}",
+                raw_goal=f"Sign in as {role_name} and reach workspace",
+                start_url=f"{base_url}/login",
+                subgoals=[
+                    SubGoal(
+                        id="SG-1",
+                        order=1,
+                        kind="auth",
+                        intent=f"Authenticate as {role_name}",
+                        max_actions=5,
+                        postconditions=[
+                            Postcondition(
+                                id="PC-1",
+                                kind="text_visible",
+                                description=f"Workspace ({role_name}) heading is visible",
+                                expected_signals=[f"Workspace ({role_name})"],
+                            )
+                        ],
+                    )
+                ],
+            )
+            cfile = tmp_path / f"login_{role_name}.yaml"
+            cfile.write_text(login_contract.to_yaml_str(), encoding="utf-8")
+            rc, summary = asyncio.run(
+                run_v4_pipeline(
+                    contract_path=cfile,
+                    output_root=REPO_ROOT / "qa-artifacts" / f"_pytest_v53_save_{role_name}",
+                    run_id=f"pytest-v53-save-{role_name}",
+                    decider=_ScriptedRoleDecider(account_to_fill=role_name),
+                    save_auth_profile=prof_name,
+                    max_repair_rounds=0,
+                )
+            )
+            assert rc == 0, f"Login save failed for {role_name}: {summary}"
+            saved_p = resolve_auth_profile_path(prof_name)
+            assert saved_p.is_file()
+            assert summary.get("saved_cookies_count", 0) >= 1
+            # Secret hygiene: raw cookie token must NEVER leak into v4_trace.json or v4_verdict.json
+            secret_tok = app.secret_tokens[role_name]
+            assert secret_tok not in Path(summary["trace_path"]).read_text(encoding="utf-8")
+            assert secret_tok not in (REPO_ROOT / "qa-artifacts" / f"_pytest_v53_save_{role_name}" / "v4_verdict.json").read_text(encoding="utf-8")
+
+        # 2. Reload authenticated admin profile directly on protected `/workspace` (skipping `/login` completely!)
+        protected_contract = TestContract(
+            contract_id="CT-103",
+            title="Publish policy from authenticated admin workspace",
+            raw_goal="Open protected workspace as admin and publish policy",
+            start_url=f"{base_url}/workspace",
+            auth_profile=admin_profile,
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="act",
+                    intent="Click Publish Policy and confirm status updates",
+                    max_actions=4,
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="text_visible",
+                            description="Status displays Policy published by admin",
+                            expected_signals=["Policy published by admin"],
+                        )
+                    ],
+                )
+            ],
+        )
+        pfile = tmp_path / "protected_admin.yaml"
+        pfile.write_text(protected_contract.to_yaml_str(), encoding="utf-8")
+        auth_out_root = REPO_ROOT / "qa-artifacts" / "_pytest_v53_auth_run"
+        rc_auth, sum_auth = asyncio.run(
+            run_v4_pipeline(
+                contract_path=pfile,
+                output_root=auth_out_root,
+                decider=_ScriptedRoleDecider(account_to_fill=None),
+                auth_profile=admin_profile,
+                verify_ablation=True,
+                max_mutations=4,
+                max_repair_rounds=0,
+            )
+        )
+        assert rc_auth == 0, f"Authenticated run failed: {sum_auth}"
+        assert sum_auth["verdict"] == "PASSED"
+        spec_file = Path(sum_auth["spec_path"])
+        spec_text = spec_file.read_text(encoding="utf-8")
+        assert f'test.use({{ storageState: process.env.PW_STORAGE_STATE || ".auth/{admin_profile}.json" }});' in spec_text
+        assert "clearCookies()" not in spec_text
+        assert sum_auth["ast"]["passed"] is True
+        assert sum_auth["ablation"]["verdict"] == "KILLED"
+        assert sum_auth["ablation"]["post_hardening_score"] == 1.0
+    finally:
+        app.stop()
+        admin_path.unlink(missing_ok=True)
+        member_path.unlink(missing_ok=True)
+
+
+def test_pillar2_real_mcp_stdio_sdk_handshake_and_verify_spec() -> None:
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    work_dir = REPO_ROOT / "qa-artifacts" / "_pytest_v53_mcp_stdio" / "output" / "tests"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    honest_spec = work_dir / "honest_counter.spec.ts"
+    honest_spec.write_text(
+        "import { test, expect } from '@playwright/test';\n"
+        "test('honest action check', async ({ page }) => {\n"
+        "  await page.setContent('<button onclick=\"this.textContent=\\'Verified\\'\">Apply</button>');\n"
+        "  await page.getByRole('button', { name: 'Apply', exact: true }).click();\n"
+        "  await expect(page.getByRole('button', { name: 'Verified', exact: true })).toHaveText('Verified');\n"
+        "});\n",
+        encoding="utf-8",
+    )
+
+    weak_spec = work_dir / "weak_unasserted.spec.ts"
+    weak_spec.write_text(
+        "import { test, expect } from '@playwright/test';\n"
+        "test('weak unasserted fill', async ({ page }) => {\n"
+        "  await page.setContent('<h1>Form</h1><label for=\"n\">Title</label><input id=\"n\" />');\n"
+        "  await page.getByLabel('Title', { exact: true }).fill('Draft');\n"
+        "  await expect(page.getByRole('heading', { name: 'Form', exact: true })).toBeVisible();\n"
+        "});\n",
+        encoding="utf-8",
+    )
+
+    async def _exercise_mcp_stdio() -> tuple[list[str], dict[str, Any], dict[str, Any]]:
+        server_params = StdioServerParameters(
+            command=sys.executable,
+            args=[str(REPO_ROOT / "mcp_server.py")],
+            cwd=str(REPO_ROOT),
+        )
+        async with stdio_client(server_params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                tools_res = await session.list_tools()
+                names = [t.name for t in tools_res.tools]
+
+                res_killed = await session.call_tool(
+                    "verify_playwright_spec",
+                    {
+                        "spec_path": str(honest_spec),
+                        "max_mutations": 4,
+                        "baseline_retries": 1,
+                    },
+                )
+                killed_json = json.loads(res_killed.content[0].text)
+
+                res_surv = await session.call_tool(
+                    "verify_playwright_spec",
+                    {
+                        "spec_path": str(weak_spec),
+                        "max_mutations": 4,
+                        "baseline_retries": 0,
+                    },
+                )
+                surv_json = json.loads(res_surv.content[0].text)
+                return names, killed_json, surv_json
+
+    tool_names, killed_payload, survived_payload = asyncio.run(_exercise_mcp_stdio())
+    assert set(tool_names) == {
+        "verify_playwright_spec",
+        "generate_verified_test",
+        "capture_auth_profile",
+    }
+
+    assert killed_payload["verdict"] == "KILLED", f"Unexpected killed payload: {killed_payload}"
+    assert killed_payload["score"] == 1.0
+    assert killed_payload["killed"] >= 1
+    assert killed_payload["ast_errors"] == []
+    assert killed_payload["surviving_actions"] == []
+
+    assert survived_payload["verdict"] == "SURVIVED", f"Unexpected survived payload: {survived_payload}"
+    assert survived_payload["score"] == 0.0
+    assert len(survived_payload["surviving_actions"]) == 1
+    surv_item = survived_payload["surviving_actions"][0]
+    assert surv_item["line"] == 4
+    assert ".fill('Draft')" in surv_item["code"]
+    assert "expect(" in surv_item["fix_hint"]
+
+
+def test_pillar3_pr_markdown_reporter_mixed_batch_and_exit_codes(tmp_path: Path) -> None:
+    gate_cli = resolve_standalone_gate_cli()
+    assert gate_cli is not None
+    pr_reporter_js = gate_cli.parent / "prReporter.js"
+    assert pr_reporter_js.is_file(), f"Expected compiled prReporter.js at {pr_reporter_js}"
+
+    sample_spec = tmp_path / "checkout.spec.ts"
+    sample_spec.write_text(
+        "import { test, expect } from '@playwright/test';\n"
+        "test('checkout', async ({ page }) => {\n"
+        "  await page.goto('/cart');\n"
+        "  await page.getByLabel('Coupon').fill('SAVE10');\n"
+        "  await expect(page.getByRole('heading', { name: 'Cart' })).toBeVisible();\n"
+        "});\n",
+        encoding="utf-8",
+    )
+
+    mixed_json = tmp_path / "mixed_verdicts.json"
+    mixed_entries = [
+        {
+            "spec_path": "tests/verified_flow.spec.ts",
+            "verdict": "PASSED",
+            "ast": {"passed": True, "violations": []},
+            "ablation": {"verdict": "KILLED", "killed_count": 3, "mutants_run": 3, "post_hardening_score": 1.0},
+        },
+        {
+            "spec_path": str(sample_spec),
+            "verdict": "SURVIVED",
+            "ast": {"passed": True, "violations": []},
+            "ablation": {
+                "verdict": "SURVIVED",
+                "killed_count": 0,
+                "mutants_run": 1,
+                "post_hardening_score": 0.0,
+                "survived_mutations": [
+                    {"actionIndex": 0, "action": 'Locator.fill(internal:label="Coupon"s)'}
+                ],
+            },
+        },
+        {
+            "spec_path": "tests/orders_api.spec.ts",
+            "verdict": "APP_BUG",
+            "classification_reason": "Server returned HTTP 500 during workflow (POST /api/orders -> 500).",
+            "ast": {"passed": True, "violations": []},
+        },
+        {
+            "spec_path": "tests/flaky_sleep.spec.ts",
+            "verdict": "FAILED_AST",
+            "ast": {
+                "passed": False,
+                "violations": [
+                    {"ruleId": 5, "ruleName": "No waitForTimeout", "line": 12, "message": "Banned static wait"}
+                ],
+            },
+        },
+    ]
+    mixed_json.write_text(json.dumps(mixed_entries, indent=2), encoding="utf-8")
+
+    md_out = tmp_path / "pr_report.md"
+    proc_mixed = subprocess.run(
+        ["node", str(pr_reporter_js), str(mixed_json), "--markdown-out", str(md_out)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc_mixed.returncode == 1, f"Expected exit 1 on mixed batch, got {proc_mixed.returncode}: {proc_mixed.stderr}"
+    rendered = md_out.read_text(encoding="utf-8")
+    assert "PASS (KILLED)" in rendered
+    assert "FAKE-GREEN BLOCKED (SURVIVED)" in rendered
+    assert "L4:" in rendered and ".fill('SAVE10')" in rendered
+    assert "APP BUG DETECTED (APP_BUG)" in rendered
+    assert "STATIC GATE BLOCKED (AST_ERROR)" in rendered
+
+    clean_json = tmp_path / "all_killed.json"
+    clean_json.write_text(json.dumps([mixed_entries[0]], indent=2), encoding="utf-8")
+    proc_clean = subprocess.run(
+        ["node", str(pr_reporter_js), str(clean_json)],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc_clean.returncode == 0, f"Expected exit 0 when every spec is KILLED 1.0, got {proc_clean.returncode}"

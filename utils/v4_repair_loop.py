@@ -109,6 +109,13 @@ def validate_repaired_spec_guardrails(
             if v in candidate_code:
                 errors.append(f"Plaintext secret from env var '{k}' leaked into repaired spec.")
 
+    # 1b. Saved auth storageState preservation guard
+    if "test.use({" in (original_code or "") and "storageState" in (original_code or ""):
+        if "test.use({" not in candidate_code or "storageState" not in candidate_code:
+            errors.append(
+                "Anti-cheat guardrail rejected repair: `test.use({ storageState: ... })` was removed from authenticated spec."
+            )
+
     # 2. Strict action-preservation guard on EVERY repair round (including ast_fail, playwright_fail, ablation_survived)
     orig_actions = count_spec_actions(original_code)
     cand_actions = count_spec_actions(candidate_code)
@@ -228,7 +235,7 @@ def _summarize_trace_for_repair(trace_payload: dict[str, Any] | None) -> str:
     return "\n".join(lines)[:8000]
 
 
-def _capture_live_aria_snapshot_sync(url: str) -> str:
+def _capture_live_aria_snapshot_sync(url: str, storage_state_path: Path | str | None = None) -> str:
     """Best-effort quick headless Chromium `aria_snapshot()` for live locator grounding during repair."""
     if not url or not url.startswith(("http://", "https://")):
         return ""
@@ -238,7 +245,11 @@ def _capture_live_aria_snapshot_sync(url: str) -> str:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             try:
-                page = browser.new_page(viewport={"width": 1280, "height": 720})
+                ctx_kwargs: dict[str, Any] = {"viewport": {"width": 1280, "height": 720}}
+                if storage_state_path and Path(storage_state_path).is_file():
+                    ctx_kwargs["storage_state"] = str(Path(storage_state_path).resolve())
+                context = browser.new_context(**ctx_kwargs)
+                page = context.new_page()
                 page.goto(url, wait_until="domcontentloaded", timeout=10000)
                 return str(page.locator("body").aria_snapshot() or "")[:3500]
             finally:
@@ -344,6 +355,7 @@ def _run_playwright_spec(
     origin_url: str,
     use_auth: bool,
     env_values: dict[str, str] | None,
+    storage_state_path: Path | str | None = None,
 ) -> dict[str, Any]:
     pw_env = os.environ.copy()
     if env_values:
@@ -351,8 +363,16 @@ def _run_playwright_spec(
     pw_env["PLAYWRIGHT_BASE_URL"] = origin_url
     pw_env["BASE_URL"] = origin_url
     pw_env["QA_WORKSPACE_OUTPUT"] = str(out_dir)
-    pw_env["NO_AUTH"] = "0" if use_auth else "1"
-    pw_env["USE_AUTH"] = "1" if use_auth else "0"
+    if storage_state_path:
+        ss_str = str(Path(storage_state_path).resolve())
+        pw_env["PW_STORAGE_STATE"] = ss_str
+        pw_env["QA_STORAGE_STATE"] = ss_str
+        pw_env["PLAYWRIGHT_STORAGE_STATE"] = ss_str
+        pw_env["NO_AUTH"] = "0"
+        pw_env["USE_AUTH"] = "1"
+    else:
+        pw_env["NO_AUTH"] = "0" if use_auth else "1"
+        pw_env["USE_AUTH"] = "1" if use_auth else "0"
     npx_bin = "npx.cmd" if os.name == "nt" else "npx"
     proc = subprocess.run(
         [npx_bin, "playwright", "test", spec_path.name, "--reporter=line"],
@@ -384,14 +404,23 @@ def run_v4_verify_and_repair_loop(
     trace_payload: dict[str, Any] | None = None,
     initial_ast_report: dict[str, Any] | None = None,
     max_repair_rounds: int = 2,
+    storage_state_path: Path | str | None = None,
     repair_llm_callable: Callable[[str], str] | None = None,
     playwright_runner: Callable[[Path], dict[str, Any]] | None = None,
     ablation_runner: Callable[[Path], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run AST Repair (if needed) + Live Playwright + Per-Action Ablation with bounded self-correction."""
+    eff_env_for_gate = dict(env_values or {})
+    if storage_state_path:
+        eff_env_for_gate["PW_STORAGE_STATE"] = str(Path(storage_state_path).resolve())
     pw_run = playwright_runner or (
         lambda p: _run_playwright_spec(
-            p, out_dir=out_dir, origin_url=origin_url, use_auth=use_auth, env_values=env_values
+            p,
+            out_dir=out_dir,
+            origin_url=origin_url,
+            use_auth=use_auth,
+            env_values=env_values,
+            storage_state_path=storage_state_path,
         )
     )
     ab_run = ablation_runner or (
@@ -400,9 +429,10 @@ def run_v4_verify_and_repair_loop(
             per_action=True,
             max_mutations=max_mutations,
             reset_state_cmd=reset_state_cmd,
-            env_extra=env_values,
+            env_extra=eff_env_for_gate,
             base_url=origin_url,
-            use_auth=use_auth,
+            use_auth=True if storage_state_path else use_auth,
+            storage_state_path=storage_state_path,
         )
     )
 
@@ -556,7 +586,8 @@ def run_v4_verify_and_repair_loop(
             eff_trace_summary = trace_summary
             if repair_llm_callable is None:
                 live_aria = _capture_live_aria_snapshot_sync(
-                    str((trace_payload or {}).get("start_url") or origin_url)
+                    str((trace_payload or {}).get("start_url") or origin_url),
+                    storage_state_path=storage_state_path,
                 )
                 if live_aria:
                     eff_trace_summary = f"{trace_summary}\n\nLIVE CHROMIUM ARIA SNAPSHOT:\n{live_aria}"

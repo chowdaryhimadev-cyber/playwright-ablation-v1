@@ -71,6 +71,7 @@ STRICT RULES:
 9. COHESIVE SUB-GOALS: Group cohesive form interactions (fill inputs + click submit) into ONE `SubGoal` whose postcondition verifies the real observable outcome (error banner, route change, created item, status change), rather than splitting "fill fields" and "click submit" into separate sub-goals.
 10. SAME-URL DRAWERS & MODALS: NEVER emit `kind="url_matches"` with guessed keywords (e.g., "cart", "checkout", "profile", "settings") when `raw_goal` only asks to "open X" without naming an explicit URL path (`/` or `http`). Opening a cart, menu, filter panel, or settings view on a modern SPA often renders a same-URL drawer/modal/popover — prefer `kind="element_state"` or `kind="text_visible"` verifying the revealed view/controls.
 11. COMPLETE RESULT VERIFICATION: When `raw_goal` asks to fill multiple specific inputs and confirm the submitted values appear on a results page, include verifiable postconditions for every explicitly requested submitted value (using "${{ENV:...}}" placeholders for any env-backed secret field when echoed).
+12. SAVED AUTH SESSION: When `auth_profile` is non-null, the browser ALREADY starts logged in via saved `storageState`. NEVER emit a login/sign-in SubGoal unless `raw_goal` explicitly asks to log in.
 """
 
 

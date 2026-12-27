@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import structlog
 
@@ -57,12 +59,51 @@ def _extract_json_from_cli_output(stdout: str) -> Optional[dict[str, Any]]:
     return None
 
 
+def _discover_spec_run_metadata(resolved_spec: Path) -> tuple[str, str]:
+    """Auto-discover `(origin_base_url, storage_state_path)` for specs generated under `<run_dir>/output/tests/*.spec.ts`."""
+    discovered_origin = ""
+    discovered_storage = ""
+    try:
+        if resolved_spec.is_file() and resolved_spec.parent.name == "tests":
+            run_dir = resolved_spec.parent.parent.parent
+            trace_file = run_dir / "v4_trace.json"
+            if trace_file.is_file():
+                tdata = json.loads(trace_file.read_text(encoding="utf-8"))
+                s_url = str(tdata.get("start_url") or "").strip()
+                if s_url:
+                    ps = urlsplit(s_url)
+                    if ps.scheme and ps.netloc:
+                        discovered_origin = f"{ps.scheme}://{ps.netloc}"
+            verdict_file = run_dir / "v4_verdict.json"
+            if verdict_file.is_file():
+                vdata = json.loads(verdict_file.read_text(encoding="utf-8"))
+                sp = str(vdata.get("loaded_storage_state_path") or "").strip()
+                if sp and Path(sp).is_file():
+                    discovered_storage = str(Path(sp).resolve())
+        if not discovered_storage and resolved_spec.is_file():
+            spec_txt = resolved_spec.read_text(encoding="utf-8", errors="replace")
+            m = re.search(
+                r"test\.use\(\s*\{\s*storageState\s*:\s*(?:process\.env\.[A-Z0-9_]+\s*\|\|\s*)?['\"]([^'\"]+)['\"]",
+                spec_txt,
+            )
+            if m:
+                cand = Path(m.group(1))
+                if not cand.is_absolute():
+                    cand = (REPO_ROOT / cand).resolve()
+                if cand.is_file():
+                    discovered_storage = str(cand)
+    except Exception:
+        pass
+    return discovered_origin, discovered_storage
+
+
 def run_standalone_ablation_gate(
     spec_path: Path,
     *,
     ast_only: bool = False,
     per_action: bool = True,
     max_mutations: Optional[int] = None,
+    baseline_retries: Optional[int] = None,
     reset_state_cmd: Optional[str] = None,
     timeout_seconds: int = 240,
     env_extra: Optional[dict[str, str]] = None,
@@ -96,6 +137,8 @@ def run_standalone_ablation_gate(
         cmd.append("--per-action")
         eff_max = max(1, int(max_mutations)) if max_mutations is not None else 8
         cmd.extend(["--max-mutations", str(eff_max)])
+    if not ast_only and baseline_retries is not None:
+        cmd.extend(["--baseline-retries", str(max(0, int(baseline_retries)))])
 
     env = os.environ.copy()
     if env_extra:
@@ -107,8 +150,16 @@ def run_standalone_ablation_gate(
         if not ast_only:
             cmd.extend(["--reset-state-cmd", eff_reset])
 
+    discovered_origin, discovered_storage = _discover_spec_run_metadata(resolved_spec)
+
     # Forward target base URL cleanly
-    eff_base_url = (base_url or env.get("PLAYWRIGHT_BASE_URL") or env.get("BASE_URL") or "").strip()
+    eff_base_url = (
+        base_url
+        or env.get("PLAYWRIGHT_BASE_URL")
+        or env.get("BASE_URL")
+        or discovered_origin
+        or ""
+    ).strip()
     if eff_base_url:
         env["PLAYWRIGHT_BASE_URL"] = eff_base_url
         env["BASE_URL"] = eff_base_url
@@ -118,14 +169,16 @@ def run_standalone_ablation_gate(
         env["QA_WORKSPACE_OUTPUT"] = str(resolved_spec.parent.parent)
 
     # Forward explicit auth/no-auth env vars expected by playwright.config.ts (`NO_AUTH !== '1' && USE_AUTH !== '0'`)
-    eff_storage = str(storage_state_path).strip() if storage_state_path else ""
+    eff_storage = (str(storage_state_path).strip() if storage_state_path else "") or discovered_storage
     if eff_storage:
+        env["PW_STORAGE_STATE"] = eff_storage
         env["QA_STORAGE_STATE"] = eff_storage
         env["PLAYWRIGHT_STORAGE_STATE"] = eff_storage
         env["NO_AUTH"] = "0"
         env["USE_AUTH"] = "1"
     elif use_auth is False or (
         use_auth is None
+        and not env.get("PW_STORAGE_STATE")
         and not env.get("QA_STORAGE_STATE")
         and not env.get("PLAYWRIGHT_STORAGE_STATE")
         and not env.get("AUTH_STATE_PATH")

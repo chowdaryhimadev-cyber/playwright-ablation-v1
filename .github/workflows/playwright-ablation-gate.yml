@@ -1,0 +1,56 @@
+name: Playwright Ablation Gate
+
+on:
+  pull_request:
+    paths:
+      - "**/*.spec.ts"
+      - "playwright.config.ts"
+      - ".github/workflows/playwright-ablation-gate.yml"
+  workflow_dispatch:
+    inputs:
+      spec-glob:
+        description: "Path or directory containing Playwright .spec.ts files"
+        required: false
+        default: "./output/tests"
+      max-mutations:
+        description: "Maximum per-action mutations per spec"
+        required: false
+        default: "8"
+      baseline-retries:
+        description: "Transient timeout retries allowed on baseline run"
+        required: false
+        default: "1"
+      storage-state-path:
+        description: "Optional saved Playwright storageState JSON path"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  ablation-gate:
+    name: Static AST + Per-Action Ablation Honesty Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Playwright Ablation Gate action
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/playwright-ablation-gate
+          ref: v1.2-enterprise-ci-gate
+          path: .ablation-gate-action
+
+      - name: Run Playwright Ablation Gate
+        uses: ./.ablation-gate-action
+        with:
+          spec-glob: ${{ inputs.spec-glob || './output/tests' }}
+          max-mutations: ${{ inputs.max-mutations || '8' }}
+          baseline-retries: ${{ inputs.baseline-retries || '1' }}
+          fail-on-survived: "true"
+          storage-state-path: ${{ inputs.storage-state-path || '' }}
+          upload-artifacts: "true"

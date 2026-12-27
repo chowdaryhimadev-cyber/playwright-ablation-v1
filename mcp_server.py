@@ -1,24 +1,194 @@
-"""Lightweight MCP stdio server (JSON-RPC 2.0) exposing v4 QA tools to coding agents.
+"""Production MCP stdio server exposing Playwright Ablation v5 tools via official `mcp` Python SDK.
 
-Tools exposed:
-  1. `plan_contract(raw_goal, start_url, auth_profile=None)`
-  2. `run_v4_tao(contract_yaml_or_path, output_dir, reset_state_cmd=None, use_cache=True)`
-  3. `verify_ablation_gate(spec_path, base_url, max_mutations=8, reset_state_cmd=None)`
+Production MCP tools (via `MCPServer` over stdio for Claude Code, Codex, Cursor, and Antigravity):
+  1. `verify_playwright_spec(spec_path: str, max_mutations: int = 8, baseline_retries: int = 1)`
+  2. `generate_verified_test(url: str, goal: str, auth_profile: str = "", max_repair_rounds: int = 2, verify_ablation: bool = True)`
+  3. `capture_auth_profile(url: str, login_goal: str, profile_name: str)`
+
+Also retains legacy JSON-RPC helpers (`handle_jsonrpc_message`, `tool_plan_contract`, `tool_run_v4_tao`,
+`tool_verify_ablation_gate`) for backward compatibility with v4 contract tests.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from agents.planner_v4 import load_contract, plan_contract_from_goal
+import anyio
+from dotenv import load_dotenv
+from mcp import types as mcp_types
+from mcp.server.mcpserver import MCPServer
+from mcp.server.stdio import stdio_server
+from mcp.shared.message import SessionMessage
+
+from agents.planner_v4 import plan_contract_from_goal
 from schemas.execution_plan import TestContract
-from utils.v4_contract_compiler import run_v4_pipeline
+from utils.v4_contract_compiler import resolve_auth_profile_path, run_v4_pipeline
 from validators.standalone_ablation_gate import run_standalone_ablation_gate
+
+load_dotenv()
+
+REPO_ROOT = Path(__file__).resolve().parent
+
+mcp_app = MCPServer("playwright-ablation-v5")
+
+
+def _attribute_surviving_action(spec_file: Path, raw_action: str, action_index: int) -> dict[str, Any]:
+    """Locate the exact 1-based line number and TypeScript statement in `spec_file` for a surviving action."""
+    line_num: int | None = None
+    code_line: str = raw_action
+    method_m = re.search(r"\b(?:Locator|Page)\.([a-zA-Z0-9_]+)\(", raw_action)
+    label_m = re.search(r'(?:name|label|text|placeholder)="([^"]+)"', raw_action)
+    method_name = method_m.group(1) if method_m else ""
+    target_hint = (label_m.group(1) if label_m else "").strip()
+
+    if spec_file.is_file():
+        try:
+            src_lines = spec_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            for idx, raw_ln in enumerate(src_lines):
+                stripped = raw_ln.strip()
+                if not stripped or stripped.startswith("//"):
+                    continue
+                if method_name and f".{method_name}(" not in stripped:
+                    continue
+                if target_hint and target_hint.lower() not in stripped.lower():
+                    continue
+                if method_name:
+                    line_num = idx + 1
+                    code_line = stripped
+                    break
+        except Exception:
+            pass
+
+    fix_hint = (
+        "Add an awaited web-first `expect(...)` asserting the observable post-action DOM text, "
+        "element state, URL transition, or network response produced by this action (never a pre-submit self-echo)."
+    )
+    return {
+        "action_index": action_index,
+        "line": line_num,
+        "code": code_line,
+        "action": raw_action,
+        "fix_hint": fix_hint,
+    }
+
+
+@mcp_app.tool()
+def verify_playwright_spec(
+    spec_path: str,
+    max_mutations: int = 8,
+    baseline_retries: int = 1,
+) -> dict[str, Any]:
+    """Run static AST honesty checks and per-action mutation ablation on a Playwright `.spec.ts` file."""
+    resolved = Path(spec_path).expanduser().resolve()
+    report = run_standalone_ablation_gate(
+        resolved,
+        per_action=True,
+        max_mutations=max(1, int(max_mutations)),
+        baseline_retries=max(0, int(baseline_retries)),
+    )
+    ast_errors = list(report.get("ast_violations") or [])
+    raw_verdict = str(report.get("verdict") or "INFRA_ERROR").upper()
+
+    if not report.get("ast_passed", True) or ast_errors:
+        verdict = "AST_ERROR"
+    elif raw_verdict == "KILLED":
+        verdict = "KILLED"
+    elif raw_verdict == "SURVIVED":
+        verdict = "SURVIVED"
+    else:
+        verdict = "INFRA_ERROR"
+
+    surviving_actions: list[dict[str, Any]] = []
+    if verdict == "SURVIVED":
+        for idx, mut in enumerate(report.get("survived_mutations") or []):
+            if not isinstance(mut, dict):
+                continue
+            raw_act = str(mut.get("action") or "").strip()
+            if not raw_act:
+                continue
+            act_idx = int(mut.get("actionIndex", idx))
+            surviving_actions.append(_attribute_surviving_action(resolved, raw_act, act_idx))
+
+    return {
+        "verdict": verdict,
+        "score": float(report.get("post_hardening_score") or 0.0),
+        "killed": int(report.get("killed_count") or 0),
+        "total": int(report.get("mutants_run") or 0),
+        "ast_errors": ast_errors,
+        "surviving_actions": surviving_actions,
+    }
+
+
+@mcp_app.tool()
+async def generate_verified_test(
+    url: str,
+    goal: str,
+    auth_profile: str = "",
+    max_repair_rounds: int = 2,
+    verify_ablation: bool = True,
+) -> dict[str, Any]:
+    """Explore a live URL for a plain-English goal, emit idiomatic Playwright, self-repair test defects, and verify via per-action ablation."""
+    clean_profile = auth_profile.strip() or None
+    exit_code, summary = await run_v4_pipeline(
+        base_url=url.strip(),
+        workflow=goal.strip(),
+        auth_profile=clean_profile,
+        emit_style="idiomatic",
+        verify_ablation=bool(verify_ablation),
+        max_mutations=8,
+        max_repair_rounds=max(0, int(max_repair_rounds)),
+        env_values=dict(os.environ),
+    )
+    ab_obj = summary.get("ablation") if isinstance(summary.get("ablation"), dict) else {}
+    raw_verdict = str(summary.get("verdict") or ("PASSED" if exit_code == 0 else "FAILED"))
+    return {
+        "verdict": raw_verdict,
+        "spec_path": summary.get("spec_path"),
+        "ablation_score": ab_obj.get("post_hardening_score"),
+        "repair_rounds_used": int(summary.get("repair_rounds_used") or 0),
+        "vision_calls_used": int(summary.get("vision_calls_used") or 0),
+        "trace_path": summary.get("trace_path"),
+    }
+
+
+@mcp_app.tool()
+async def capture_auth_profile(
+    url: str,
+    login_goal: str,
+    profile_name: str,
+) -> dict[str, Any]:
+    """Execute a login flow once using env credentials (`TEST_EMAIL`/`TEST_PASSWORD`) and persist `.auth/<profile_name>.json` without exposing raw cookies."""
+    clean_name = profile_name.strip()
+    target_path = resolve_auth_profile_path(clean_name)
+    exit_code, summary = await run_v4_pipeline(
+        base_url=url.strip(),
+        workflow=login_goal.strip(),
+        save_auth_profile=clean_name,
+        emit_style="idiomatic",
+        verify_ablation=False,
+        max_repair_rounds=1,
+        env_values=dict(os.environ),
+    )
+    saved_ok = bool(summary.get("tao_all_passed")) and target_path.is_file()
+    return {
+        "status": "SAVED" if saved_ok else "FAILED",
+        "exit_code": exit_code,
+        "profile_name": clean_name,
+        "profile_path": str(target_path),
+        "cookies_saved_count": int(summary.get("saved_cookies_count") or 0),
+        "trace_path": summary.get("trace_path"),
+    }
+
+
+# ======================================================================
+# Backward-Compatible v4 Contract JSON-RPC Layer
+# ======================================================================
 
 SERVER_INFO: dict[str, str] = {
     "name": "playwright-ablation-v4",
@@ -110,7 +280,6 @@ def tool_run_v4_tao(
     out_root.mkdir(parents=True, exist_ok=True)
     candidate_path = Path(contract_yaml_or_path)
 
-    tmp_contract_file: Path | None = None
     if candidate_path.is_file():
         resolved_contract_path = candidate_path
     else:
@@ -179,7 +348,7 @@ def handle_jsonrpc_message(
     tao_decider: Any | None = None,
     env_values: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """Handle one MCP JSON-RPC 2.0 request and return the JSON-RPC response dict (or None for notifications)."""
+    """Handle one legacy v4 JSON-RPC 2.0 request and return response dict (or None for notifications)."""
     req_id = msg.get("id")
     method = str(msg.get("method") or "")
     params = msg.get("params") or {}
@@ -264,28 +433,62 @@ def handle_jsonrpc_message(
     }
 
 
-def serve_stdio() -> None:
-    """Run MCP JSON-RPC 2.0 server over stdin/stdout (newline-delimited JSON)."""
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
+async def _serve_stdio_dual_mode() -> None:
+    """Serve official MCP SDK stdio sessions while supporting raw empty-params legacy v4 callers."""
+    async with stdio_server() as (read_stream, write_stream):
         try:
-            req = json.loads(line)
-        except Exception as parse_err:
-            err_resp = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {parse_err}"},
-            }
-            sys.stdout.write(json.dumps(err_resp) + "\n")
-            sys.stdout.flush()
-            continue
-        resp = handle_jsonrpc_message(req)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            first_item = await read_stream.receive()
+        except anyio.EndOfStream:
+            return
+
+        is_legacy_raw = False
+        if isinstance(first_item, SessionMessage):
+            raw_msg = first_item.message.model_dump(by_alias=True, exclude_none=True)
+            if raw_msg.get("method") == "initialize" and not (raw_msg.get("params") or {}).get("protocolVersion"):
+                is_legacy_raw = True
+
+        if is_legacy_raw:
+            async with write_stream:
+                items: list[SessionMessage | Exception] = [first_item]
+                while True:
+                    for item in items:
+                        if isinstance(item, SessionMessage):
+                            req_dict = item.message.model_dump(by_alias=True, exclude_none=True)
+                            resp_dict = handle_jsonrpc_message(req_dict)
+                            if resp_dict is not None:
+                                out_msg = mcp_types.jsonrpc_message_adapter.validate_python(resp_dict)
+                                await write_stream.send(SessionMessage(out_msg))
+                    items.clear()
+                    try:
+                        nxt = await read_stream.receive()
+                        items.append(nxt)
+                    except anyio.EndOfStream:
+                        break
+            return
+
+        proxy_writer, proxy_reader = anyio.create_memory_object_stream[SessionMessage | Exception](32)
+
+        async def _forward_remaining() -> None:
+            async with proxy_writer:
+                await proxy_writer.send(first_item)
+                async for item in read_stream:
+                    await proxy_writer.send(item)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_forward_remaining)
+            await mcp_app._lowlevel_server.run(
+                proxy_reader,
+                write_stream,
+                mcp_app._lowlevel_server.create_initialization_options(),
+            )
+            tg.cancel_scope.cancel()
+
+
+def run_stdio_server() -> int:
+    """Start the production MCP stdio server."""
+    anyio.run(_serve_stdio_dual_mode)
+    return 0
 
 
 if __name__ == "__main__":
-    serve_stdio()
+    raise SystemExit(run_stdio_server())

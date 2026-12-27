@@ -20,7 +20,7 @@ const getDomainSlug = (urlStr: string): string => {
 
 const useAuth = process.env.NO_AUTH !== '1' && process.env.USE_AUTH !== '0';
 const configuredBaseUrl = process.env.PLAYWRIGHT_BASE_URL || process.env.BASE_URL || 'http://localhost:3000';
-const explicitAuthFile = process.env.QA_STORAGE_STATE || process.env.PLAYWRIGHT_STORAGE_STATE || process.env.AUTH_STATE_PATH;
+const explicitAuthFile = process.env.PW_STORAGE_STATE || process.env.QA_STORAGE_STATE || process.env.PLAYWRIGHT_STORAGE_STATE || process.env.AUTH_STATE_PATH;
 let candidateAuthFile = explicitAuthFile || resolve(`playwright/.auth/${getDomainSlug(configuredBaseUrl)}.json`);
 if (!explicitAuthFile && !fs.existsSync(candidateAuthFile)) {
   const slug = getDomainSlug(configuredBaseUrl);
@@ -30,8 +30,8 @@ if (!explicitAuthFile && !fs.existsSync(candidateAuthFile)) {
     candidateAuthFile = altFile;
   }
 }
-const resolvedStorageState = (process.env.QA_STORAGE_STATE && fs.existsSync(process.env.QA_STORAGE_STATE))
-  ? process.env.QA_STORAGE_STATE
+const resolvedStorageState = (explicitAuthFile && fs.existsSync(explicitAuthFile))
+  ? explicitAuthFile
   : ((useAuth && fs.existsSync(candidateAuthFile)) ? candidateAuthFile : undefined);
 
 let parsedExtraHttpHeaders: Record<string, string> | undefined = undefined;

@@ -258,7 +258,11 @@ def _build_dom_assertion_spec(
     return ("toBeVisible", loc_expr, ""), f"await expect({loc_expr}).toBeVisible();"
 
 
-def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
+def emit_idiomatic_spec(
+    trace: TAOExecutionTrace,
+    *,
+    storage_state_path: Path | str | None = None,
+) -> str:
     """Emit standalone, human-readable Playwright TypeScript using `test.step(...)` blocks."""
     if not trace.all_passed:
         raise ValueError(f"Cannot emit idiomatic spec from failed trace: {trace.failure_reason}")
@@ -272,8 +276,20 @@ def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
     lines: list[str] = [
         "import { test, expect } from '@playwright/test';",
         "",
-        f"test({_ts_str(f'{contract.contract_id}: {contract.title}')}, async ({{ page }}) => {{",
     ]
+    if storage_state_path is not None and str(storage_state_path).strip():
+        raw_sp = Path(storage_state_path).resolve()
+        try:
+            rel_sp = raw_sp.relative_to(REPO_ROOT.resolve()).as_posix()
+        except ValueError:
+            rel_sp = raw_sp.as_posix()
+        lines.extend(
+            [
+                f"test.use({{ storageState: process.env.PW_STORAGE_STATE || {_ts_str(rel_sp)} }});",
+                "",
+            ]
+        )
+    lines.append(f"test({_ts_str(f'{contract.contract_id}: {contract.title}')}, async ({{ page }}) => {{")
 
     if trace.runtime_vars:
         lines.append(
@@ -284,13 +300,18 @@ def emit_idiomatic_spec(trace: TAOExecutionTrace) -> str:
             prefix = str(rv.get("prefix") or "qa")
             lines.append(f"  const {var_nm} = `{prefix}-${{runId}}`;")
 
+    if storage_state_path is None or not str(storage_state_path).strip():
+        lines.extend(
+            [
+                "  // Pre-run ephemeral clean-state reset (zero cross-run pollution)",
+                "  if (!process.env.PW_STORAGE_STATE && !process.env.PLAYWRIGHT_STORAGE_STATE && !process.env.AUTH_STATE_PATH) {",
+                "    await page.addInitScript(() => { try { window.localStorage.clear(); window.sessionStorage.clear(); } catch (_) {} });",
+                "    await page.context().clearCookies();",
+                "  }",
+            ]
+        )
     lines.extend(
         [
-            "  // Pre-run ephemeral clean-state reset (zero cross-run pollution)",
-            "  if (!process.env.PLAYWRIGHT_STORAGE_STATE && !process.env.AUTH_STATE_PATH) {",
-            "    await page.addInitScript(() => { try { window.localStorage.clear(); window.sessionStorage.clear(); } catch (_) {} });",
-            "    await page.context().clearCookies();",
-            "  }",
             f"  await page.goto({_ts_str(route_path)});",
             "",
         ]
@@ -495,6 +516,8 @@ def validate_spec_with_single_ast_gate(spec_path: Path) -> dict[str, Any]:
 def emit_and_validate_v4_idiomatic(
     trace: TAOExecutionTrace,
     output_dir: Path,
+    *,
+    storage_state_path: Path | str | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Write standalone idiomatic `.spec.ts` and validate via the single AST gate (`playwright-ablation-gate --ast-only`)."""
     output_dir = Path(output_dir).resolve()
@@ -503,7 +526,7 @@ def emit_and_validate_v4_idiomatic(
 
     module_name = _sanitize_module_name(trace.contract.contract_id or "workflow")
     spec_path = tests_dir / f"{module_name}.spec.ts"
-    spec_code = emit_idiomatic_spec(trace)
+    spec_code = emit_idiomatic_spec(trace, storage_state_path=storage_state_path)
     spec_path.write_text(spec_code, encoding="utf-8")
 
     ast_report = validate_spec_with_single_ast_gate(spec_path)

@@ -2733,6 +2733,8 @@ def main():
     parser.add_argument("--no-auth", action="store_true", default=False, help="Disable authentication requirement")
     parser.add_argument("--use-auth", action="store_true", default=False, help="Explicitly enable authentication requirement")
     parser.add_argument("--storage-state", help="Path to Playwright storageState JSON file for authenticated sessions")
+    parser.add_argument("--auth-profile", help="Named saved auth profile under .auth/<name>.json to load before navigation")
+    parser.add_argument("--save-auth-profile", help="Persist authenticated Playwright storageState to .auth/<name>.json after login workflow succeeds")
     parser.add_argument("--extra-http-headers", help="JSON object string or UTF-8 JSON file path of extra HTTP headers")
     parser.add_argument("--run-id-prefix", help="Optional prefix for per-run ABLATION_RUN_ID isolation")
     parser.add_argument("--seed-cmd", help="Optional shell command run before Explorer (non-zero or timeout aborts with exit 2)")
@@ -2772,7 +2774,7 @@ def main():
 
         if not args.contract and not args.url:
             parser.error("--url is required for --engine v4 unless --contract provides start_url")
-        use_auth_v4 = True if args.use_auth else (not args.no_auth if args.no_auth else False)
+        use_auth_v4 = True if (args.use_auth or args.auth_profile or (args.storage_state and not args.save_auth_profile)) else (not args.no_auth if args.no_auth else False)
         v4_exit, v4_summary = asyncio.run(
             run_v4_pipeline(
                 base_url=args.url,
@@ -2786,6 +2788,9 @@ def main():
                 run_id=args.run_id,
                 emit_style=args.emit_style,
                 max_repair_rounds=args.max_repair_rounds,
+                auth_profile=args.auth_profile,
+                save_auth_profile=args.save_auth_profile,
+                storage_state_path=args.storage_state,
             )
         )
         print(json.dumps(v4_summary, indent=2))

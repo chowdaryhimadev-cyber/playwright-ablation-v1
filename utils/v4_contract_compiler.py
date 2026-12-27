@@ -836,6 +836,15 @@ def emit_and_validate_v4_ir(
     return pom_path, spec_path, ast_report
 
 
+def resolve_auth_profile_path(profile_name: str, base_dir: Path | None = None) -> Path:
+    """Resolve a safe named auth profile `<name>` to `.auth/<name>.json` with path-traversal protection."""
+    cleaned = (profile_name or "").strip()
+    if not cleaned or not re.match(r"^[a-zA-Z0-9._-]+$", cleaned):
+        raise ValueError(f"Invalid auth profile name {profile_name!r}; use only alphanumeric, '.', '_', or '-'.")
+    root = Path(base_dir).resolve() if base_dir is not None else REPO_ROOT.resolve()
+    return (root / ".auth" / f"{cleaned}.json").resolve()
+
+
 async def run_v4_pipeline(
     *,
     base_url: str | None = None,
@@ -854,6 +863,9 @@ async def run_v4_pipeline(
     use_cache: bool = False,
     cache_dir: Path | str = Path(".qa-cache"),
     max_repair_rounds: int = 2,
+    auth_profile: str | None = None,
+    save_auth_profile: str | None = None,
+    storage_state_path: str | Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """End-to-end `--engine v4` pipeline: Contract -> TAO/Cache -> Reset -> Emit -> AST -> Replay -> Ablation -> Audit."""
     import uuid
@@ -869,6 +881,25 @@ async def run_v4_pipeline(
     out_dir = run_dir / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    load_storage_path: Path | None = None
+    save_storage_path: Path | None = None
+    if save_auth_profile:
+        save_storage_path = (
+            Path(storage_state_path).resolve()
+            if storage_state_path
+            else resolve_auth_profile_path(save_auth_profile)
+        )
+    if auth_profile:
+        load_storage_path = resolve_auth_profile_path(auth_profile)
+        if not load_storage_path.is_file():
+            raise FileNotFoundError(f"Saved auth profile {auth_profile!r} not found at {load_storage_path}")
+    elif storage_state_path and not save_auth_profile:
+        load_storage_path = Path(storage_state_path).resolve()
+        if not load_storage_path.is_file():
+            raise FileNotFoundError(f"storageState file not found at {load_storage_path}")
+    if load_storage_path is not None:
+        use_auth = True
+
     if contract_path:
         baseline_contract = load_contract(contract_path)
         if base_url:
@@ -877,6 +908,7 @@ async def run_v4_pipeline(
         baseline_contract = plan_contract_from_goal(
             workflow,
             base_url,
+            auth_profile=auth_profile or (load_storage_path.stem if load_storage_path else None),
             reset_state_cmd=reset_state_cmd,
         )
     else:
@@ -930,10 +962,14 @@ async def run_v4_pipeline(
         redacted_json = _redact_text(raw_json, secret_lits) or raw_json
         trace_path.write_text(redacted_json, encoding="utf-8")
 
+    saved_cookies_count: int | None = None
     try:
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(headless=headless)
-            context = await browser.new_context(viewport={"width": 1280, "height": 720})
+            ctx_kwargs: dict[str, Any] = {"viewport": {"width": 1280, "height": 720}}
+            if load_storage_path is not None:
+                ctx_kwargs["storage_state"] = str(load_storage_path)
+            context = await browser.new_context(**ctx_kwargs)
             page = await context.new_page()
             try:
                 if use_cache:
@@ -956,6 +992,10 @@ async def run_v4_pipeline(
                 else:
                     active_runner = TAORunner(decider=decider, env_values=env_values)
                     trace = await active_runner.run(page, baseline_contract)
+                if trace is not None and trace.all_passed and save_storage_path is not None:
+                    save_storage_path.parent.mkdir(parents=True, exist_ok=True)
+                    state_dict = await context.storage_state(path=str(save_storage_path))
+                    saved_cookies_count = len((state_dict or {}).get("cookies") or [])
             finally:
                 await context.close()
                 await browser.close()
@@ -982,6 +1022,13 @@ async def run_v4_pipeline(
     }
     if cache_metrics is not None:
         summary["cache_metrics"] = cache_metrics
+    if load_storage_path is not None:
+        summary["auth_profile"] = auth_profile or load_storage_path.stem
+        summary["loaded_storage_state_path"] = str(load_storage_path)
+    if save_storage_path is not None and trace.all_passed:
+        summary["saved_auth_profile"] = save_auth_profile
+        summary["saved_storage_state_path"] = str(save_storage_path)
+        summary["saved_cookies_count"] = saved_cookies_count or 0
 
     if not trace.all_passed:
         (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -1002,7 +1049,9 @@ async def run_v4_pipeline(
         audit = audit_v4_contract_coverage(trace.contract, ir, spec_code, baseline_contract=baseline_contract)
         summary["pom_path"] = str(pom_path)
     else:
-        spec_path, ast_report = emit_and_validate_v4_idiomatic(trace, out_dir)
+        spec_path, ast_report = emit_and_validate_v4_idiomatic(
+            trace, out_dir, storage_state_path=load_storage_path
+        )
         spec_code = spec_path.read_text(encoding="utf-8")
         audit = audit_v4_contract_coverage(trace.contract, None, spec_code, baseline_contract=baseline_contract)
 
@@ -1034,6 +1083,7 @@ async def run_v4_pipeline(
         trace_payload=trace_payload,
         initial_ast_report=ast_report,
         max_repair_rounds=max(0, int(max_repair_rounds)),
+        storage_state_path=load_storage_path,
     )
     if loop_res.get("final_ast") is not None:
         summary["ast"] = loop_res["final_ast"]
