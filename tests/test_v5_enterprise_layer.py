@@ -1308,4 +1308,193 @@ def test_v533_bot_wall_captcha_fast_fail_and_no_false_positive_on_login(tmp_path
         srv.stop()
 
 
+def test_v540_portable_gate_resolver_zero_hardcoded_drive_letters(monkeypatch: Any, tmp_path: Path) -> None:
+    """Verify portable Gate CLI resolution (env override -> relative sibling -> npx fallback) with zero hardcoded D:\\ paths."""
+    from validators import standalone_ablation_gate as sag
+
+    src_text = Path(sag.__file__).read_text(encoding="utf-8")
+    assert "D:\\Downloads" not in src_text
+    assert "D:/Downloads" not in src_text
+
+    # 1. Explicit env override takes top priority
+    fake_cli = tmp_path / "cli.js"
+    fake_cli.write_text("// stub", encoding="utf-8")
+    monkeypatch.setenv("PLAYWRIGHT_ABLATION_GATE_CLI", str(fake_cli))
+    cmd_env, resolved_env = sag.build_standalone_gate_command(tmp_path / "a.spec.ts", project="chromium")
+    assert resolved_env == fake_cli.resolve()
+    assert cmd_env[0] == "node" and str(fake_cli.resolve()) in cmd_env
+    assert "--project" in cmd_env and "chromium" in cmd_env
+
+    # 2. Fallback to `npx --yes playwright-ablation-gate` when neither env nor sibling exists
+    monkeypatch.delenv("PLAYWRIGHT_ABLATION_GATE_CLI", raising=False)
+    monkeypatch.setattr(sag, "REPO_ROOT", tmp_path / "isolated" / "repo")
+    cmd_npx, resolved_npx = sag.build_standalone_gate_command(tmp_path / "a.spec.ts")
+    assert resolved_npx is None
+    assert cmd_npx[0] in ("npx", "npx.cmd")
+    assert "--yes" in cmd_npx and "playwright-ablation-gate" in cmd_npx
+
+
+def test_v540_post_strip_url_matches_fallback_and_element_state_alt_delta() -> None:
+    """Verify url_matches post-strip fallback extracts slug tokens and element_state iterates past an unresolvable node."""
+    from playwright.async_api import async_playwright
+    from agents.explorer_v2.tao_runner import _bind_postcondition_evidence
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot
+    from agents.planner_v4 import _sanitize_planned_payload
+
+    # 1. Post-strip fallback: fabricated signal stripped -> extracts concrete slug tokens on order > 1 non-auth subgoal
+    sanitized = _sanitize_planned_payload(
+        {
+            "subgoals": [
+                {
+                    "id": "SG-2",
+                    "order": 2,
+                    "kind": "navigate",
+                    "intent": "Open the Inventory Summary guide",
+                    "postconditions": [
+                        {
+                            "id": "PC-2",
+                            "kind": "url_matches",
+                            "description": "URL matches the Inventory Summary page",
+                            "expected_signals": ["/fabricated-unseen-route"],
+                            "required": True,
+                            "immutable": True,
+                        }
+                    ],
+                }
+            ]
+        },
+        raw_goal="Search for Inventory Summary and open the page.",
+        start_url="http://127.0.0.1:9999/",
+        auth_profile=None,
+        reset_state_cmd=None,
+    )
+    sigs = sanitized["subgoals"][0]["postconditions"][0]["expected_signals"]
+    assert "inventory" in sigs and "summary" in sigs
+
+    # 2. element_state with expected_signals==[] iterates past unresolvable duplicate button to valid delta heading
+    async def _run() -> None:
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            try:
+                await page.set_content(
+                    """<!doctype html><html><body>
+                      <main>
+                        <h1>Workspace Overview</h1>
+                        <button>Action</button>
+                        <button>Action</button>
+                      </main>
+                    </body></html>"""
+                )
+                snap = await capture_xray_snapshot(page)
+                dup_btn = next(e for e in snap.elements if e.role == "button")
+                added_keys = {e.stable_key for e in snap.elements}
+                pc = Postcondition(
+                    id="PC-1",
+                    kind="element_state",
+                    description="Overview view is loaded",
+                    expected_signals=[],
+                )
+                # Cite the unresolvable duplicate button first -> must iterate to the valid heading delta node
+                ev = await _bind_postcondition_evidence(
+                    page,
+                    pc,
+                    snap,
+                    [dup_btn.node_id],
+                    [],
+                    {},
+                    steps_recorded=1,
+                    subgoal_start_url="http://127.0.0.1:9999/login",
+                    subgoal_added_keys=added_keys,
+                )
+                assert ev is not None
+                assert ev["role"] == "heading"
+            finally:
+                await browser.close()
+
+    asyncio.run(_run())
+
+
+def test_v540_truncated_decider_json_recovers_on_single_retry(tmp_path: Path) -> None:
+    """Verify TAORunner retries once when the decider raises JSONDecodeError on truncated JSON."""
+
+    class _OkApp:
+        def __init__(self) -> None:
+            self._server: ThreadingHTTPServer | None = None
+
+        def start(self) -> str:
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    body = b"<!doctype html><html><body><h1>Ready</h1></body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            self._server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+            h, p = self._server.server_address
+            threading.Thread(target=self._server.serve_forever, daemon=True).start()
+            return f"http://{h}:{p}"
+
+        def stop(self) -> None:
+            if self._server:
+                self._server.shutdown()
+                self._server.server_close()
+
+    srv = _OkApp()
+    base_url = srv.start()
+    calls = 0
+
+    def _flaky_json_decider(_ctx: TAODeciderContext) -> TAOAction:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise json.JSONDecodeError("Unterminated string", '{"action":"subgoal_d', 19)
+        return TAOAction(action="subgoal_done", reason="recovered after retry")
+
+    try:
+        contract = TestContract(
+            contract_id="CT-JSON-RETRY",
+            title="Verify Ready heading",
+            raw_goal="Confirm Ready heading is visible.",
+            start_url=f"{base_url}/",
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="assert",
+                    intent="Confirm Ready heading",
+                    max_actions=3,
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="text_visible",
+                            description="Ready is visible",
+                            expected_signals=["Ready"],
+                        )
+                    ],
+                )
+            ],
+        )
+        cfile = tmp_path / "retry.yaml"
+        cfile.write_text(contract.to_yaml_str(), encoding="utf-8")
+        rc, summary = asyncio.run(
+            run_v4_pipeline(
+                contract_path=cfile,
+                output_root=REPO_ROOT / "qa-artifacts" / "_pytest_v540_json_retry",
+                decider=_flaky_json_decider,
+                max_repair_rounds=0,
+            )
+        )
+        assert rc == 0, f"Expected recovery after 1 JSON retry, got {summary}"
+        assert calls == 2
+    finally:
+        srv.stop()
+
+
+
 

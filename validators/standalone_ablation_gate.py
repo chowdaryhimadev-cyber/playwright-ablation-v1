@@ -17,7 +17,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def resolve_standalone_gate_cli() -> Optional[Path]:
-    """Locate the standalone `playwright-ablation-gate` built CLI (`dist/cli.js`)."""
+    """Locate the standalone `playwright-ablation-gate` built CLI (`dist/cli.js`) portably.
+
+    Resolution order (zero hardcoded drive letters):
+      1. `PLAYWRIGHT_ABLATION_GATE_CLI` environment variable (explicit override)
+      2. Relative sibling repository `../playwright-ablation-gate/dist/cli.js` (or two levels up)
+      3. Returns `None` so callers cleanly fall back to `npx --yes playwright-ablation-gate`
+    """
     env_override = (os.getenv("PLAYWRIGHT_ABLATION_GATE_CLI") or "").strip()
     if env_override:
         p = Path(env_override)
@@ -25,9 +31,8 @@ def resolve_standalone_gate_cli() -> Optional[Path]:
             log.info("standalone_ablation_gate_cli_resolved", path=str(p.resolve()))
             return p.resolve()
     candidates = [
-        Path(r"D:\Downloads\playwright-ablation-gate\dist\cli.js"),
-        REPO_ROOT.parent.parent / "playwright-ablation-gate" / "dist" / "cli.js",
         REPO_ROOT.parent / "playwright-ablation-gate" / "dist" / "cli.js",
+        REPO_ROOT.parent.parent / "playwright-ablation-gate" / "dist" / "cli.js",
     ]
     for cand in candidates:
         if cand.exists():
@@ -35,6 +40,39 @@ def resolve_standalone_gate_cli() -> Optional[Path]:
             log.info("standalone_ablation_gate_cli_resolved", path=str(resolved))
             return resolved
     return None
+
+
+def build_standalone_gate_command(
+    spec_path: Path,
+    *,
+    ast_only: bool = False,
+    per_action: bool = True,
+    max_mutations: Optional[int] = None,
+    baseline_retries: Optional[int] = None,
+    project: Optional[str] = None,
+    reset_state_cmd: Optional[str] = None,
+) -> tuple[list[str], Optional[Path]]:
+    """Build the portable Gate CLI invocation (`node <cli.js>` or `npx --yes playwright-ablation-gate`)."""
+    cli_js = resolve_standalone_gate_cli()
+    resolved_spec = Path(spec_path).resolve()
+    if cli_js is not None:
+        cmd: list[str] = ["node", str(cli_js), str(resolved_spec), "--json"]
+    else:
+        npx_bin = "npx.cmd" if os.name == "nt" else "npx"
+        cmd = [npx_bin, "--yes", "playwright-ablation-gate", str(resolved_spec), "--json"]
+    if ast_only:
+        cmd.append("--ast-only")
+    elif per_action:
+        cmd.append("--per-action")
+        eff_max = max(1, int(max_mutations)) if max_mutations is not None else 8
+        cmd.extend(["--max-mutations", str(eff_max)])
+    if not ast_only and baseline_retries is not None:
+        cmd.extend(["--baseline-retries", str(max(0, int(baseline_retries)))])
+    if not ast_only and project and str(project).strip():
+        cmd.extend(["--project", str(project).strip()])
+    if not ast_only and reset_state_cmd and str(reset_state_cmd).strip():
+        cmd.extend(["--reset-state-cmd", str(reset_state_cmd).strip()])
+    return cmd, cli_js
 
 
 def _extract_json_from_cli_output(stdout: str) -> Optional[dict[str, Any]]:
@@ -104,6 +142,7 @@ def run_standalone_ablation_gate(
     per_action: bool = True,
     max_mutations: Optional[int] = None,
     baseline_retries: Optional[int] = None,
+    project: Optional[str] = None,
     reset_state_cmd: Optional[str] = None,
     timeout_seconds: int = 240,
     env_extra: Optional[dict[str, str]] = None,
@@ -115,31 +154,7 @@ def run_standalone_ablation_gate(
 ) -> dict[str, Any]:
     """Run the standalone `playwright-ablation-gate` CLI with `--json` (and `--per-action`)
     and map its verdict cleanly into `playwright-ablation-v1`'s ablation report schema."""
-    cli_js = resolve_standalone_gate_cli()
-    if cli_js is None:
-        return {
-            "verdict": "INFRA_ERROR",
-            "error_type": "CLI_NOT_FOUND",
-            "ablation_engine": "standalone_ablation_gate",
-            "ablation_mode": "standalone_per_action" if per_action else "standalone_runtime",
-            "error": "Standalone playwright-ablation-gate CLI (dist/cli.js) not found",
-            "pre_hardening_score": 0.0,
-            "post_hardening_score": 0.0,
-            "mutations": [],
-            "survived_mutations": [],
-        }
-
     resolved_spec = Path(spec_path).resolve()
-    cmd = ["node", str(cli_js), str(resolved_spec), "--json"]
-    if ast_only:
-        cmd.append("--ast-only")
-    elif per_action:
-        cmd.append("--per-action")
-        eff_max = max(1, int(max_mutations)) if max_mutations is not None else 8
-        cmd.extend(["--max-mutations", str(eff_max)])
-    if not ast_only and baseline_retries is not None:
-        cmd.extend(["--baseline-retries", str(max(0, int(baseline_retries)))])
-
     env = os.environ.copy()
     if env_extra:
         env.update({str(k): str(v) for k, v in env_extra.items() if v is not None})
@@ -147,8 +162,16 @@ def run_standalone_ablation_gate(
     eff_reset = (reset_state_cmd or env.get("QA_RESET_STATE_CMD") or "").strip()
     if eff_reset:
         env["QA_RESET_STATE_CMD"] = eff_reset
-        if not ast_only:
-            cmd.extend(["--reset-state-cmd", eff_reset])
+
+    cmd, cli_js = build_standalone_gate_command(
+        resolved_spec,
+        ast_only=ast_only,
+        per_action=per_action,
+        max_mutations=max_mutations,
+        baseline_retries=baseline_retries,
+        project=project,
+        reset_state_cmd=eff_reset or None,
+    )
 
     discovered_origin, discovered_storage = _discover_spec_run_metadata(resolved_spec)
 
@@ -193,10 +216,10 @@ def run_standalone_ablation_gate(
         except Exception:
             pass
 
-    gate_root = cli_js.parent.parent.resolve()
+    gate_root = cli_js.parent.parent.resolve() if cli_js is not None else None
     if cwd is not None:
         run_cwd = str(Path(cwd).resolve())
-    elif str(resolved_spec).lower().startswith(str(gate_root).lower()):
+    elif gate_root is not None and str(resolved_spec).lower().startswith(str(gate_root).lower()):
         run_cwd = str(gate_root)
     else:
         run_cwd = str(REPO_ROOT.resolve())

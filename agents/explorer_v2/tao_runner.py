@@ -1189,6 +1189,35 @@ async def _bind_postcondition_evidence(
                     if resolved_txt is not None:
                         loc_spec, override_obs_text = resolved_txt
                         break
+        if loc_spec is None and pc.kind == "element_state" and not pc.expected_signals and steps_recorded >= 1:
+            # Iterate remaining valid post-action delta candidate nodes when first best_el fails locator resolution
+            cur_p_e = urlsplit(snapshot.url)
+            st_p_e = urlsplit(subgoal_start_url) if subgoal_start_url else cur_p_e
+            url_prog_e = bool(subgoal_start_url) and (cur_p_e.path, cur_p_e.query, cur_p_e.fragment) != (
+                st_p_e.path,
+                st_p_e.query,
+                st_p_e.fragment,
+            )
+            if url_prog_e or len(added_keys) > 0:
+                alt_pool = [
+                    el
+                    for el in (cited_elements + diff_added_elements)
+                    if el.node_id != best_el.node_id and (el.name or "").strip() and el.node_id not in claimed
+                ]
+                alt_pool.sort(
+                    key=lambda e: (
+                        0 if e.role in ("heading", "alert", "status", "dialog", "alertdialog") else (1 if e.role in ("button", "link", "listitem", "text") else 2),
+                        0 if e.node_id in cited_ids else 1,
+                    )
+                )
+                for alt_el in alt_pool:
+                    try:
+                        _, alt_loc = await resolve_xray_locator(page, alt_el)
+                        best_el = alt_el
+                        loc_spec = alt_loc
+                        break
+                    except Exception:
+                        continue
         if loc_spec is None:
             return None
 
@@ -1774,6 +1803,40 @@ class TAORunner:
                     if decision is None:
                         try:
                             decision = await _invoke_decider(self._decider, ctx)
+                        except (json.JSONDecodeError, ValueError) as json_err:
+                            # 1-retry guard for truncated or malformed decider JSON before aborting the subgoal
+                            try:
+                                decision = await _invoke_decider(self._decider, ctx)
+                            except Exception as retry_err:
+                                err_msg = f"Decider error on {sg.id} turn {turn_guard} (after 1 retry): {retry_err}"
+                                _append_turn(
+                                    sg_obj=sg,
+                                    t_idx=turn_guard,
+                                    snap_before=before,
+                                    decision_obj=None,
+                                    elem_obj=None,
+                                    resolved_loc=None,
+                                    outcome="llm_error",
+                                    err_detail=err_msg,
+                                    url_after=before.url,
+                                    vision_used=turn_vision_used,
+                                    vis_trigger=turn_vision_trigger,
+                                )
+                                return TAOExecutionTrace(
+                                    contract=working,
+                                    steps=executed_steps,
+                                    runtime_vars=runtime_vars,
+                                    subgoal_statuses={**subgoal_statuses, sg.id: "failed"},
+                                    all_passed=False,
+                                    failure_reason=err_msg,
+                                    loop_breaker_triggered=loop_breaker_triggered,
+                                    recoverable_errors=recoverable_errors,
+                                    turn_records=turn_records,
+                                    subgoal_outcomes=subgoal_outcomes,
+                                    subgoal_aria_snapshots=subgoal_aria_snapshots,
+                                    vision_fallbacks_used=total_vision_fallbacks,
+                                    ignored_third_party_pageerrors=ignored_third_party_pageerrors,
+                                )
                         except Exception as dec_err:
                             err_msg = f"Decider error on {sg.id} turn {turn_guard}: {dec_err}"
                             _append_turn(

@@ -237,7 +237,6 @@ def _sanitize_planned_payload(
                 if (
                     pc.get("kind") == "url_matches"
                     and not kept_signals
-                    and len(pc["expected_signals"]) == 0
                     and sg["order"] > 1
                     and str(sg.get("kind") or "") != "auth"
                 ):
