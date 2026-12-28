@@ -1070,3 +1070,242 @@ def test_v532_gate_baseline_timeout_routes_to_bounded_repair_loop(tmp_path: Path
     assert ab_calls == 2
 
 
+def test_v533_url_matches_non_empty_signals_and_already_at_destination() -> None:
+    """Verify url_matches never keeps expected_signals=[] and binds cleanly when prior subgoal already reached destination."""
+    from agents.explorer_v2.tao_runner import _bind_postcondition_evidence
+    from agents.explorer_v2.xray_observer import XRaySnapshot
+    from agents.planner_v4 import _sanitize_planned_payload
+
+    sanitized = _sanitize_planned_payload(
+        {
+            "subgoals": [
+                {
+                    "id": "SG-2",
+                    "order": 2,
+                    "kind": "navigate",
+                    "intent": "Open the Billing Overview guide",
+                    "postconditions": [
+                        {
+                            "id": "PC-2",
+                            "kind": "url_matches",
+                            "description": "Navigated to the Billing Overview page",
+                            "expected_signals": [],
+                            "required": True,
+                            "immutable": True,
+                        }
+                    ],
+                }
+            ]
+        },
+        raw_goal="Search for Billing Overview and open the guide page.",
+        start_url="http://127.0.0.1:9999/",
+        auth_profile=None,
+        reset_state_cmd=None,
+    )
+    sigs = sanitized["subgoals"][0]["postconditions"][0]["expected_signals"]
+    assert len(sigs) >= 1
+    assert "billing" in sigs
+
+    pc = Postcondition(
+        id="PC-2",
+        kind="url_matches",
+        description="Navigated to the Billing Overview page",
+        expected_signals=sigs,
+    )
+    # 1. Prior subgoal already landed on matching destination URL (snapshot.url == subgoal_start_url) -> MUST bind cleanly
+    dest_snap = XRaySnapshot(url="http://127.0.0.1:9999/docs/billing_overview", title="Billing", viewport=(1280, 720))
+    ev_ok = asyncio.run(
+        _bind_postcondition_evidence(
+            None,
+            pc,
+            dest_snap,
+            [],
+            [],
+            {},
+            subgoal_start_url="http://127.0.0.1:9999/docs/billing_overview",
+            steps_recorded=0,
+        )
+    )
+    assert ev_ok is not None
+    assert ev_ok["kind"] == "url_matches"
+
+    # 2. Still on landing root `/` (non-matching) -> MUST fail closed (None)
+    root_snap = XRaySnapshot(url="http://127.0.0.1:9999/", title="Home", viewport=(1280, 720))
+    ev_root = asyncio.run(
+        _bind_postcondition_evidence(
+            None,
+            pc,
+            root_snap,
+            [],
+            [],
+            {},
+            subgoal_start_url="http://127.0.0.1:9999/",
+            steps_recorded=0,
+        )
+    )
+    assert ev_root is None
+
+
+def test_v533_text_visible_multi_node_delta_disambiguation_vs_static_reject() -> None:
+    """Verify text_visible with 3 matching nodes disambiguates to post-action delta node, and rejects static-only nav link."""
+    from playwright.async_api import async_playwright
+    from agents.explorer_v2.tao_runner import _bind_postcondition_evidence
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot
+
+    async def _run() -> None:
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            try:
+                # 1. Pre-existing static nav link ONLY, zero actions & zero delta -> MUST fail closed
+                await page.set_content(
+                    """<!doctype html><html><body>
+                      <nav><a href="/tag/ml">ml</a></nav>
+                      <main><h1>Home Feed</h1></main>
+                    </body></html>"""
+                )
+                snap_before = await capture_xray_snapshot(page)
+                pc = Postcondition(
+                    id="PC-1",
+                    kind="text_visible",
+                    description="ml filter is visible",
+                    expected_signals=["ml"],
+                )
+                ev_static = await _bind_postcondition_evidence(
+                    page,
+                    pc,
+                    snap_before,
+                    [],
+                    [],
+                    {},
+                    steps_recorded=0,
+                    subgoal_added_keys=set(),
+                )
+                assert ev_static is None, f"Should reject pre-existing static nav link with 0 delta, got {ev_static}"
+
+                # 2. Post-action DOM delta adds 2 matching listitems in <main> (3 total 'ml' nodes on page!) -> MUST disambiguate cleanly
+                await page.set_content(
+                    """<!doctype html><html><body>
+                      <nav><a href="/tag/ml">ml</a></nav>
+                      <main>
+                        <ul>
+                          <li>Active: ml</li>
+                          <li>ml</li>
+                        </ul>
+                      </main>
+                    </body></html>"""
+                )
+                snap_after = await capture_xray_snapshot(page)
+                before_keys = {e.stable_key for e in snap_before.elements}
+                added_keys = {e.stable_key for e in snap_after.elements if e.stable_key not in before_keys}
+                ev_delta = await _bind_postcondition_evidence(
+                    page,
+                    pc,
+                    snap_after,
+                    [],
+                    [],
+                    {},
+                    steps_recorded=1,
+                    subgoal_added_keys=added_keys,
+                )
+                assert ev_delta is not None, f"Failed to disambiguate multi-node delta; aria=\n{snap_after.aria_snapshot}"
+                assert ev_delta["locator_spec"]
+            finally:
+                await browser.close()
+
+    asyncio.run(_run())
+
+
+def test_v533_bot_wall_captcha_fast_fail_and_no_false_positive_on_login(tmp_path: Path) -> None:
+    """Verify CAPTCHA challenge triggers immediate BOT_WALL_BLOCKED exit in 0 actions and normal login does not."""
+    from agents.explorer_v2.tao_runner import _detect_bot_wall_challenge
+
+    # 1. Zero false positive on normal login/form page
+    normal_login_aria = '- heading "Sign In" [level=1]\n- textbox "Username"\n- textbox "Password"\n- button "Log in"'
+    assert _detect_bot_wall_challenge(normal_login_aria, "Sign In") is None
+
+    # 2. Live CAPTCHA page -> immediate BOT_WALL_BLOCKED with 0 actions and accurate failure_autopsy.json
+    class _CaptchaServer:
+        def __init__(self) -> None:
+            self._server: ThreadingHTTPServer | None = None
+
+        def start(self) -> str:
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    body = (
+                        b'<!doctype html><html><head><title>Security Check</title></head><body>'
+                        b'<p>Enter the characters seen in the image below:</p>'
+                        b'<img alt="CAPTCHA image challenge" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" />'
+                        b'<label for="ans">Answer</label><input id="ans" />'
+                        b'<button>Submit</button></body></html>'
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            self._server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+            h, p = self._server.server_address
+            threading.Thread(target=self._server.serve_forever, daemon=True).start()
+            return f"http://{h}:{p}"
+
+        def stop(self) -> None:
+            if self._server:
+                self._server.shutdown()
+                self._server.server_close()
+
+    srv = _CaptchaServer()
+    base_url = srv.start()
+    try:
+        contract = TestContract(
+            contract_id="CT-BOTWALL",
+            title="Search catalog",
+            raw_goal="Search for widgets and open the first result.",
+            start_url=f"{base_url}/",
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="act",
+                    intent="Search for widgets",
+                    max_actions=5,
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="text_visible",
+                            description="Widgets result visible",
+                            expected_signals=["widgets"],
+                        )
+                    ],
+                )
+            ],
+        )
+        cfile = tmp_path / "botwall.yaml"
+        cfile.write_text(contract.to_yaml_str(), encoding="utf-8")
+        out_root = tmp_path / "run_botwall"
+        rc, summary = asyncio.run(
+            run_v4_pipeline(
+                contract_path=cfile,
+                output_root=out_root,
+                decider=lambda _ctx: (_ for _ in ()).throw(AssertionError("Decider should NEVER be called on CAPTCHA page!")),
+                max_repair_rounds=2,
+            )
+        )
+        assert rc == 2
+        assert summary["verdict"] == "BOT_WALL_BLOCKED"
+        assert summary["steps_executed"] == 0
+        assert summary["repair_rounds_used"] == 0
+        autopsy = json.loads((out_root / "failure_autopsy.json").read_text(encoding="utf-8"))
+        assert autopsy["status"] == "FAILED"
+        assert autopsy["first_failed_agent"] == "INIT_LISTENER"
+        assert autopsy["failure_code"] == "BOT_WALL_BLOCKED"
+        assert "CAPTCHA image challenge" in (autopsy.get("observed_aria_excerpt") or "")
+    finally:
+        srv.stop()
+
+
+

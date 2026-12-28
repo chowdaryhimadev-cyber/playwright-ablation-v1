@@ -31,6 +31,31 @@ _ABSTRACT_PROSE_SIGNAL_RE = re.compile(
     r"\b(?:visible|displayed|shown|loaded|rendered|opened|logged\s+in|appears|present|updated|filtered)\b",
     re.IGNORECASE,
 )
+_URL_SLUG_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "from", "into", "onto", "that", "this", "page", "pages",
+        "url", "matches", "match", "navigated", "navigate", "navigation", "redirect", "redirected",
+        "loads", "loaded", "load", "cleanly", "open", "opened", "opens", "opening", "article",
+        "confirm", "verify", "verified", "user", "screen", "view", "site", "section", "destination",
+        "target", "current", "browser", "shows", "show", "shown", "display", "displayed", "displays",
+        "visible", "appears", "appear", "after", "click", "clicking", "search", "result", "results",
+    }
+)
+
+
+def _extract_url_slug_tokens(text: str, max_tokens: int = 3) -> list[str]:
+    """Deterministically extract concrete non-stopword URL/slug tokens from a description or intent."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for raw_tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]{2,}", text or ""):
+        low = raw_tok.lower().strip("_-")
+        if len(low) < 3 or low in _URL_SLUG_STOPWORDS or low in seen:
+            continue
+        seen.add(low)
+        tokens.append(low)
+        if len(tokens) >= max_tokens:
+            break
+    return tokens
 
 _PLANNER_PROMPT_TEMPLATE = """You are a senior QA test architect decomposing a user workflow ONCE upfront into a strict JSON `TestContract`.
 Return ONLY valid JSON (no markdown fences, no commentary) matching this exact schema:
@@ -209,7 +234,21 @@ def _sanitize_planned_payload(
                     ):
                         continue
                     kept_signals.append(s)
+                if (
+                    pc.get("kind") == "url_matches"
+                    and not kept_signals
+                    and len(pc["expected_signals"]) == 0
+                    and sg["order"] > 1
+                    and str(sg.get("kind") or "") != "auth"
+                ):
+                    kept_signals = _extract_url_slug_tokens(
+                        f"{pc.get('description') or ''} {sg.get('intent') or ''}"
+                    )
                 pc["expected_signals"] = kept_signals
+            elif pc.get("kind") == "url_matches" and sg["order"] > 1 and str(sg.get("kind") or "") != "auth":
+                pc["expected_signals"] = _extract_url_slug_tokens(
+                    f"{pc.get('description') or ''} {sg.get('intent') or ''}"
+                )
             pc_counter += 1
             norm_pcs.append(pc)
         sg["postconditions"] = norm_pcs

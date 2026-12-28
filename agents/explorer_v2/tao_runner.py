@@ -171,6 +171,25 @@ def _extract_step_app_bug_signals(
     return signals, ignored
 
 
+_BOT_WALL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:captcha\s+image\s+challenge|audio\s+captcha|incorrect\s+captcha|solve\s+(?:the\s+)?captcha)\b", re.IGNORECASE),
+    re.compile(r"\benter\s+the\s+characters\s+seen\s+in\s+the\s+image\b", re.IGNORECASE),
+    re.compile(r"\b(?:verify|confirm)\s+(?:that\s+)?you\s+are\s+(?:a\s+)?human\b", re.IGNORECASE),
+    re.compile(r"\bchecking\s+if\s+the\s+site\s+connection\s+is\s+secure\b", re.IGNORECASE),
+    re.compile(r"\b(?:security|bot)\s+challenge\b.*\b(?:captcha|human|robot)\b", re.IGNORECASE | re.DOTALL),
+)
+
+
+def _detect_bot_wall_challenge(aria_snapshot: str, title: str = "") -> str | None:
+    """Return the matched anti-bot / CAPTCHA challenge indicator if present in live ARIA/title, else None."""
+    blob = f"{title or ''}\n{aria_snapshot or ''}"
+    for pat in _BOT_WALL_PATTERNS:
+        m = pat.search(blob)
+        if m:
+            return m.group(0).strip()[:160]
+    return None
+
+
 def _format_app_bug_reason(signals: list[dict[str, Any]]) -> str:
     """Build a concise, deterministic human-readable APP_BUG reason string from captured signals."""
     if not signals:
@@ -406,6 +425,10 @@ class TAOExecutionTrace(BaseModel):
     app_bug_signals: list[dict[str, Any]] = Field(default_factory=list)
     ignored_third_party_pageerrors: list[dict[str, Any]] = Field(default_factory=list)
     last_failed_pc: dict[str, Any] | None = None
+    bot_wall_detected: bool = False
+    bot_wall_reason: str | None = None
+    bot_wall_phase: str | None = None
+    bot_wall_aria_excerpt: str | None = None
 
 
 class LLMTAODecider:
@@ -619,8 +642,14 @@ def _aria_container_has_joined_text(aria_snapshot: str, target_text: str) -> boo
     return False
 
 
-async def _try_resolve_live_text_signal(page: Any, signal_text: str) -> tuple[str, str] | None:
-    """Verify a concrete text signal directly in the live DOM via `get_by_text` with strict count()==1."""
+async def _try_resolve_live_text_signal(
+    page: Any,
+    signal_text: str,
+    *,
+    allow_delta_disambiguation: bool = False,
+    preferred_role: str = "",
+) -> tuple[str, str] | None:
+    """Verify a concrete text signal directly in the live DOM via `get_by_text` (or delta-scoped container disambiguation)."""
     clean = (signal_text or "").strip()
     if not clean:
         return None
@@ -632,6 +661,34 @@ async def _try_resolve_live_text_signal(page: Any, signal_text: str) -> tuple[st
                 return f'{prefix}="{clean}"', clean
         except Exception:
             continue
+    if allow_delta_disambiguation:
+        # Prefer role/container-scoped unambiguous locators first (listitem, tab, heading, main region)
+        role_order = [r for r in (preferred_role, "listitem", "tab", "heading", "status") if r and r != "text"]
+        for r_name in dict.fromkeys(role_order):
+            try:
+                rloc = page.get_by_role(r_name).filter(has_text=clean)
+                rcnt = await rloc.count()
+                if rcnt == 1 and await rloc.first.is_visible():
+                    return f'role={r_name}[filter="{clean}"]', clean
+                if rcnt > 1 and await rloc.first.is_visible():
+                    return f'role={r_name}[filter="{clean}"]>>nth=0', clean
+            except Exception:
+                continue
+        try:
+            mloc = page.get_by_role("main").get_by_text(clean, exact=True)
+            mcnt = await mloc.count()
+            if mcnt == 1 and await mloc.first.is_visible():
+                return f'zone=main>>text="{clean}"', clean
+            if mcnt > 1 and await mloc.first.is_visible():
+                return f'zone=main>>text="{clean}">>nth=0', clean
+        except Exception:
+            pass
+        try:
+            loc = page.get_by_text(clean, exact=True)
+            if await loc.count() > 1 and await loc.first.is_visible():
+                return f'text="{clean}">>nth=0', clean
+        except Exception:
+            pass
     return None
 
 
@@ -736,6 +793,11 @@ async def _bind_postcondition_evidence(
             for s in (pc.expected_signals or [])
             if isinstance(s, str) and s.strip().startswith(("/", "http://", "https://"))
         ]
+        slug_token_signals = [
+            s.strip()
+            for s in (pc.expected_signals or [])
+            if isinstance(s, str) and s.strip() and not s.strip().startswith(("/", "http://", "https://"))
+        ]
         if explicit_path_signals:
             ok = False
             for exp in explicit_path_signals:
@@ -749,6 +811,26 @@ async def _bind_postcondition_evidence(
                     break
             if not ok:
                 return None
+        elif slug_token_signals:
+            # If the URL genuinely changed inside this subgoal (e.g. /login -> /), allow binding immediately.
+            # If the URL did NOT change (prior subgoal already landed directly on the destination URL),
+            # allow binding ONLY when `page.url` matches the expected slug tokens and is not the landing root `/`.
+            url_changed_in_sg = False
+            if subgoal_start_url:
+                sp_s = urlsplit(subgoal_start_url)
+                cp_s = urlsplit(snapshot.url)
+                url_changed_in_sg = (cp_s.path, cp_s.query, cp_s.fragment) != (sp_s.path, sp_s.query, sp_s.fragment)
+            if not url_changed_in_sg:
+                if subgoal_kind == "auth" or url_path == "/":
+                    return None
+                norm_url = re.sub(r"[^a-z0-9]+", " ", snapshot.url.lower())
+                matched_toks = [
+                    tok
+                    for tok in slug_token_signals
+                    if re.sub(r"[^a-z0-9]+", " ", _expand_signal_value(tok, runtime_vars, env_values=env_values).lower()).strip() in norm_url
+                ]
+                if not matched_toks:
+                    return None
         elif subgoal_kind == "navigate" and steps_recorded == 0:
             # Initial-load navigate subgoal: already navigated to start_url (possibly auto-redirected).
             if not snapshot.url or (snapshot.url == initial_requested_url and len(snapshot.elements) == 0):
@@ -955,7 +1037,9 @@ async def _bind_postcondition_evidence(
         if is_cited:
             score += 1
         if is_diff_added:
-            score += 1
+            score += 4
+            if el.zone == "main" and (is_content or el.role in ("listitem", "tab", "heading")):
+                score += 2
 
         if pc.expected_signals and sig_score == 0:
             # Concrete value/code signals (numbers, codes, proper nouns, quoted phrases, env tokens)
@@ -976,14 +1060,21 @@ async def _bind_postcondition_evidence(
             best_is_value_match = matched_via_value
 
     if best_el is None and pc.kind in ("text_visible", "entity_persisted", "error_displayed") and pc.expected_signals:
-        # Fix 1b: Inline-split HTML text matching (e.g. `<strong>1</strong> item left`) via normalized
-        # ARIA container subtree text + live `page.get_by_text(...)` verification with count()==1.
+        # Fix 1b & Fix 2: Inline-split HTML text matching AND post-action DOM-delta multi-node disambiguation.
+        cur_p_t = urlsplit(snapshot.url)
+        st_p_t = urlsplit(subgoal_start_url) if subgoal_start_url else cur_p_t
+        has_live_delta = bool(steps_recorded >= 1 and (
+            len(added_keys) > 0
+            or (bool(subgoal_start_url) and (cur_p_t.path, cur_p_t.query, cur_p_t.fragment) != (st_p_t.path, st_p_t.query, st_p_t.fragment))
+        ))
         for raw_sig in pc.expected_signals:
             exp_sig = _expand_signal_value(str(raw_sig), runtime_vars, env_values=env_values)
             if not exp_sig:
                 continue
             if _aria_container_has_joined_text(snapshot.aria_snapshot or "", exp_sig):
-                resolved_txt = await _try_resolve_live_text_signal(page, exp_sig)
+                resolved_txt = await _try_resolve_live_text_signal(
+                    page, exp_sig, allow_delta_disambiguation=has_live_delta
+                )
                 if resolved_txt is not None:
                     loc_spec, matched_txt = resolved_txt
                     return {
@@ -1054,13 +1145,34 @@ async def _bind_postcondition_evidence(
     if best_el is None:
         return None
 
+    # Fail closed if text_visible only matched a pre-existing static nav/header/footer link with zero action/delta
+    if (
+        pc.kind == "text_visible"
+        and steps_recorded == 0
+        and len(added_keys) == 0
+        and best_el.role == "link"
+        and best_el.zone in ("nav", "header", "footer", "sidebar")
+    ):
+        return None
+
     loc_spec: str | None = None
     override_obs_text: str | None = None
     try:
         _, loc_spec = await resolve_xray_locator(page, best_el)
     except Exception:
-        # Fix 1a: When a joined ARIA `[text]` node (e.g. sibling spans merged into one ARIA text node)
-        # cannot be located as a single combined string, verify the matched concrete signal directly via get_by_text.
+        # Fix 1a & Fix 2: Joined ARIA `[text]` fallback + post-action DOM-delta multi-node disambiguation.
+        cur_p_b = urlsplit(snapshot.url)
+        st_p_b = urlsplit(subgoal_start_url) if subgoal_start_url else cur_p_b
+        has_delta_b = bool(
+            best_el.stable_key in added_keys
+            or (
+                steps_recorded >= 1
+                and (
+                    len(added_keys) > 0
+                    or (bool(subgoal_start_url) and (cur_p_b.path, cur_p_b.query, cur_p_b.fragment) != (st_p_b.path, st_p_b.query, st_p_b.fragment))
+                )
+            )
+        )
         if pc.kind in ("text_visible", "entity_persisted", "error_displayed") and pc.expected_signals:
             for raw_sig in pc.expected_signals:
                 exp_sig = _expand_signal_value(str(raw_sig), runtime_vars, env_values=env_values)
@@ -1068,7 +1180,12 @@ async def _bind_postcondition_evidence(
                     _signal_matches_text(best_el.name or "", exp_sig)
                     or _aria_container_has_joined_text(snapshot.aria_snapshot or "", exp_sig)
                 ):
-                    resolved_txt = await _try_resolve_live_text_signal(page, exp_sig)
+                    resolved_txt = await _try_resolve_live_text_signal(
+                        page,
+                        exp_sig,
+                        allow_delta_disambiguation=has_delta_b,
+                        preferred_role=best_el.role,
+                    )
                     if resolved_txt is not None:
                         loc_spec, override_obs_text = resolved_txt
                         break
@@ -1460,6 +1577,36 @@ class TAORunner:
                     detail=f"Loaded {page.url}",
                 )
 
+            # Fix 3: Generic anti-bot / CAPTCHA fast-fail check at INIT
+            try:
+                init_aria = str(await page.locator("body").aria_snapshot() or "")
+                init_title = str(await page.title() or "")
+            except Exception:
+                init_aria, init_title = "", ""
+            init_bot_hit = _detect_bot_wall_challenge(init_aria, init_title)
+            if init_bot_hit:
+                bot_reason = f"Bot-wall / CAPTCHA challenge detected at INIT: {init_bot_hit!r}"
+                self._emit_audit("INIT_LISTENER", "tao_runner.py::_detect_bot_wall_challenge", "fail", subgoal_id="INIT", detail=bot_reason)
+                return TAOExecutionTrace(
+                    contract=working,
+                    steps=executed_steps,
+                    runtime_vars=runtime_vars,
+                    subgoal_statuses=subgoal_statuses,
+                    all_passed=False,
+                    failure_reason=bot_reason,
+                    loop_breaker_triggered=False,
+                    recoverable_errors=recoverable_errors,
+                    turn_records=turn_records,
+                    subgoal_outcomes=subgoal_outcomes,
+                    subgoal_aria_snapshots=subgoal_aria_snapshots,
+                    vision_fallbacks_used=total_vision_fallbacks,
+                    ignored_third_party_pageerrors=ignored_third_party_pageerrors,
+                    bot_wall_detected=True,
+                    bot_wall_reason=bot_reason,
+                    bot_wall_phase="INIT",
+                    bot_wall_aria_excerpt=init_aria[:1800],
+                )
+
             for sg in working.subgoals:
                 sg.status = "in_progress"
                 subgoal_statuses[sg.id] = "in_progress"
@@ -1503,6 +1650,46 @@ class TAORunner:
                     before = await capture_xray_snapshot(page)
                     if before.aria_snapshot:
                         subgoal_aria_snapshots[sg.id] = before.aria_snapshot[:3000]
+                    turn_bot_hit = _detect_bot_wall_challenge(before.aria_snapshot or "", before.title or "")
+                    if turn_bot_hit:
+                        bot_reason = f"Bot-wall / CAPTCHA challenge detected during {sg.id}: {turn_bot_hit!r}"
+                        self._emit_audit(
+                            "BROWSER_EXPLORER",
+                            "tao_runner.py::_detect_bot_wall_challenge",
+                            "fail",
+                            subgoal_id=sg.id,
+                            turn=turn_guard,
+                            detail=bot_reason,
+                        )
+                        sg.status = "failed"
+                        subgoal_statuses[sg.id] = "failed"
+                        subgoal_outcomes.append(
+                            _build_subgoal_outcome(
+                                sg,
+                                turns_used=turn_guard,
+                                steps_recorded=executed_count,
+                                failure_reason=bot_reason,
+                            )
+                        )
+                        return TAOExecutionTrace(
+                            contract=working,
+                            steps=executed_steps,
+                            runtime_vars=runtime_vars,
+                            subgoal_statuses=subgoal_statuses,
+                            all_passed=False,
+                            failure_reason=bot_reason,
+                            loop_breaker_triggered=False,
+                            recoverable_errors=recoverable_errors,
+                            turn_records=turn_records,
+                            subgoal_outcomes=subgoal_outcomes,
+                            subgoal_aria_snapshots=subgoal_aria_snapshots,
+                            vision_fallbacks_used=total_vision_fallbacks,
+                            ignored_third_party_pageerrors=ignored_third_party_pageerrors,
+                            bot_wall_detected=True,
+                            bot_wall_reason=bot_reason,
+                            bot_wall_phase=sg.id,
+                            bot_wall_aria_excerpt=(before.aria_snapshot or "")[:1800],
+                        )
                     formatted = format_for_llm(
                         before,
                         last_diff,

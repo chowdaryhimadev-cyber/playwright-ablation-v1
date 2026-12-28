@@ -1086,6 +1086,25 @@ async def run_v4_pipeline(
         )
 
     if not trace.all_passed:
+        if getattr(trace, "bot_wall_detected", False):
+            bot_reason = trace.bot_wall_reason or trace.failure_reason or "Bot-wall / CAPTCHA challenge detected."
+            bot_phase = str(getattr(trace, "bot_wall_phase", None) or "INIT")
+            summary["verdict"] = "BOT_WALL_BLOCKED"
+            summary["bot_wall_reason"] = bot_reason
+            summary["classification_reason"] = bot_reason
+            summary["repair_rounds_used"] = 0
+            summary["repair_history"] = []
+            _finalize_autopsy(
+                passed=False,
+                first_failed_agent="INIT_LISTENER" if bot_phase == "INIT" else "BROWSER_EXPLORER",
+                owner_code="tao_runner.py::_detect_bot_wall_challenge",
+                failure_code="BOT_WALL_BLOCKED",
+                subgoal_id=bot_phase,
+                observed_aria_excerpt=getattr(trace, "bot_wall_aria_excerpt", None),
+                repair_rounds_used=0,
+            )
+            (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            return 2, summary
         if getattr(trace, "app_bug_detected", False):
             bug_reason = trace.app_bug_reason or trace.failure_reason or "Server returned HTTP 5xx or uncaught pageerror."
             sigs = list(trace.app_bug_signals or [])

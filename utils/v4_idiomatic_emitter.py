@@ -21,13 +21,14 @@ from schemas.execution_plan import Postcondition
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[name="(.*)"\]$')
-_ROLE_FILTER_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]$')
+_ROLE_FILTER_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\](?:>>nth=(\d+))?$')
 _BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)$')
 _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name="(.*)"\]$')
+_ZONE_TEXT_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>text="(.*)"(?:>>nth=(\d+))?$')
 _FILTER_ROLE_NAME_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)\[name="(.*)"\](?:>>nth=(\d+))?$')
 _FILTER_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)(?:>>nth=(\d+))?$')
 _FILTER_TEXT_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>text="(.*)"$')
-_QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text|text_substr)="(.*)"$')
+_QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text|text_substr)="(.*)"(?:>>nth=(\d+))?$')
 
 
 def _sanitize_module_name(raw: str) -> str:
@@ -73,6 +74,12 @@ def _ts_locator_expr(locator_spec: str) -> str:
         z_role, role, name = m_z.group(1), m_z.group(2), m_z.group(3)
         return f"page.getByRole({_ts_str(z_role)}).getByRole({_ts_str(role)}, {{ name: {_ts_str(name)}, exact: true }})"
 
+    m_zt = _ZONE_TEXT_SPEC_RE.match(spec)
+    if m_zt:
+        z_role, txt, nth_s = m_zt.group(1), m_zt.group(2), m_zt.group(3)
+        expr = f"page.getByRole({_ts_str(z_role)}).getByText({_ts_str(txt)}, {{ exact: true }})"
+        return f"{expr}.nth({int(nth_s)})" if nth_s is not None else expr
+
     m_r = _ROLE_SPEC_RE.match(spec)
     if m_r:
         role, name = m_r.group(1), m_r.group(2)
@@ -85,8 +92,9 @@ def _ts_locator_expr(locator_spec: str) -> str:
 
     m_rf = _ROLE_FILTER_SPEC_RE.match(spec)
     if m_rf:
-        role, txt = m_rf.group(1), m_rf.group(2)
-        return f"page.getByRole({_ts_str(role)}).filter({{ hasText: {_ts_str(txt)} }})"
+        role, txt, nth_s = m_rf.group(1), m_rf.group(2), m_rf.group(3)
+        expr = f"page.getByRole({_ts_str(role)}).filter({{ hasText: {_ts_str(txt)} }})"
+        return f"{expr}.nth({int(nth_s)})" if nth_s is not None else expr
 
     m_br = _BARE_ROLE_SPEC_RE.match(spec)
     if m_br:
@@ -94,19 +102,20 @@ def _ts_locator_expr(locator_spec: str) -> str:
 
     m_q = _QUOTED_SPEC_RE.match(spec)
     if m_q:
-        kind, val = m_q.group(1), m_q.group(2)
+        kind, val, nth_s = m_q.group(1), m_q.group(2), m_q.group(3)
+        suffix = f".nth({int(nth_s)})" if nth_s is not None else ""
         if kind == "testid":
-            return f"page.getByTestId({_ts_str(val)})"
+            return f"page.getByTestId({_ts_str(val)}){suffix}"
         if kind == "label":
-            return f"page.getByLabel({_ts_str(val)}, {{ exact: true }})"
+            return f"page.getByLabel({_ts_str(val)}, {{ exact: true }}){suffix}"
         if kind == "placeholder":
-            return f"page.getByPlaceholder({_ts_str(val)}, {{ exact: true }})"
+            return f"page.getByPlaceholder({_ts_str(val)}, {{ exact: true }}){suffix}"
         if kind == "title":
-            return f"page.getByTitle({_ts_str(val)}, {{ exact: true }})"
+            return f"page.getByTitle({_ts_str(val)}, {{ exact: true }}){suffix}"
         if kind == "text":
-            return f"page.getByText({_ts_str(val)}, {{ exact: true }})"
+            return f"page.getByText({_ts_str(val)}, {{ exact: true }}){suffix}"
         if kind == "text_substr":
-            return f"page.getByText({_ts_str(val)})"
+            return f"page.getByText({_ts_str(val)}){suffix}"
 
     if spec.startswith("css="):
         css_sel = spec[4:].strip()
