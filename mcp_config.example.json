@@ -4,6 +4,9 @@
       "command": "python",
       "args": ["mcp_server.py"],
       "env": {
+        "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}",
+        "TEST_EMAIL": "${TEST_EMAIL}",
+        "TEST_PASSWORD": "${TEST_PASSWORD}",
         "PLAYWRIGHT_HEADLESS": "1"
       }
     }

@@ -1496,5 +1496,154 @@ def test_v540_truncated_decider_json_recovers_on_single_retry(tmp_path: Path) ->
         srv.stop()
 
 
+def test_v550_baseline_failed_error_mapping_ansi_strip_and_mcp_forwarding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify BASELINE_FAILED populates clean ANSI-stripped error, v4_verdict embeds failure_autopsy/contract_title, and MCP forwards project/base_url/storage_state_path."""
+    import mcp_server
+    from validators.standalone_ablation_gate import map_standalone_gate_report
+
+    # 1. BASELINE_FAILED extracts ANSI-stripped test error instead of blank INFRA_ERROR
+    mapped = map_standalone_gate_report(
+        {
+            "mode": "full",
+            "passed": False,
+            "exitCode": 2,
+            "files": [
+                {
+                    "file": str(tmp_path / "sample.spec.ts"),
+                    "ast": {"passed": True, "violations": []},
+                    "ablation": {
+                        "verdict": "BASELINE_FAILED",
+                        "tests": [
+                            {
+                                "title": "search flow",
+                                "verdict": "BASELINE_FAILED",
+                                "error": "\x1b[31mError:\x1b[39m expect(locator).toBeVisible() failed (Timeout 10000ms)",
+                            }
+                        ],
+                        "output": "\x1b[1m1 failed\x1b[0m",
+                    },
+                }
+            ],
+        },
+        returncode=2,
+        spec_name="sample.spec.ts",
+    )
+    assert mapped["verdict"] == "INFRA_ERROR"
+    assert mapped["error_type"] == "BASELINE_FAILED"
+    assert "BASELINE_FAILED:" in mapped["error"]
+    assert "expect(locator).toBeVisible() failed (Timeout 10000ms)" in mapped["error"]
+    assert "\x1b[" not in mapped["error"]
+
+    # 2. MCP verify_playwright_spec forwards project, base_url, and storage_state_path
+    captured: dict[str, Any] = {}
+
+    def _fake_gate(spec_path: Path, **kwargs: Any) -> dict[str, Any]:
+        captured["spec_path"] = spec_path
+        captured.update(kwargs)
+        return {
+            "verdict": "KILLED",
+            "ast_passed": True,
+            "ast_violations": [],
+            "post_hardening_score": 1.0,
+            "killed_count": 2,
+            "mutants_run": 2,
+            "survived_mutations": [],
+        }
+
+    monkeypatch.setattr(mcp_server, "run_standalone_ablation_gate", _fake_gate)
+    res = mcp_server.verify_playwright_spec(
+        str(tmp_path / "sample.spec.ts"),
+        max_mutations=6,
+        baseline_retries=2,
+        project="chromium",
+        base_url="http://127.0.0.1:4173",
+        storage_state_path=".auth/demo.json",
+    )
+    assert res["verdict"] == "KILLED"
+    assert captured["project"] == "chromium"
+    assert captured["base_url"] == "http://127.0.0.1:4173"
+    assert captured["storage_state_path"] == ".auth/demo.json"
+
+
+def test_v550_v4_verdict_embeds_failure_autopsy_and_contract_title(tmp_path: Path) -> None:
+    """Verify v4_verdict.json embeds contract_title and failure_autopsy summary on pre-codegen failure."""
+    class _App:
+        def __init__(self) -> None:
+            self._server: ThreadingHTTPServer | None = None
+
+        def start(self) -> str:
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    body = b"<!doctype html><html><body><h1>Empty</h1></body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            self._server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+            h, p = self._server.server_address
+            threading.Thread(target=self._server.serve_forever, daemon=True).start()
+            return f"http://{h}:{p}"
+
+        def stop(self) -> None:
+            if self._server:
+                self._server.shutdown()
+                self._server.server_close()
+
+    srv = _App()
+    base_url = srv.start()
+    try:
+        contract = TestContract(
+            contract_id="CT-EMBED",
+            title="Embedded Autopsy Contract",
+            raw_goal="Confirm MissingBadge is visible.",
+            start_url=f"{base_url}/",
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="assert",
+                    intent="Check MissingBadge",
+                    max_actions=1,
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="text_visible",
+                            description="MissingBadge is visible",
+                            expected_signals=["MissingBadge"],
+                        )
+                    ],
+                )
+            ],
+        )
+        cfile = tmp_path / "embed.yaml"
+        cfile.write_text(contract.to_yaml_str(), encoding="utf-8")
+        out_root = tmp_path / "run_embed"
+        rc, _ = asyncio.run(
+            run_v4_pipeline(
+                contract_path=cfile,
+                output_root=out_root,
+                decider=lambda _ctx: TAOAction(action="subgoal_done", reason="done"),
+                max_repair_rounds=0,
+            )
+        )
+        assert rc == 2
+        verdict = json.loads((out_root / "v4_verdict.json").read_text(encoding="utf-8"))
+        assert verdict["contract_title"] == "Embedded Autopsy Contract"
+        assert verdict["failure_autopsy"]["status"] == "FAILED"
+        assert verdict["failure_autopsy"]["first_failed_agent"] == "POSTCONDITION_BINDER"
+        assert verdict["failure_autopsy"]["failure_code"] == "PC_TEXT_BIND_MISMATCH"
+        assert verdict["failure_autopsy"]["owner_code"] == "tao_runner.py::_bind_postcondition_evidence"
+    finally:
+        srv.stop()
+
+
+
 
 

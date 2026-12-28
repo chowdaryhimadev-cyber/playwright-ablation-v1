@@ -15,6 +15,12 @@ log = structlog.get_logger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
 
 def resolve_standalone_gate_cli() -> Optional[Path]:
     """Locate the standalone `playwright-ablation-gate` built CLI (`dist/cli.js`) portably.
@@ -297,7 +303,16 @@ def map_standalone_gate_report(
             ast_violations.extend(f_ast["violations"])
         f_ab = f_entry.get("ablation") if isinstance(f_entry.get("ablation"), dict) else {}
         ab_verdict = str(f_ab.get("verdict") or "").strip().upper()
-        ab_out = str(f_ab.get("output") or "")
+        ab_out = _strip_ansi(str(f_ab.get("output") or ""))
+        f_tests = f_ab.get("tests") if isinstance(f_ab.get("tests"), list) else []
+        first_test_err = next(
+            (
+                _strip_ansi(str(t.get("error") or "")).strip()
+                for t in f_tests
+                if isinstance(t, dict) and str(t.get("error") or "").strip()
+            ),
+            "",
+        )
         if isinstance(f_ab.get("mutants"), list):
             # Per-action indexed ablation metrics
             total_actions_recorded += int(f_ab.get("totalActionsRecorded") or 0)
@@ -311,19 +326,25 @@ def map_standalone_gate_report(
                     if str(m.get("verdict") or "").upper() == "SURVIVED":
                         survived_mutants_list.append(m)
                     elif str(m.get("verdict") or "").upper() == "INFRA_ERROR":
-                        infra_errors.append(str(m.get("error") or "INFRA_ERROR")[:300])
-            if ab_verdict == "ERROR" and not error_type:
-                error_type = "AUTH_CONFIG_ERROR" if ("authagent" in ab_out.lower() or "test_email" in ab_out.lower()) else "INFRA_ERROR"
-        elif ab_verdict == "ERROR" or (
+                        infra_errors.append(_strip_ansi(str(m.get("error") or "INFRA_ERROR"))[:300])
+            if ab_verdict in ("ERROR", "BASELINE_FAILED") and not error_type:
+                error_type = "AUTH_CONFIG_ERROR" if ("authagent" in ab_out.lower() or "test_email" in ab_out.lower()) else ab_verdict
+            if ab_verdict == "BASELINE_FAILED":
+                infra_count = max(infra_count, 1)
+                detail = first_test_err or ab_out or "Baseline run failed"
+                infra_errors.append(f"BASELINE_FAILED: {detail}"[:400])
+        elif ab_verdict in ("ERROR", "BASELINE_FAILED") or (
             ab_verdict not in ("KILLED", "PASS", "PASSED", "SURVIVED", "FAKE_GREEN", "")
             and "infrastructure" in ab_out.lower()
         ):
             infra_count += 1
-            infra_errors.append(ab_out[:400] or f"ablation.verdict={ab_verdict}")
+            detail = first_test_err or ab_out or f"ablation.verdict={ab_verdict}"
+            prefixed = f"{ab_verdict}: {detail}" if ab_verdict == "BASELINE_FAILED" and not detail.upper().startswith("BASELINE_FAILED") else detail
+            infra_errors.append(prefixed[:400])
             if "authagent" in ab_out.lower() or "test_email" in ab_out.lower():
                 error_type = "AUTH_CONFIG_ERROR"
             elif not error_type:
-                error_type = "INFRA_ERROR"
+                error_type = "BASELINE_FAILED" if ab_verdict == "BASELINE_FAILED" else "INFRA_ERROR"
         elif ab_verdict in ("KILLED", "PASS", "PASSED"):
             killed_count += 1
         elif ab_verdict in ("SURVIVED", "FAKE_GREEN"):
@@ -375,7 +396,7 @@ def map_standalone_gate_report(
     return {
         "verdict": verdict,
         **({"error_type": error_type} if error_type else {}),
-        **({"error": "; ".join(infra_errors)[:500]} if infra_errors else {}),
+        **({"error": _strip_ansi("; ".join(infra_errors))[:500]} if infra_errors else {}),
         "ablation_engine": "standalone_ablation_gate",
         "ablation_mode": "ast_only" if ast_only else ("standalone_per_action" if per_action_mutants else "standalone_runtime"),
         "returncode": returncode,

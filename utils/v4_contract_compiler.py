@@ -1033,6 +1033,7 @@ async def run_v4_pipeline(
         "emit_style": emit_style,
         "run_id": eff_run_id,
         "contract_id": baseline_contract.contract_id,
+        "contract_title": baseline_contract.title,
         "trace_path": str(trace_path),
         "planned_subgoals_count": len(baseline_contract.subgoals),
         "subgoal_statuses": dict(trace.subgoal_statuses),
@@ -1068,6 +1069,12 @@ async def run_v4_pipeline(
         pageerror_details: dict[str, Any] | None = None,
         repair_rounds_used: int = 0,
     ) -> None:
+        summary["failure_autopsy"] = {
+            "status": "PASSED" if passed else "FAILED",
+            "first_failed_agent": first_failed_agent,
+            "owner_code": owner_code,
+            "failure_code": failure_code,
+        }
         build_and_write_failure_autopsy(
             run_dir,
             passed=passed,

@@ -83,14 +83,23 @@ def verify_playwright_spec(
     spec_path: str,
     max_mutations: int = 8,
     baseline_retries: int = 1,
+    project: str = "",
+    base_url: str = "",
+    storage_state_path: str = "",
 ) -> dict[str, Any]:
     """Run static AST honesty checks and per-action mutation ablation on a Playwright `.spec.ts` file."""
     resolved = Path(spec_path).expanduser().resolve()
+    clean_project = project.strip() or None
+    clean_base_url = base_url.strip() or None
+    clean_storage = storage_state_path.strip() or None
     report = run_standalone_ablation_gate(
         resolved,
         per_action=True,
         max_mutations=max(1, int(max_mutations)),
         baseline_retries=max(0, int(baseline_retries)),
+        project=clean_project,
+        base_url=clean_base_url,
+        storage_state_path=clean_storage,
     )
     ast_errors = list(report.get("ast_violations") or [])
     raw_verdict = str(report.get("verdict") or "INFRA_ERROR").upper()
