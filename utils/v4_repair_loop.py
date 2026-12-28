@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from agents.explorer_v2.tao_runner import _goal_expects_error_state
+from agents.explorer_v2.xray_observer import extract_script_url_from_stack, is_same_registrable_origin
 from utils.v4_idiomatic_emitter import validate_spec_with_single_ast_gate
 from validators.standalone_ablation_gate import run_standalone_ablation_gate
 
@@ -51,7 +52,28 @@ _ERROR_ENSHRINEMENT_RE = re.compile(
 _QUOTED_OR_REGEX_LIT_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\'|/([^/\n\\]+(?:\\.[^/\n\\]*)*)/[gimsuy]*')
 
 
-def _extract_app_bug_signals_from_trace_zip(trace_zip_path: Path) -> list[dict[str, Any]]:
+def _extract_gate_baseline_timeout_error(ab_res: dict[str, Any] | None) -> str | None:
+    """Return the Playwright TimeoutError message if the Ablation Gate returned BASELINE_FAILED due to a timeout."""
+    if not isinstance(ab_res, dict):
+        return None
+    raw_gate = ab_res.get("raw_gate_report") or {}
+    files = raw_gate.get("files") if isinstance(raw_gate, dict) else None
+    if not isinstance(files, list):
+        return None
+    for f_entry in files:
+        if not isinstance(f_entry, dict):
+            continue
+        ab_obj = f_entry.get("ablation") or {}
+        if str(ab_obj.get("verdict") or "").upper() != "BASELINE_FAILED":
+            continue
+        test_errs = [str(t.get("error") or "") for t in (ab_obj.get("tests") or []) if isinstance(t, dict)]
+        combined = "\n".join(test_errs) or str(ab_obj.get("output") or "")
+        if "TimeoutError" in combined or "Timeout " in combined or "timed out" in combined.lower():
+            return combined[:2400]
+    return None
+
+
+def _extract_app_bug_signals_from_trace_zip(trace_zip_path: Path, *, target_url: str = "") -> list[dict[str, Any]]:
     """Inspect a Playwright `trace.zip` to extract live HTTP >= 500 responses and uncaught `pageerror` events."""
     signals: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
@@ -77,11 +99,12 @@ def _extract_app_bug_signals_from_trace_zip(trace_zip_path: Path) -> list[dict[s
                         if status >= 500:
                             method = str(req.get("method") or "GET").upper()
                             url = str(req.get("url") or "")
+                            is_fp = is_same_registrable_origin(url, target_url) if (url and target_url) else True
                             key = ("http_5xx", str(status), f"{method} {url}")
-                            if key not in seen:
+                            if key not in seen and is_fp:
                                 seen.add(key)
                                 signals.append(
-                                    {"kind": "http_5xx", "status": status, "method": method, "url": url}
+                                    {"kind": "http_5xx", "status": status, "method": method, "url": url, "is_first_party": is_fp, "phase": "REPLAY"}
                                 )
                 elif member.endswith(".trace"):
                     for line in zf.read(member).decode("utf-8", errors="replace").splitlines():
@@ -94,25 +117,31 @@ def _extract_app_bug_signals_from_trace_zip(trace_zip_path: Path) -> list[dict[s
                         ev_type = str(ev.get("type") or "")
                         if ev_type == "error":
                             msg = str(ev.get("message") or "").strip()
+                            stack = str(ev.get("stack") or "")
                             if msg:
+                                script_url = extract_script_url_from_stack(stack)
+                                is_fp = is_same_registrable_origin(script_url, target_url) if (script_url and target_url) else False
                                 key = ("pageerror", msg[:120], "")
-                                if key not in seen:
+                                if key not in seen and is_fp:
                                     seen.add(key)
-                                    signals.append({"kind": "pageerror", "message": msg[:300]})
+                                    signals.append({"kind": "pageerror", "message": msg[:300], "stack": stack[:1200], "script_url": script_url, "is_first_party": is_fp, "phase": "REPLAY"})
                         elif ev_type == "event" and ev.get("method") == "pageError":
                             err_obj = (ev.get("params") or {}).get("error") or {}
                             msg = str(err_obj.get("message") or err_obj or "").strip()
+                            stack = str(err_obj.get("stack") or "")
                             if msg:
+                                script_url = extract_script_url_from_stack(stack)
+                                is_fp = is_same_registrable_origin(script_url, target_url) if (script_url and target_url) else False
                                 key = ("pageerror", msg[:120], "")
-                                if key not in seen:
+                                if key not in seen and is_fp:
                                     seen.add(key)
-                                    signals.append({"kind": "pageerror", "message": msg[:300]})
+                                    signals.append({"kind": "pageerror", "message": msg[:300], "stack": stack[:1200], "script_url": script_url, "is_first_party": is_fp, "phase": "REPLAY"})
     except Exception:
         pass
     return signals
 
 
-def _collect_playwright_trace_app_bugs(out_dir: Path, since_epoch: float) -> list[dict[str, Any]]:
+def _collect_playwright_trace_app_bugs(out_dir: Path, since_epoch: float, *, target_url: str = "") -> list[dict[str, Any]]:
     """Find `trace.zip` artifacts written during the just-completed Playwright run and extract 5xx/pageerror signals."""
     tr_root = out_dir / "test-results"
     if not tr_root.is_dir():
@@ -125,7 +154,7 @@ def _collect_playwright_trace_app_bugs(out_dir: Path, since_epoch: float) -> lis
     zips.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     signals: list[dict[str, Any]] = []
     for zp in zips[:3]:
-        signals.extend(_extract_app_bug_signals_from_trace_zip(zp))
+        signals.extend(_extract_app_bug_signals_from_trace_zip(zp, target_url=target_url))
     return signals
 
 
@@ -537,7 +566,7 @@ def _run_playwright_spec(
         timeout=120,
         check=False,
     )
-    pw_app_bug_signals = _collect_playwright_trace_app_bugs(out_dir, started_at)
+    pw_app_bug_signals = _collect_playwright_trace_app_bugs(out_dir, started_at, target_url=origin_url)
     return {
         "passed": proc.returncode == 0,
         "returncode": proc.returncode,
@@ -564,8 +593,15 @@ def run_v4_verify_and_repair_loop(
     repair_llm_callable: Callable[[str], str] | None = None,
     playwright_runner: Callable[[Path], dict[str, Any]] | None = None,
     ablation_runner: Callable[[Path], dict[str, Any]] | None = None,
+    audit_recorder: Any | None = None,
 ) -> dict[str, Any]:
     """Run AST Repair (if needed) + Live Playwright + Per-Action Ablation with bounded self-correction."""
+    def _audit(stage: str, owner_code: str, status: str, detail: str = "") -> None:
+        if audit_recorder is not None:
+            try:
+                audit_recorder.emit(stage, owner_code, status, detail=detail)
+            except Exception:
+                pass
     eff_env_for_gate = dict(env_values or {})
     if storage_state_path:
         eff_env_for_gate["PW_STORAGE_STATE"] = str(Path(storage_state_path).resolve())
@@ -895,6 +931,7 @@ def run_v4_verify_and_repair_loop(
 
         if not skip_next_ablation or ab_res is None:
             _run_reset()
+            _audit("ABLATION_GATE", "standalone_ablation_gate.py::run_standalone_ablation_gate", "start", detail=f"spec={spec_path.name}")
             ab_res = ab_run(spec_path)
             if initial_ab is None:
                 initial_ab = dict(ab_res)
@@ -902,6 +939,7 @@ def run_v4_verify_and_repair_loop(
 
         verdict_up = str(ab_res.get("verdict") or "").upper()
         if verdict_up == "KILLED":
+            _audit("ABLATION_GATE", "standalone_ablation_gate.py::run_standalone_ablation_gate", "pass", detail=f"KILLED {ab_res.get('killed_count')}/{ab_res.get('mutants_run')}")
             return {
                 "exit_code": 0,
                 "verdict": "PASSED",
@@ -913,6 +951,21 @@ def run_v4_verify_and_repair_loop(
                 "repair_history": repair_history,
             }
 
+        # Fix 4A: When Ablation Gate returns BASELINE_FAILED due to a Playwright TimeoutError (cold hydration / modal timing race),
+        # route it into the bounded repair loop instead of exiting INFRA_ERROR with 0 repairs.
+        gate_timeout_err = _extract_gate_baseline_timeout_error(ab_res) if verdict_up == "INFRA_ERROR" else None
+        if gate_timeout_err and runtime_rounds_used < max_repair_rounds:
+            _audit("ABLATION_GATE", "v4_repair_loop.py::run_v4_verify_and_repair_loop", "retry", detail=f"BASELINE_FAILED timeout routed to repair: {gate_timeout_err[:160]}")
+            pw_res = {
+                "passed": False,
+                "returncode": 1,
+                "stdout": f"Ablation Gate baseline timed out (hydration/modal readiness race):\n{gate_timeout_err}",
+                "stderr": "",
+                "app_bug_signals": [],
+            }
+            continue
+
+        _audit("ABLATION_GATE", "standalone_ablation_gate.py::run_standalone_ablation_gate", "fail", detail=f"verdict={verdict_up} killed={ab_res.get('killed_count')}/{ab_res.get('mutants_run')}")
         if runtime_rounds_used >= max_repair_rounds or verdict_up not in ("SURVIVED",):
             return {
                 "exit_code": 1,

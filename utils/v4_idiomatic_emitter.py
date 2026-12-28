@@ -27,7 +27,7 @@ _ZONE_ROLE_SPEC_RE = re.compile(r'^zone=([a-z0-9_-]+)>>role=([a-z0-9_-]+)\[name=
 _FILTER_ROLE_NAME_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)\[name="(.*)"\](?:>>nth=(\d+))?$')
 _FILTER_BARE_ROLE_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>role=([a-z0-9_-]+)(?:>>nth=(\d+))?$')
 _FILTER_TEXT_SPEC_RE = re.compile(r'^role=([a-z0-9_-]+)\[filter="(.*)"\]>>text="(.*)"$')
-_QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text)="(.*)"$')
+_QUOTED_SPEC_RE = re.compile(r'^(testid|label|placeholder|title|text|text_substr)="(.*)"$')
 
 
 def _sanitize_module_name(raw: str) -> str:
@@ -105,6 +105,8 @@ def _ts_locator_expr(locator_spec: str) -> str:
             return f"page.getByTitle({_ts_str(val)}, {{ exact: true }})"
         if kind == "text":
             return f"page.getByText({_ts_str(val)}, {{ exact: true }})"
+        if kind == "text_substr":
+            return f"page.getByText({_ts_str(val)})"
 
     if spec.startswith("css="):
         css_sel = spec[4:].strip()

@@ -114,6 +114,54 @@ class DialogEvent:
 
 
 @dataclass(frozen=True)
+class PageErrorEvent:
+    """Structured uncaught `pageerror` event with originating script URL and first-party classification."""
+
+    message: str
+    stack: str = ""
+    script_url: str = ""
+    is_first_party: bool = False
+
+
+_STACK_URL_RE = re.compile(r"https?://[^\s\)\]'\"<>]+", re.IGNORECASE)
+
+
+def extract_script_url_from_stack(stack: str) -> str:
+    """Extract the first originating script URL from a JavaScript error stack trace."""
+    m = _STACK_URL_RE.search(stack or "")
+    if not m:
+        return ""
+    raw = m.group(0).rstrip(".,;:")
+    return re.sub(r":\d+(?::\d+)?$", "", raw)
+
+
+def _registrable_host(host: str) -> str:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or h == "localhost" or re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", h):
+        return h
+    parts = h.split(".")
+    if len(parts) <= 2:
+        return h
+    return ".".join(parts[-2:])
+
+
+def is_same_registrable_origin(script_url: str, target_url: str) -> bool:
+    """Return True iff `script_url` shares the same registrable host/origin as `target_url`."""
+    if not script_url or not target_url:
+        return False
+    try:
+        s_host = (urlsplit(script_url).hostname or "").strip().lower()
+        t_host = (urlsplit(target_url).hostname or "").strip().lower()
+        if not s_host or not t_host:
+            return False
+        if s_host == t_host:
+            return True
+        return _registrable_host(s_host) == _registrable_host(t_host)
+    except Exception:
+        return False
+
+
+@dataclass(frozen=True)
 class StepTelemetry:
     """Network responses, failed requests, native dialogs, and console/page errors drained after an action."""
 
@@ -121,6 +169,7 @@ class StepTelemetry:
     failed_requests: list[NetworkFailureEvent] = field(default_factory=list)
     console_errors: list[str] = field(default_factory=list)
     page_errors: list[str] = field(default_factory=list)
+    page_error_events: list[PageErrorEvent] = field(default_factory=list)
     dialogs: list[DialogEvent] = field(default_factory=list)
 
     @property
@@ -1240,9 +1289,16 @@ def _compact_url_path(url: str) -> str:
 class PageTelemetryTracker:
     """Lightweight Playwright event tracker for API settle detection and console/page error capture."""
 
-    def __init__(self, page: Any | None = None, *, ignore_static_assets: bool = True) -> None:
+    def __init__(
+        self,
+        page: Any | None = None,
+        *,
+        ignore_static_assets: bool = True,
+        target_url: str = "",
+    ) -> None:
         self._page: Any | None = None
         self._ignore_static_assets = ignore_static_assets
+        self._target_url = (target_url or "").strip()
         self._in_flight: set[Any] = set()
         self._req_start_ts: dict[Any, float] = {}
         self._last_activity_ts: float = time.monotonic()
@@ -1251,6 +1307,7 @@ class PageTelemetryTracker:
         self._failed_requests: list[NetworkFailureEvent] = []
         self._console_errors: list[str] = []
         self._page_errors: list[str] = []
+        self._page_error_events: list[PageErrorEvent] = []
         self._dialogs: list[DialogEvent] = []
 
         if page is not None:
@@ -1383,10 +1440,24 @@ class PageTelemetryTracker:
                 self._console_errors.append(txt[:300])
 
     def _on_page_error(self, exc: Any) -> None:
-        txt = str(exc).strip()
+        raw_msg = str(getattr(exc, "message", "") or "").strip()
+        raw_stack = str(getattr(exc, "stack", "") or "").strip()
+        txt = raw_msg or str(exc).strip()
         if txt:
-            first_line = txt.splitlines()[0].strip()
-            self._page_errors.append(first_line[:300])
+            first_line = txt.splitlines()[0].strip()[:300]
+            self._page_errors.append(first_line)
+            full_stack = raw_stack or str(exc).strip()
+            script_url = extract_script_url_from_stack(full_stack)
+            page_url = self._target_url or str(getattr(self._page, "url", "") or "")
+            is_fp = is_same_registrable_origin(script_url, page_url)
+            self._page_error_events.append(
+                PageErrorEvent(
+                    message=first_line,
+                    stack=full_stack[:1200],
+                    script_url=script_url,
+                    is_first_party=is_fp,
+                )
+            )
 
     def _on_dialog(self, dialog: Any) -> None:
         dtype = str(getattr(dialog, "type", "alert") or "alert")
@@ -1432,12 +1503,14 @@ class PageTelemetryTracker:
             failed_requests=list(self._failed_requests),
             console_errors=list(self._console_errors),
             page_errors=list(self._page_errors),
+            page_error_events=list(self._page_error_events),
             dialogs=list(self._dialogs),
         )
         self._responses.clear()
         self._failed_requests.clear()
         self._console_errors.clear()
         self._page_errors.clear()
+        self._page_error_events.clear()
         self._dialogs.clear()
         return step
 

@@ -872,6 +872,7 @@ async def run_v4_pipeline(
     from playwright.async_api import async_playwright
     from agents.explorer_v2.tao_runner import LLMTAODecider, TAORunner
     from agents.planner_v4 import load_contract, plan_contract_from_goal
+    from utils.v4_agent_audit import AgentAuditRecorder, build_and_write_failure_autopsy
     from utils.v4_idiomatic_emitter import emit_and_validate_v4_idiomatic
     from utils.v4_step_cache import default_cache_path, replay_cached_contract
     from validators.standalone_ablation_gate import run_standalone_ablation_gate
@@ -880,6 +881,7 @@ async def run_v4_pipeline(
     run_dir = Path(output_root) if output_root is not None else (REPO_ROOT / "qa-artifacts" / eff_run_id)
     out_dir = run_dir / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
+    audit_rec = AgentAuditRecorder(run_dir)
 
     load_storage_path: Path | None = None
     save_storage_path: Path | None = None
@@ -900,6 +902,7 @@ async def run_v4_pipeline(
     if load_storage_path is not None:
         use_auth = True
 
+    audit_rec.emit("CONTRACT_PLANNER", "planner_v4.py::plan_contract_from_goal", "start", detail=f"url={base_url or contract_path}")
     if contract_path:
         baseline_contract = load_contract(contract_path)
         if base_url:
@@ -912,7 +915,14 @@ async def run_v4_pipeline(
             reset_state_cmd=reset_state_cmd,
         )
     else:
+        audit_rec.emit("CONTRACT_PLANNER", "v4_contract_compiler.py::run_v4_pipeline", "fail", detail="Missing contract or workflow+url")
         raise ValueError("--engine v4 requires either --contract <path> or both --workflow and --url.")
+    audit_rec.emit(
+        "CONTRACT_PLANNER",
+        "planner_v4.py::plan_contract_from_goal",
+        "pass",
+        detail=f"contract={baseline_contract.contract_id} subgoals={len(baseline_contract.subgoals)}",
+    )
 
     eff_reset = reset_state_cmd or baseline_contract.reset_state_cmd
     parsed = urlsplit(baseline_contract.start_url)
@@ -964,6 +974,11 @@ async def run_v4_pipeline(
                 if trace is not None
                 else list(active_runner.last_app_bug_signals if active_runner is not None else [])
             ),
+            "ignored_third_party_pageerrors": (
+                list(trace.ignored_third_party_pageerrors)
+                if trace is not None
+                else list(active_runner.last_ignored_third_party_pageerrors if active_runner is not None else [])
+            ),
         }
         raw_json = json.dumps(payload, indent=2, ensure_ascii=False)
         redacted_json = _redact_text(raw_json, secret_lits) or raw_json
@@ -997,7 +1012,7 @@ async def run_v4_pipeline(
                         "cache_path": cache_res.cache_path,
                     }
                 else:
-                    active_runner = TAORunner(decider=decider, env_values=env_values)
+                    active_runner = TAORunner(decider=decider, env_values=env_values, audit_recorder=audit_rec)
                     trace = await active_runner.run(page, baseline_contract)
                 if trace is not None and trace.all_passed and save_storage_path is not None:
                     save_storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1037,17 +1052,95 @@ async def run_v4_pipeline(
         summary["saved_storage_state_path"] = str(save_storage_path)
         summary["saved_cookies_count"] = saved_cookies_count or 0
 
+    if getattr(trace, "ignored_third_party_pageerrors", None):
+        summary["ignored_third_party_pageerrors"] = list(trace.ignored_third_party_pageerrors)
+
+    def _finalize_autopsy(
+        *,
+        passed: bool,
+        first_failed_agent: Any = None,
+        owner_code: str | None = None,
+        failure_code: str | None = None,
+        subgoal_id: str | None = None,
+        turn_range: str | None = None,
+        expected_pc: dict[str, Any] | None = None,
+        observed_aria_excerpt: str | None = None,
+        pageerror_details: dict[str, Any] | None = None,
+        repair_rounds_used: int = 0,
+    ) -> None:
+        build_and_write_failure_autopsy(
+            run_dir,
+            passed=passed,
+            first_failed_agent=first_failed_agent,
+            owner_code=owner_code,
+            failure_code=failure_code,
+            subgoal_id=subgoal_id,
+            turn_range=turn_range,
+            expected_pc=expected_pc,
+            observed_aria_excerpt=observed_aria_excerpt,
+            pageerror_details=pageerror_details,
+            explorer_actions_completed=len(trace.steps),
+            vision_calls=trace.vision_fallbacks_used,
+            repair_rounds_used=repair_rounds_used,
+            out_dir=out_dir,
+        )
+
     if not trace.all_passed:
         if getattr(trace, "app_bug_detected", False):
             bug_reason = trace.app_bug_reason or trace.failure_reason or "Server returned HTTP 5xx or uncaught pageerror."
+            sigs = list(trace.app_bug_signals or [])
+            first_sig = sigs[0] if sigs else {}
+            is_pe = first_sig.get("kind") == "pageerror"
+            is_init = str(first_sig.get("phase") or first_sig.get("subgoal_id") or "") == "INIT"
             summary["verdict"] = "APP_BUG"
             summary["app_bug_reason"] = bug_reason
             summary["classification_reason"] = bug_reason
-            summary["app_bug_signals"] = list(trace.app_bug_signals or [])
+            summary["app_bug_signals"] = sigs
             summary["repair_rounds_used"] = 0
             summary["repair_history"] = []
+            _finalize_autopsy(
+                passed=False,
+                first_failed_agent="INIT_LISTENER" if is_init else "BROWSER_EXPLORER",
+                owner_code="tao_runner.py::_extract_step_app_bug_signals",
+                failure_code=("INIT_PAGEERROR_APP_BUG" if (is_pe and is_init) else ("LIVE_PAGEERROR_APP_BUG" if is_pe else "LIVE_HTTP_5XX_APP_BUG")),
+                subgoal_id=str(first_sig.get("subgoal_id") or "INIT"),
+                pageerror_details=first_sig if is_pe else None,
+                repair_rounds_used=0,
+            )
             (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
             return 1, summary
+        failed_pc = getattr(trace, "last_failed_pc", None)
+        failed_sg = (failed_pc or {}).get("subgoal_id") or next(
+            (k for k, v in trace.subgoal_statuses.items() if v != "passed"), None
+        )
+        sg_turns = [r.turn_index for r in trace.turn_records if r.subgoal_id == failed_sg] if failed_sg else []
+        t_range = f"T{min(sg_turns)}-T{max(sg_turns)}" if sg_turns else None
+        aria_exc = (trace.subgoal_aria_snapshots or {}).get(failed_sg or "") if failed_sg else None
+        if failed_pc:
+            pc_kind = str(failed_pc.get("kind") or "")
+            f_code = "PC_TEXT_BIND_MISMATCH" if pc_kind in ("text_visible", "entity_persisted") else "PC_ABSTRACT_SIGNAL_UNBINDABLE"
+            _finalize_autopsy(
+                passed=False,
+                first_failed_agent="POSTCONDITION_BINDER",
+                owner_code="tao_runner.py::_bind_postcondition_evidence",
+                failure_code=f_code,
+                subgoal_id=failed_sg,
+                turn_range=t_range,
+                expected_pc=failed_pc,
+                observed_aria_excerpt=aria_exc,
+                repair_rounds_used=0,
+            )
+        else:
+            _finalize_autopsy(
+                passed=False,
+                first_failed_agent="BROWSER_EXPLORER",
+                owner_code="tao_runner.py::TAORunner.run",
+                failure_code="EXPLORER_ACTION_ERROR",
+                subgoal_id=failed_sg,
+                turn_range=t_range,
+                observed_aria_excerpt=aria_exc,
+                repair_rounds_used=0,
+            )
         (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         return 2, summary
 
@@ -1077,6 +1170,14 @@ async def run_v4_pipeline(
     summary["contract_audit"] = audit
 
     if not audit["passed"] or (not ast_report["passed"] and (max_repair_rounds <= 0 or emit_style == "pom")):
+        audit_rec.emit("EMITTER_AND_REPAIR", "v4_idiomatic_emitter.py::emit_and_validate_v4_idiomatic", "fail", detail="AST or contract audit failed")
+        _finalize_autopsy(
+            passed=False,
+            first_failed_agent="EMITTER_AND_REPAIR",
+            owner_code="v4_idiomatic_emitter.py::emit_and_validate_v4_idiomatic",
+            failure_code="AST_VIOLATION" if not ast_report["passed"] else "CONTRACT_AUDIT_FAILED",
+            repair_rounds_used=0,
+        )
         (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         return 2, summary
 
@@ -1101,6 +1202,7 @@ async def run_v4_pipeline(
         initial_ast_report=ast_report,
         max_repair_rounds=max(0, int(max_repair_rounds)),
         storage_state_path=load_storage_path,
+        audit_recorder=audit_rec,
     )
     if loop_res.get("final_ast") is not None:
         summary["ast"] = loop_res["final_ast"]
@@ -1124,6 +1226,55 @@ async def run_v4_pipeline(
         trace_payload["final_verdict"] = loop_res["verdict"]
         trace_path.write_text(json.dumps(trace_payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
+    final_rc = int(loop_res["exit_code"])
+    final_verdict = str(loop_res.get("verdict") or "").upper()
+    if final_rc == 0:
+        _finalize_autopsy(passed=True, repair_rounds_used=int(loop_res.get("repair_rounds_used") or 0))
+    elif final_verdict == "APP_BUG":
+        sigs = list(loop_res.get("app_bug_signals") or [])
+        first_sig = sigs[0] if sigs else {}
+        is_pe = first_sig.get("kind") == "pageerror"
+        _finalize_autopsy(
+            passed=False,
+            first_failed_agent="EMITTER_AND_REPAIR",
+            owner_code="v4_repair_loop.py::classify_playwright_failure",
+            failure_code="LIVE_PAGEERROR_APP_BUG" if is_pe else "LIVE_HTTP_5XX_APP_BUG",
+            pageerror_details=first_sig if is_pe else None,
+            repair_rounds_used=int(loop_res.get("repair_rounds_used") or 0),
+        )
+    elif final_verdict == "FAILED_AST":
+        _finalize_autopsy(
+            passed=False,
+            first_failed_agent="EMITTER_AND_REPAIR",
+            owner_code="v4_repair_loop.py::run_v4_verify_and_repair_loop",
+            failure_code="AST_VIOLATION",
+            repair_rounds_used=int(loop_res.get("repair_rounds_used") or 0),
+        )
+    elif final_verdict == "SURVIVED":
+        _finalize_autopsy(
+            passed=False,
+            first_failed_agent="ABLATION_GATE",
+            owner_code="standalone_ablation_gate.py::run_standalone_ablation_gate",
+            failure_code="GATE_MUTANT_SURVIVED",
+            repair_rounds_used=int(loop_res.get("repair_rounds_used") or 0),
+        )
+    elif final_verdict == "INFRA_ERROR":
+        _finalize_autopsy(
+            passed=False,
+            first_failed_agent="ABLATION_GATE",
+            owner_code="standalone_ablation_gate.py::run_standalone_ablation_gate",
+            failure_code="GATE_BASELINE_TIMEOUT",
+            repair_rounds_used=int(loop_res.get("repair_rounds_used") or 0),
+        )
+    else:
+        _finalize_autopsy(
+            passed=False,
+            first_failed_agent="EMITTER_AND_REPAIR",
+            owner_code="v4_repair_loop.py::run_v4_verify_and_repair_loop",
+            failure_code="PLAYWRIGHT_REPLAY_FAILED",
+            repair_rounds_used=int(loop_res.get("repair_rounds_used") or 0),
+        )
+
     (run_dir / "v4_verdict.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return int(loop_res["exit_code"]), summary
+    return final_rc, summary
 

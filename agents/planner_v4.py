@@ -27,6 +27,10 @@ _SECRET_KEY_RE = re.compile(
 
 _SYNTHETIC_SNAKE_SIGNAL_RE = re.compile(r"^[a-z0-9]+_[a-z0-9_]+$")
 _SYNTHETIC_COLON_CODE_RE = re.compile(r"^[a-z0-9_-]+:\d+$", re.IGNORECASE)
+_ABSTRACT_PROSE_SIGNAL_RE = re.compile(
+    r"\b(?:visible|displayed|shown|loaded|rendered|opened|logged\s+in|appears|present|updated|filtered)\b",
+    re.IGNORECASE,
+)
 
 _PLANNER_PROMPT_TEMPLATE = """You are a senior QA test architect decomposing a user workflow ONCE upfront into a strict JSON `TestContract`.
 Return ONLY valid JSON (no markdown fences, no commentary) matching this exact schema:
@@ -66,7 +70,7 @@ STRICT RULES:
 4. NEVER put raw plaintext passwords/tokens/secrets in `inputs`. Map any valid password to "${{ENV:TEST_PASSWORD}}" and any deliberately invalid password to "${{ENV:TEST_INVALID_PASSWORD}}" (or another `${{ENV:...}}` placeholder).
 5. When the workflow creates a new uniquely named entity (project/repo/item/account) that must survive repeat runs without collision, include "{{{{unique_slug}}}}" inside that input value (e.g., "item-{{{{unique_slug}}}}").
 6. Keep each SubGoal focused so it completes in <= 5 UI actions. If the goal requires reloading to verify persistence, emit a dedicated "reload_verify" SubGoal with an "entity_persisted" Postcondition.
-7. EPISTEMIC HONESTY (ALL POSTCONDITIONS): NEVER fabricate unseen URL paths (e.g., "/dashboard", "/home", "/projects"), unseen API endpoint paths, synthetic snake_case identifiers (e.g., "login_error_visible", "email_field_filled", "dashboard_heading_visible"), colon-codes (e.g., "cart-badge:1"), or unseen exact UI text quotes in `expected_signals` unless that exact string literally appears in `raw_goal`. When `raw_goal` refers to a generic unnamed entity (e.g., "a product", "an item", "a record"), leave `expected_signals: []` rather than putting literal placeholder nouns like `"product"` or `"item"` so the runtime binds the actual observed DOM evidence live.
+7. EPISTEMIC HONESTY & CONCRETE SIGNALS (ALL POSTCONDITIONS): `expected_signals` MUST contain ONLY concrete observable UI tokens, labels, counts, or URL fragments literally named in `raw_goal` — NEVER abstract English prose descriptions (e.g., "tag articles visible", "user is logged in", "filtered list displayed", "form loaded cleanly"), NEVER unseen URL paths (e.g., "/dashboard", "/home", "/projects"), unseen API endpoint paths, synthetic snake_case identifiers (e.g., "login_error_visible", "email_field_filled"), colon-codes (e.g., "cart-badge:1"), or unseen exact UI text quotes unless that exact string literally appears in `raw_goal`. When no exact UI token is named in `raw_goal` for a sub-goal's outcome, set `expected_signals: []` so the runtime binds the actual observed DOM/URL evidence live.
 8. INITIAL URL ALREADY LOADED: The browser ALREADY navigates to `start_url` before `SG-1` begins. Do NOT emit a redundant `SG-1` solely to navigate to `start_url` unless the user explicitly asks to visit a different URL.
 9. COHESIVE SUB-GOALS: Group cohesive form interactions (fill inputs + click submit) into ONE `SubGoal` whose postcondition verifies the real observable outcome (error banner, route change, created item, status change), rather than splitting "fill fields" and "click submit" into separate sub-goals.
 10. SAME-URL DRAWERS & MODALS: NEVER emit `kind="url_matches"` with guessed keywords (e.g., "cart", "checkout", "profile", "settings") when `raw_goal` only asks to "open X" without naming an explicit URL path (`/` or `http`). Opening a cart, menu, filter panel, or settings view on a modern SPA often renders a same-URL drawer/modal/popover — prefer `kind="element_state"` or `kind="text_visible"` verifying the revealed view/controls.
@@ -194,6 +198,14 @@ def _sanitize_planned_payload(
                         continue
                     if (_SYNTHETIC_SNAKE_SIGNAL_RE.match(s) or _SYNTHETIC_COLON_CODE_RE.match(s)) and (
                         s.lower() not in raw_goal_lower
+                    ):
+                        continue
+                    # Drop abstract multi-word English prose descriptions (e.g. "X articles visible", "user is logged in")
+                    # unless that exact phrase literally appears in raw_goal.
+                    if (
+                        len(s.split()) >= 3
+                        and _ABSTRACT_PROSE_SIGNAL_RE.search(s)
+                        and s.lower() not in raw_goal_lower
                     ):
                         continue
                     kept_signals.append(s)

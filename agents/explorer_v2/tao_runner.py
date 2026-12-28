@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from agents.explorer_v2.xray_observer import (
     DialogEvent,
     NetworkResponseEvent,
+    PageErrorEvent,
     PageTelemetryTracker,
     StepTelemetry,
     XRayDiff,
@@ -28,6 +29,7 @@ from agents.explorer_v2.xray_observer import (
     diagnose_click_interception,
     diagnose_zero_delta_click,
     format_for_llm,
+    is_same_registrable_origin,
     resolve_xray_locator,
 )
 from schemas.execution_plan import Postcondition, SubGoal, TestContract
@@ -96,35 +98,77 @@ def _extract_step_app_bug_signals(
     *,
     subgoal_id: str,
     page_url: str = "",
-) -> list[dict[str, Any]]:
-    """Extract live HTTP >= 500 responses and uncaught `pageerror` events from a StepTelemetry drain."""
+    phase: str = "ACTION",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract live HTTP >= 500 and origin-aware `pageerror` events.
+
+    Returns `(app_bug_signals, ignored_third_party_pageerrors)`:
+      - First-party HTTP >= 500 responses ALWAYS trigger `APP_BUG` at any phase.
+      - First-party uncaught `pageerror`s OR post-action `pageerror`s (`phase != "INIT"`) trigger `APP_BUG`.
+      - Third-party or unknown-origin `pageerror`s at `INIT` (before any user action) are logged to
+        `ignored_third_party_pageerrors` and do NOT abort exploration.
+    """
     if tel is None:
-        return []
+        return [], []
     signals: list[dict[str, Any]] = []
+    ignored: list[dict[str, Any]] = []
     for resp in tel.responses:
         if int(resp.status) >= 500:
-            signals.append(
-                {
-                    "kind": "http_5xx",
-                    "status": int(resp.status),
-                    "method": str(resp.method).upper(),
-                    "path": str(resp.path),
-                    "url": str(resp.url or resp.path),
-                    "subgoal_id": subgoal_id,
-                }
-            )
-    for perr in tel.page_errors:
-        msg = str(perr or "").strip()
-        if msg:
-            signals.append(
-                {
-                    "kind": "pageerror",
-                    "message": msg[:300],
-                    "url": page_url,
-                    "subgoal_id": subgoal_id,
-                }
-            )
-    return signals
+            resp_url = str(resp.url or resp.path)
+            is_fp = is_same_registrable_origin(resp_url, page_url) if (resp.url and page_url) else True
+            if is_fp or phase != "INIT":
+                signals.append(
+                    {
+                        "kind": "http_5xx",
+                        "status": int(resp.status),
+                        "method": str(resp.method).upper(),
+                        "path": str(resp.path),
+                        "url": resp_url,
+                        "is_first_party": is_fp,
+                        "phase": phase,
+                        "subgoal_id": subgoal_id,
+                    }
+                )
+    pe_events = list(getattr(tel, "page_error_events", None) or [])
+    if pe_events:
+        for pev in pe_events:
+            msg = str(pev.message or "").strip()
+            if not msg:
+                continue
+            entry = {
+                "kind": "pageerror",
+                "message": msg[:300],
+                "stack": str(pev.stack or "")[:1200],
+                "script_url": str(pev.script_url or ""),
+                "is_first_party": bool(pev.is_first_party),
+                "phase": phase,
+                "url": page_url,
+                "subgoal_id": subgoal_id,
+            }
+            if phase == "INIT" and not pev.is_first_party:
+                ignored.append(entry)
+            else:
+                signals.append(entry)
+    else:
+        for perr in tel.page_errors:
+            msg = str(perr or "").strip()
+            if not msg:
+                continue
+            entry = {
+                "kind": "pageerror",
+                "message": msg[:300],
+                "stack": "",
+                "script_url": "",
+                "is_first_party": False,
+                "phase": phase,
+                "url": page_url,
+                "subgoal_id": subgoal_id,
+            }
+            if phase == "INIT":
+                ignored.append(entry)
+            else:
+                signals.append(entry)
+    return signals, ignored
 
 
 def _format_app_bug_reason(signals: list[dict[str, Any]]) -> str:
@@ -360,6 +404,8 @@ class TAOExecutionTrace(BaseModel):
     app_bug_detected: bool = False
     app_bug_reason: str | None = None
     app_bug_signals: list[dict[str, Any]] = Field(default_factory=list)
+    ignored_third_party_pageerrors: list[dict[str, Any]] = Field(default_factory=list)
+    last_failed_pc: dict[str, Any] | None = None
 
 
 class LLMTAODecider:
@@ -513,6 +559,98 @@ def _is_concrete_value_signal(sig: str) -> bool:
     if len(s) <= 4:
         return True
     return False
+
+
+def _strip_aria_line_text(raw_line: str) -> str:
+    """Extract human-visible text content from one Playwright `aria_snapshot()` YAML line."""
+    s = raw_line.strip()
+    if s.startswith("- "):
+        s = s[2:].strip()
+    if s.startswith("/url:"):
+        return ""
+    if s.startswith("text:"):
+        return s[5:].strip().strip('"').strip("'")
+    m_role_txt = re.match(r"^[a-z0-9_-]+(?:\s+\"([^\"]+)\")?(?:\s+\[[^\]]+\])*:\s*(.+)$", s, re.IGNORECASE)
+    if m_role_txt:
+        return " ".join(p for p in (m_role_txt.group(1), m_role_txt.group(2)) if p).strip().strip('"')
+    m_quoted = re.match(r"^[a-z0-9_-]+\s+\"([^\"]+)\"", s, re.IGNORECASE)
+    if m_quoted:
+        return m_quoted.group(1).strip()
+    return ""
+
+
+def _aria_container_has_joined_text(aria_snapshot: str, target_text: str) -> bool:
+    """Return True if `target_text` appears within a single parent/container subtree of `aria_snapshot`.
+
+    Handles inline-split HTML (e.g. `<span><strong>1</strong> item left</span>`) without collapsing
+    unrelated sections of the page.
+    """
+    needle = re.sub(r"\s+", " ", (target_text or "").strip().lower())
+    if not needle or not aria_snapshot:
+        return False
+    lines = aria_snapshot.splitlines()
+    # Check each parent line + its direct/nested children up to 6 adjacent lines in the same container indent
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            continue
+        base_indent = len(line) - len(line.lstrip(" "))
+        parts: list[str] = []
+        head_txt = _strip_aria_line_text(line)
+        if head_txt:
+            parts.append(head_txt)
+        for nxt in lines[idx + 1 : idx + 8]:
+            if not nxt.strip():
+                continue
+            nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+            if nxt_indent < base_indent:
+                break
+            if nxt_indent == base_indent and not head_txt:
+                break
+            nt = _strip_aria_line_text(nxt)
+            if nt:
+                parts.append(nt)
+            joined = re.sub(r"\s+", " ", " ".join(parts)).strip().lower()
+            if needle in joined:
+                return True
+        if parts:
+            joined = re.sub(r"\s+", " ", " ".join(parts)).strip().lower()
+            if needle in joined:
+                return True
+    return False
+
+
+async def _try_resolve_live_text_signal(page: Any, signal_text: str) -> tuple[str, str] | None:
+    """Verify a concrete text signal directly in the live DOM via `get_by_text` with strict count()==1."""
+    clean = (signal_text or "").strip()
+    if not clean:
+        return None
+    for exact_flag, prefix in ((True, "text"), (False, "text_substr")):
+        try:
+            loc = page.get_by_text(clean, exact=exact_flag)
+            cnt = await loc.count()
+            if cnt == 1 and await loc.first.is_visible():
+                return f'{prefix}="{clean}"', clean
+        except Exception:
+            continue
+    return None
+
+
+def _expand_signal_value(
+    sig: str,
+    runtime_vars: dict[str, dict[str, Any]],
+    env_values: dict[str, str] | None = None,
+) -> str:
+    expanded = (sig or "").strip()
+    m_env = _ENV_TOKEN_RE.match(expanded)
+    if m_env:
+        var_name = m_env.group(1)
+        env_val = (env_values or {}).get(var_name)
+        if env_val is None:
+            env_val = os.environ.get(var_name, "")
+        expanded = env_val
+    if _UNIQUE_SLUG_TOKEN in expanded and "unique_slug" in runtime_vars:
+        expanded = expanded.replace(_UNIQUE_SLUG_TOKEN, str(runtime_vars["unique_slug"]["run_slug"]))
+    return expanded.strip()
 
 
 def _match_signal_score(
@@ -837,15 +975,111 @@ async def _bind_postcondition_evidence(
             best_el = el
             best_is_value_match = matched_via_value
 
+    if best_el is None and pc.kind in ("text_visible", "entity_persisted", "error_displayed") and pc.expected_signals:
+        # Fix 1b: Inline-split HTML text matching (e.g. `<strong>1</strong> item left`) via normalized
+        # ARIA container subtree text + live `page.get_by_text(...)` verification with count()==1.
+        for raw_sig in pc.expected_signals:
+            exp_sig = _expand_signal_value(str(raw_sig), runtime_vars, env_values=env_values)
+            if not exp_sig:
+                continue
+            if _aria_container_has_joined_text(snapshot.aria_snapshot or "", exp_sig):
+                resolved_txt = await _try_resolve_live_text_signal(page, exp_sig)
+                if resolved_txt is not None:
+                    loc_spec, matched_txt = resolved_txt
+                    return {
+                        "kind": pc.kind,
+                        "node_id": None,
+                        "locator_spec": loc_spec,
+                        "role": "text",
+                        "name": matched_txt,
+                        "zone": "main",
+                        "name_source": "text",
+                        "observed_text": matched_txt,
+                        "states": {},
+                        "url": snapshot.url,
+                        "uses_runtime_var": False,
+                        "runtime_var_name": None,
+                    }
+
+    if best_el is None and pc.kind == "element_state" and steps_recorded >= 1:
+        # Fix 2b: When an action already produced verifiable live state progression (URL changed OR 2xx API
+        # response + DOM additions) and expected_signals was abstract prose, bind newly observed live DOM/URL evidence.
+        cur_p = urlsplit(snapshot.url)
+        st_p = urlsplit(subgoal_start_url) if subgoal_start_url else cur_p
+        url_progressed = bool(subgoal_start_url) and (cur_p.path, cur_p.query, cur_p.fragment) != (
+            st_p.path,
+            st_p.query,
+            st_p.fragment,
+        )
+        api_ok = any(r.ok for r in subgoal_responses)
+        if url_progressed or (api_ok and len(added_keys) > 0):
+            prog_candidates = [
+                el
+                for el in (cited_elements + diff_added_elements)
+                if (el.name or "").strip() and el.node_id not in claimed
+            ]
+            prog_candidates.sort(
+                key=lambda e: (
+                    0 if e.role in ("heading", "alert", "status", "dialog", "alertdialog") else (1 if e.role in ("text", "link", "listitem") else 2),
+                    0 if e.node_id in cited_ids else 1,
+                )
+            )
+            for chosen in prog_candidates:
+                try:
+                    _, loc_spec = await resolve_xray_locator(page, chosen)
+                    return {
+                        "kind": pc.kind,
+                        "node_id": chosen.node_id,
+                        "locator_spec": loc_spec,
+                        "role": chosen.role,
+                        "name": chosen.name,
+                        "zone": chosen.zone,
+                        "name_source": chosen.name_source,
+                        "observed_text": chosen.name,
+                        "states": dict(chosen.states),
+                        "url": snapshot.url,
+                        "uses_runtime_var": False,
+                        "runtime_var_name": None,
+                    }
+                except Exception:
+                    continue
+            if url_progressed:
+                return {
+                    "kind": "url_matches",
+                    "url": snapshot.url,
+                    "url_path": urlsplit(snapshot.url).path or "/",
+                    "expected_signals": [],
+                }
+
     if best_el is None:
         return None
 
+    loc_spec: str | None = None
+    override_obs_text: str | None = None
     try:
         _, loc_spec = await resolve_xray_locator(page, best_el)
     except Exception:
-        return None
+        # Fix 1a: When a joined ARIA `[text]` node (e.g. sibling spans merged into one ARIA text node)
+        # cannot be located as a single combined string, verify the matched concrete signal directly via get_by_text.
+        if pc.kind in ("text_visible", "entity_persisted", "error_displayed") and pc.expected_signals:
+            for raw_sig in pc.expected_signals:
+                exp_sig = _expand_signal_value(str(raw_sig), runtime_vars, env_values=env_values)
+                if exp_sig and (
+                    _signal_matches_text(best_el.name or "", exp_sig)
+                    or _aria_container_has_joined_text(snapshot.aria_snapshot or "", exp_sig)
+                ):
+                    resolved_txt = await _try_resolve_live_text_signal(page, exp_sig)
+                    if resolved_txt is not None:
+                        loc_spec, override_obs_text = resolved_txt
+                        break
+        if loc_spec is None:
+            return None
 
-    obs_str = str(best_el.states.get("current_value") or "").strip() if best_is_value_match else best_el.name
+    obs_str = (
+        override_obs_text
+        if override_obs_text is not None
+        else (str(best_el.states.get("current_value") or "").strip() if best_is_value_match else best_el.name)
+    )
     matched_rv_name: str | None = None
     if "unique_slug" in runtime_vars:
         obs_slug_val = str(runtime_vars["unique_slug"].get("observed_value") or "")
@@ -1036,6 +1270,7 @@ class TAORunner:
         quiet_ms: int = 200,
         settle_timeout_ms: int = 4000,
         max_elements_for_llm: int = 80,
+        audit_recorder: Any | None = None,
     ) -> None:
         self._decider: TAODecider = decider or LLMTAODecider()
         self._vision_decider = vision_decider
@@ -1044,17 +1279,45 @@ class TAORunner:
         self._quiet_ms = quiet_ms
         self._settle_timeout_ms = settle_timeout_ms
         self._max_elements_for_llm = max_elements_for_llm
+        self._audit = audit_recorder
         self.last_turn_records: list[TAOTurnRecord] = []
         self.last_subgoal_outcomes: list[dict[str, Any]] = []
         self.last_subgoal_aria_snapshots: dict[str, str] = {}
         self.last_vision_fallbacks_used: int = 0
         self.last_app_bug_signals: list[dict[str, Any]] = []
+        self.last_ignored_third_party_pageerrors: list[dict[str, Any]] = []
+        self.last_failed_pc: dict[str, Any] | None = None
+
+    def _emit_audit(
+        self,
+        stage: str,
+        owner_code: str,
+        status: str,
+        *,
+        subgoal_id: str | None = None,
+        turn: int | None = None,
+        duration_ms: int | None = None,
+        detail: str = "",
+    ) -> None:
+        if self._audit is not None:
+            try:
+                self._audit.emit(
+                    stage,
+                    owner_code,
+                    status,
+                    subgoal_id=subgoal_id,
+                    turn=turn,
+                    duration_ms=duration_ms,
+                    detail=detail,
+                )
+            except Exception:
+                pass
 
     async def run(self, page: Any, contract: TestContract) -> TAOExecutionTrace:
         """Run all SubGoals in order, binding live postcondition evidence and failing closed on stall/error."""
         working = TestContract.from_dict(contract.to_yaml_dict(), validate=True)
         expects_error_state = _contract_expects_error_state(working)
-        tracker = PageTelemetryTracker(page)
+        tracker = PageTelemetryTracker(page, target_url=working.start_url)
         run_slug = f"{int(time.time() * 1000):x}"[-6:] + uuid.uuid4().hex[:4]
         runtime_vars: dict[str, dict[str, Any]] = {}
         executed_steps: list[ExecutedTAOStep] = []
@@ -1065,6 +1328,8 @@ class TAORunner:
         subgoal_outcomes: list[dict[str, Any]] = []
         subgoal_aria_snapshots: dict[str, str] = {}
         app_bug_signals: list[dict[str, Any]] = []
+        ignored_third_party_pageerrors: list[dict[str, Any]] = []
+        last_failed_pc: dict[str, Any] | None = None
         prior_entity_names: list[str] = []
         total_vision_fallbacks = 0
         self.last_turn_records = turn_records
@@ -1072,6 +1337,8 @@ class TAORunner:
         self.last_subgoal_aria_snapshots = subgoal_aria_snapshots
         self.last_vision_fallbacks_used = 0
         self.last_app_bug_signals = app_bug_signals
+        self.last_ignored_third_party_pageerrors = ignored_third_party_pageerrors
+        self.last_failed_pc = None
         secret_literals = _collect_secret_literals(self._env_values)
         loop_breaker_triggered = False
         global_step_idx = 0
@@ -1135,13 +1402,35 @@ class TAORunner:
             )
 
         try:
+            init_t0 = time.monotonic()
+            self._emit_audit("INIT_LISTENER", "tao_runner.py::TAORunner.run", "start", subgoal_id="INIT", detail=f"goto {working.start_url}")
             await page.goto(working.start_url, wait_until="domcontentloaded")
             await tracker.wait_for_settle(page, quiet_ms=self._quiet_ms, timeout_ms=self._settle_timeout_ms)
             init_tel = tracker.drain_step_telemetry()
-            init_bug_sigs = _extract_step_app_bug_signals(init_tel, subgoal_id="INIT", page_url=page.url)
+            init_bug_sigs, init_ignored_pe = _extract_step_app_bug_signals(
+                init_tel, subgoal_id="INIT", page_url=page.url, phase="INIT"
+            )
+            if init_ignored_pe:
+                ignored_third_party_pageerrors.extend(init_ignored_pe)
+                self._emit_audit(
+                    "INIT_LISTENER",
+                    "tao_runner.py::_extract_step_app_bug_signals",
+                    "pass",
+                    subgoal_id="INIT",
+                    duration_ms=int((time.monotonic() - init_t0) * 1000),
+                    detail=f"Ignored {len(init_ignored_pe)} third-party/unknown-origin INIT pageerror(s): {init_ignored_pe[0].get('message', '')[:120]}",
+                )
             if init_bug_sigs and not expects_error_state:
                 app_bug_signals.extend(init_bug_sigs)
                 bug_reason = _format_app_bug_reason(init_bug_sigs)
+                self._emit_audit(
+                    "INIT_LISTENER",
+                    "tao_runner.py::_extract_step_app_bug_signals",
+                    "fail",
+                    subgoal_id="INIT",
+                    duration_ms=int((time.monotonic() - init_t0) * 1000),
+                    detail=bug_reason,
+                )
                 return TAOExecutionTrace(
                     contract=working,
                     steps=executed_steps,
@@ -1158,6 +1447,17 @@ class TAORunner:
                     app_bug_detected=True,
                     app_bug_reason=bug_reason,
                     app_bug_signals=app_bug_signals,
+                    ignored_third_party_pageerrors=ignored_third_party_pageerrors,
+                    last_failed_pc=last_failed_pc,
+                )
+            if not init_ignored_pe:
+                self._emit_audit(
+                    "INIT_LISTENER",
+                    "tao_runner.py::TAORunner.run",
+                    "pass",
+                    subgoal_id="INIT",
+                    duration_ms=int((time.monotonic() - init_t0) * 1000),
+                    detail=f"Loaded {page.url}",
                 )
 
             for sg in working.subgoals:
@@ -1463,11 +1763,27 @@ class TAORunner:
                                     claimed_node_ids.add(str(ev["node_id"]))
                             elif pc.required:
                                 missing_required.append(pc.id)
+                                last_failed_pc = {
+                                    "subgoal_id": sg.id,
+                                    "id": pc.id,
+                                    "kind": pc.kind,
+                                    "description": pc.description,
+                                    "expected_signals": list(pc.expected_signals or []),
+                                }
+                                self.last_failed_pc = last_failed_pc
                                 missing_details.append(
                                     f"{pc.id} ({pc.kind}: {pc.description}; signals={pc.expected_signals})"
                                 )
 
                         if not missing_required:
+                            self._emit_audit(
+                                "POSTCONDITION_BINDER",
+                                "tao_runner.py::_bind_postcondition_evidence",
+                                "pass",
+                                subgoal_id=sg.id,
+                                turn=turn_guard,
+                                detail=f"Bound all {len(sg.postconditions)} postcondition(s)",
+                            )
                             _append_turn(
                                 sg_obj=sg,
                                 t_idx=turn_guard,
@@ -1527,6 +1843,14 @@ class TAORunner:
                             url_after=before.url,
                             vision_used=turn_vision_used,
                             vis_trigger=turn_vision_trigger,
+                        )
+                        self._emit_audit(
+                            "POSTCONDITION_BINDER",
+                            "tao_runner.py::_bind_postcondition_evidence",
+                            "fail",
+                            subgoal_id=sg.id,
+                            turn=turn_guard,
+                            detail=msg[:300],
                         )
                         recoverable_errors.append(msg)
                         recoverable_feedback = msg
@@ -2144,7 +2468,19 @@ class TAORunner:
                     )
 
                     # Fail closed immediately on HTTP >= 500 or uncaught pageerror for happy-path goals
-                    step_bug_sigs = _extract_step_app_bug_signals(step_tel, subgoal_id=sg.id, page_url=after.url)
+                    step_bug_sigs, step_ignored_pe = _extract_step_app_bug_signals(
+                        step_tel, subgoal_id=sg.id, page_url=after.url, phase=sg.id
+                    )
+                    if step_ignored_pe:
+                        ignored_third_party_pageerrors.extend(step_ignored_pe)
+                    self._emit_audit(
+                        "BROWSER_EXPLORER",
+                        "tao_runner.py::TAORunner.run",
+                        "fail" if (step_bug_sigs and not expects_error_state) else ("retry" if turn_outcome != "ok" else "pass"),
+                        subgoal_id=sg.id,
+                        turn=turn_guard,
+                        detail=f"act={decision.action} loc={loc_spec or ''} vis={turn_vision_used}({turn_vision_trigger}) out={turn_outcome}",
+                    )
                     if step_bug_sigs and not expects_error_state:
                         app_bug_signals.extend(step_bug_sigs)
                         bug_reason = _format_app_bug_reason(step_bug_sigs)
@@ -2174,6 +2510,8 @@ class TAORunner:
                             app_bug_detected=True,
                             app_bug_reason=bug_reason,
                             app_bug_signals=app_bug_signals,
+                            ignored_third_party_pageerrors=ignored_third_party_pageerrors,
+                            last_failed_pc=last_failed_pc,
                         )
 
                 if sg.status != "passed":
@@ -2201,6 +2539,8 @@ class TAORunner:
                         subgoal_outcomes=subgoal_outcomes,
                         subgoal_aria_snapshots=subgoal_aria_snapshots,
                         vision_fallbacks_used=total_vision_fallbacks,
+                        ignored_third_party_pageerrors=ignored_third_party_pageerrors,
+                        last_failed_pc=last_failed_pc,
                     )
 
             return TAOExecutionTrace(
@@ -2216,6 +2556,8 @@ class TAORunner:
                 subgoal_outcomes=subgoal_outcomes,
                 subgoal_aria_snapshots=subgoal_aria_snapshots,
                 vision_fallbacks_used=total_vision_fallbacks,
+                ignored_third_party_pageerrors=ignored_third_party_pageerrors,
+                last_failed_pc=None,
             )
         finally:
             tracker.detach()

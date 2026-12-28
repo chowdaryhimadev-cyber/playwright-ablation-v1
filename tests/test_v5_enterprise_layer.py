@@ -727,3 +727,346 @@ def test_v531_repair_guardrail_rejects_enshrining_error_banner_as_expected_asser
     assert spec_file.read_bytes() == orig_bytes
     assert "Save failed" not in spec_file.read_text(encoding="utf-8")
 
+
+def test_v532_text_node_substring_and_inline_split_binding() -> None:
+    """Verify [text] joined sibling spans and inline-split HTML containers both bind cleanly."""
+    from playwright.async_api import async_playwright
+    from agents.explorer_v2.tao_runner import _aria_container_has_joined_text, _bind_postcondition_evidence
+    from agents.explorer_v2.xray_observer import capture_xray_snapshot
+
+    async def _run() -> None:
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            try:
+                await page.set_content(
+                    """<!doctype html><html><body>
+                      <header>
+                        <div>Brand</div>
+                        <span>Catalog</span>
+                        <span>Sort A-Z</span>
+                        <select aria-label="Sort"><option>Sort A-Z</option></select>
+                      </header>
+                      <footer><span class="count"><strong>1</strong> task remaining</span></footer>
+                    </body></html>"""
+                )
+                snap = await capture_xray_snapshot(page)
+                # 1. Joined ARIA `[text]` node ("Catalog Sort A-Z") satisfies `text_visible: ["Catalog"]`
+                pc_joined = Postcondition(
+                    id="PC-1",
+                    kind="text_visible",
+                    description="Catalog heading is visible",
+                    expected_signals=["Catalog"],
+                )
+                ev1 = await _bind_postcondition_evidence(page, pc_joined, snap, [], [], {})
+                assert ev1 is not None, f"Failed to bind joined text node; elements={snap.elements}"
+                assert "Catalog" in ev1["observed_text"]
+                assert ev1["locator_spec"].startswith(("text=", "text_substr="))
+
+                # 2. Inline-split HTML (`<strong>1</strong> task remaining`) satisfies `text_visible: ["1 task remaining"]`
+                assert _aria_container_has_joined_text(snap.aria_snapshot, "1 task remaining")
+                pc_split = Postcondition(
+                    id="PC-2",
+                    kind="text_visible",
+                    description="Remaining count shows 1 task remaining",
+                    expected_signals=["1 task remaining"],
+                )
+                ev2 = await _bind_postcondition_evidence(page, pc_split, snap, [], [], {})
+                assert ev2 is not None, f"Failed to bind split inline text; aria=\n{snap.aria_snapshot}"
+                assert ev2["observed_text"] == "1 task remaining"
+                assert ev2["locator_spec"] in ('text="1 task remaining"', 'text_substr="1 task remaining"')
+            finally:
+                await browser.close()
+
+    asyncio.run(_run())
+
+
+def test_v532_element_state_binding_with_delta_vs_fail_closed_no_delta() -> None:
+    """Verify element_state binds after real DOM/URL delta, fails closed with no delta, and planner strips abstract prose."""
+    from playwright.async_api import async_playwright
+    from agents.explorer_v2.tao_runner import _bind_postcondition_evidence
+    from agents.explorer_v2.xray_observer import NetworkResponseEvent, capture_xray_snapshot
+    from agents.planner_v4 import _sanitize_planned_payload
+
+    # Planner sanitizer drops abstract multi-word prose signals not in raw_goal while keeping concrete tokens
+    sanitized = _sanitize_planned_payload(
+        {
+            "subgoals": [
+                {
+                    "id": "SG-1",
+                    "order": 1,
+                    "kind": "act",
+                    "intent": "Filter feed",
+                    "postconditions": [
+                        {
+                            "id": "PC-1",
+                            "kind": "element_state",
+                            "description": "Filtered articles are displayed",
+                            "expected_signals": ["filtered tag articles visible", "Summary"],
+                            "required": True,
+                            "immutable": True,
+                        }
+                    ],
+                }
+            ]
+        },
+        raw_goal="Click the tag filter and confirm Summary appears.",
+        start_url="http://127.0.0.1:9999/",
+        auth_profile=None,
+        reset_state_cmd=None,
+    )
+    assert sanitized["subgoals"][0]["postconditions"][0]["expected_signals"] == ["Summary"]
+
+    async def _run() -> None:
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True)
+            page = await browser.new_page()
+            try:
+                await page.set_content(
+                    """<!doctype html><html><body>
+                      <h1>Guide Overview</h1>
+                      <p>New content rendered</p>
+                    </body></html>"""
+                )
+                snap = await capture_xray_snapshot(page)
+                pc = Postcondition(
+                    id="PC-1",
+                    kind="element_state",
+                    description="Filtered feed articles are displayed",
+                    expected_signals=["filtered feed articles visible"],
+                )
+                # Fail closed when NO action ran and NO DOM/URL delta occurred
+                ev_no_delta = await _bind_postcondition_evidence(
+                    page, pc, snap, [], [], {}, steps_recorded=0, subgoal_start_url=snap.url
+                )
+                assert ev_no_delta is None
+
+                # Succeeds when an action ran + 2xx API + DOM additions occurred
+                added_keys = {el.stable_key for el in snap.elements}
+                ev_with_delta = await _bind_postcondition_evidence(
+                    page,
+                    pc,
+                    snap,
+                    [],
+                    [NetworkResponseEvent(method="GET", path="/api/feed", status=200, ok=True, duration_ms=10)],
+                    {},
+                    steps_recorded=1,
+                    subgoal_start_url="http://127.0.0.1:9999/home",
+                    subgoal_added_keys=added_keys,
+                )
+                assert ev_with_delta is not None
+                assert ev_with_delta["role"] == "heading"
+            finally:
+                await browser.close()
+
+    asyncio.run(_run())
+
+
+def test_v532_origin_aware_pageerror_filtering() -> None:
+    """Verify INIT third-party/unknown-origin pageerrors are ignored while first-party and post-action pageerrors raise APP_BUG."""
+    from agents.explorer_v2.tao_runner import _extract_step_app_bug_signals
+    from agents.explorer_v2.xray_observer import PageErrorEvent, StepTelemetry
+
+    # 1. Third-party INIT pageerror -> logged & ignored (NOT APP_BUG)
+    tel_3p = StepTelemetry(
+        page_error_events=[
+            PageErrorEvent(
+                message="No ad placements found.",
+                stack="Error: No ad placements found.\n    at https://cdn.ads-network.invalid/slot.js:12:4",
+                script_url="https://cdn.ads-network.invalid/slot.js",
+                is_first_party=False,
+            )
+        ]
+    )
+    bugs_3p, ignored_3p = _extract_step_app_bug_signals(
+        tel_3p, subgoal_id="INIT", page_url="https://app.example.org/", phase="INIT"
+    )
+    assert bugs_3p == []
+    assert len(ignored_3p) == 1
+    assert ignored_3p[0]["script_url"] == "https://cdn.ads-network.invalid/slot.js"
+
+    # 2. First-party INIT pageerror -> immediate APP_BUG
+    tel_1p = StepTelemetry(
+        page_error_events=[
+            PageErrorEvent(
+                message="TypeError: Cannot read properties of undefined",
+                stack="TypeError\n    at https://app.example.org/assets/main.js:44:9",
+                script_url="https://app.example.org/assets/main.js",
+                is_first_party=True,
+            )
+        ]
+    )
+    bugs_1p, ignored_1p = _extract_step_app_bug_signals(
+        tel_1p, subgoal_id="INIT", page_url="https://app.example.org/", phase="INIT"
+    )
+    assert len(bugs_1p) == 1
+    assert ignored_1p == []
+
+    # 3. Post-action pageerror (even unknown origin) -> immediate APP_BUG
+    bugs_post, _ = _extract_step_app_bug_signals(
+        tel_3p, subgoal_id="SG-1", page_url="https://app.example.org/", phase="SG-1"
+    )
+    assert len(bugs_post) == 1
+
+
+def test_v532_agent_audit_jsonl_and_failure_autopsy_json(tmp_path: Path) -> None:
+    """Verify agent_audit.jsonl and failure_autopsy.json accurately pin POSTCONDITION_BINDER failure."""
+
+    class _SimpleApp:
+        def __init__(self) -> None:
+            self._server: ThreadingHTTPServer | None = None
+
+        def start(self) -> str:
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    body = b"<!doctype html><html><body><h1>Dashboard</h1></body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            self._server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+            h, p = self._server.server_address
+            threading.Thread(target=self._server.serve_forever, daemon=True).start()
+            return f"http://{h}:{p}"
+
+        def stop(self) -> None:
+            if self._server:
+                self._server.shutdown()
+                self._server.server_close()
+
+    srv = _SimpleApp()
+    base_url = srv.start()
+    try:
+        contract = TestContract(
+            contract_id="CT-AUTOPSY",
+            title="Missing expected text",
+            raw_goal="Confirm NonexistentToken999 is visible on dashboard.",
+            start_url=f"{base_url}/",
+            subgoals=[
+                SubGoal(
+                    id="SG-1",
+                    order=1,
+                    kind="assert",
+                    intent="Verify NonexistentToken999",
+                    max_actions=2,
+                    postconditions=[
+                        Postcondition(
+                            id="PC-1",
+                            kind="text_visible",
+                            description="NonexistentToken999 is visible",
+                            expected_signals=["NonexistentToken999"],
+                        )
+                    ],
+                )
+            ],
+        )
+        cfile = tmp_path / "autopsy.yaml"
+        cfile.write_text(contract.to_yaml_str(), encoding="utf-8")
+        out_root = tmp_path / "run_autopsy"
+        rc, _ = asyncio.run(
+            run_v4_pipeline(
+                contract_path=cfile,
+                output_root=out_root,
+                decider=lambda _ctx: TAOAction(action="subgoal_done", reason="check"),
+                max_repair_rounds=0,
+            )
+        )
+        assert rc == 2
+        audit_file = out_root / "agent_audit.jsonl"
+        autopsy_file = out_root / "failure_autopsy.json"
+        assert audit_file.is_file()
+        assert autopsy_file.is_file()
+        events = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        stages = {e["stage"] for e in events}
+        assert {"CONTRACT_PLANNER", "INIT_LISTENER", "POSTCONDITION_BINDER"} <= stages
+        autopsy = json.loads(autopsy_file.read_text(encoding="utf-8"))
+        assert autopsy["status"] == "FAILED"
+        assert autopsy["first_failed_agent"] == "POSTCONDITION_BINDER"
+        assert autopsy["failure_code"] == "PC_TEXT_BIND_MISMATCH"
+        assert autopsy["expected_pc"]["id"] == "PC-1"
+    finally:
+        srv.stop()
+
+
+def test_v532_gate_baseline_timeout_routes_to_bounded_repair_loop(tmp_path: Path) -> None:
+    """Verify Fix 4A: Ablation Gate BASELINE_FAILED TimeoutError routes into bounded repair instead of 0-repair INFRA_ERROR."""
+    from utils.v4_repair_loop import run_v4_verify_and_repair_loop
+
+    orig_spec = (
+        "import { test, expect } from '@playwright/test';\n"
+        "test('open modal', async ({ page }) => {\n"
+        "  await page.goto('/');\n"
+        "  await page.getByRole('button', { name: 'Search', exact: true }).click();\n"
+        "  await page.getByRole('searchbox', { name: 'Search', exact: true }).fill('query');\n"
+        "  await expect(page.getByRole('searchbox', { name: 'Search', exact: true })).toBeVisible();\n"
+        "});\n"
+    )
+    repaired_spec = (
+        "import { test, expect } from '@playwright/test';\n"
+        "test('open modal', async ({ page }) => {\n"
+        "  await page.goto('/');\n"
+        "  await expect(page.getByRole('button', { name: 'Search', exact: true })).toBeEnabled();\n"
+        "  await page.getByRole('button', { name: 'Search', exact: true }).click();\n"
+        "  await expect(page.getByRole('searchbox', { name: 'Search', exact: true })).toBeVisible();\n"
+        "  await page.getByRole('searchbox', { name: 'Search', exact: true }).fill('query');\n"
+        "  await expect(page.getByRole('searchbox', { name: 'Search', exact: true })).toBeVisible();\n"
+        "});\n"
+    )
+    spec_file = tmp_path / "modal.spec.ts"
+    spec_file.write_text(orig_spec, encoding="utf-8")
+
+    ab_calls = 0
+
+    def _mock_ablation(_p: Path) -> dict[str, Any]:
+        nonlocal ab_calls
+        ab_calls += 1
+        if ab_calls == 1:
+            return {
+                "verdict": "INFRA_ERROR",
+                "error_type": "INFRA_ERROR",
+                "post_hardening_score": 0.0,
+                "killed_count": 0,
+                "mutants_run": 0,
+                "raw_gate_report": {
+                    "files": [
+                        {
+                            "ablation": {
+                                "verdict": "BASELINE_FAILED",
+                                "tests": [
+                                    {
+                                        "error": "TimeoutError: locator.fill: Timeout 25000ms exceeded.\nwaiting for getByRole('searchbox')"
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            }
+        return {"verdict": "KILLED", "killed_count": 2, "mutants_run": 2, "post_hardening_score": 1.0}
+
+    res = run_v4_verify_and_repair_loop(
+        spec_file,
+        out_dir=tmp_path,
+        origin_url="http://127.0.0.1:9999",
+        use_auth=False,
+        verify_ablation=True,
+        max_mutations=4,
+        reset_state_cmd=None,
+        env_values=None,
+        trace_payload={"planned_contract": {"raw_goal": "Open search modal and type query."}},
+        max_repair_rounds=2,
+        repair_llm_callable=lambda _p: json.dumps({"diagnosis": "Wait for modal readiness", "updated_spec": repaired_spec}),
+        playwright_runner=lambda _p: {"passed": True, "returncode": 0, "stdout": "1 passed", "stderr": ""},
+        ablation_runner=_mock_ablation,
+    )
+    assert res["exit_code"] == 0
+    assert res["verdict"] == "PASSED"
+    assert res["repair_rounds_used"] == 1
+    assert ab_calls == 2
+
+
