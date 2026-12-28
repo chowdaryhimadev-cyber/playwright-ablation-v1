@@ -132,14 +132,8 @@ export default defineConfig({
   },
 
   projects: [
-    ...(useAuth && !resolvedStorageState ? [{
-      name: 'setup',
-      testDir: './test_utils',
-      testMatch: 'auth.setup.ts',
-    }] : []),
     {
       name: 'chromium',
-      ...(useAuth && !resolvedStorageState ? { dependencies: ['setup'] } : {}),
       use: {
         ...devices['Desktop Chrome'],
         ...(resolvedStorageState ? { storageState: resolvedStorageState } : {}),
@@ -148,7 +142,6 @@ export default defineConfig({
     ...(isCrossBrowser ? [
       {
         name: 'firefox',
-        ...(useAuth && !resolvedStorageState ? { dependencies: ['setup'] } : {}),
         use: {
           ...devices['Desktop Firefox'],
           ...(resolvedStorageState ? { storageState: resolvedStorageState } : {}),
@@ -156,7 +149,6 @@ export default defineConfig({
       },
       {
         name: 'webkit',
-        ...(useAuth && !resolvedStorageState ? { dependencies: ['setup'] } : {}),
         use: {
           ...devices['Desktop Safari'],
           ...(resolvedStorageState ? { storageState: resolvedStorageState } : {}),

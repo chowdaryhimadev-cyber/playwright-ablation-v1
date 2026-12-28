@@ -816,22 +816,16 @@ def emit_and_validate_v4_ir(
     if emit_proc.returncode != 0:
         raise RuntimeError(f"ts_emitter.js failed ({emit_proc.returncode}): {emit_proc.stdout}\n{emit_proc.stderr}")
 
-    ast_env = os.environ.copy()
-    ast_env["QA_WORKSPACE_OUTPUT"] = str(output_dir)
-    ast_proc = subprocess.run(
-        ["node", str(REPO_ROOT / "validators" / "ast_validator.js"), str(pom_path), str(spec_path)],
-        cwd=str(REPO_ROOT),
-        env=ast_env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    from validators.standalone_ablation_gate import run_standalone_ablation_gate
+
+    gate_ast = run_standalone_ablation_gate(spec_path, ast_only=True)
     ast_report: dict[str, Any] = {
-        "passed": ast_proc.returncode == 0,
-        "returncode": ast_proc.returncode,
-        "stdout": ast_proc.stdout.strip(),
-        "stderr": ast_proc.stderr.strip(),
+        "passed": bool(gate_ast.get("ast_passed")),
+        "returncode": int(gate_ast.get("returncode", 0)),
+        "gate": "playwright-ablation-gate",
+        "violations": list(gate_ast.get("ast_violations") or []),
+        "stdout": "",
+        "stderr": str(gate_ast.get("error") or ""),
     }
     return pom_path, spec_path, ast_report
 
