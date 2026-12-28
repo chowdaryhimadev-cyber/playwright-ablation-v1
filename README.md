@@ -1,109 +1,138 @@
-# End-to-End QA Automation Compiler with Action-Ablation Test Verification
+# `playwright-ablation-v1`
 
-> **Standalone CI Gate Available:** Looking for a zero-LLM, zero-Python CLI that catches fake-green Playwright tests in 30 seconds on any existing repo? See **[`playwright-ablation-gate`](https://github.com/chowdaryhimadev-cyber/playwright-ablation-gate)** — extracted directly from this compiler's verification core.
+**Trustworthy AI-Generated E2E Testing — Autonomous Generator, Self-Repair & MCP Server**
 
-Compiles live `@playwright/mcp` browser traces into `ts-morph` AST-validated Page Object Model Playwright suites and verifies assertions via IR-level Action Ablation (`KILLED` vs. `SURVIVED`) with SHA-256-bound execution evidence. Built for deterministic regression verification on accessible staging and public web apps, failing closed on incomplete exploration or vacuous assertions.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-## Multi-Agent Orchestration & Pipeline Architecture
+**Generate idiomatic Playwright tests from plain English, self-repair test defects, and prove every user action is causally verified — never merge a fake-green test.**
+
+> Part of the unified **Playwright Ablation** developer-tools suite:
+> - **Generate (this repo):** [`playwright-ablation-v1`](https://github.com/chowdaryhimadev-cyber/playwright-ablation-v1) — native ARIA explorer (with on-stall Set-of-Marks Vision fallback), contract-locked compiler, bounded self-repair loop, and MCP stdio server.
+> - **Verify (companion repo):** [`playwright-ablation-gate`](https://github.com/chowdaryhimadev-cyber/playwright-ablation-gate) — zero-LLM, zero-Python TypeScript AST + per-action mutation ablation gate & GitHub Action.
+
+---
+
+## Architecture: Generate → Verify → PR Trust Report
 
 ```mermaid
 flowchart LR
-    U["URL + Workflow / PRD"] --> O["Orchestrator v5"]
-    O --> A["Analyst (Obligations)"]
-    A --> E["FlowExplorerV2 (@playwright/mcp + DOM Probes)"]
-    E --> TS["Trace Synthesis (ControlSnapshot + AX Binding)"]
-    TS --> IR["Deterministic IR Compiler (TestPlanIR)"]
-    IR --> EM["TS Emitter (Page Object + .spec.ts)"]
-    EM --> AST["ts-morph AST Gatekeeper"]
-    AST --> JA["JudgeAgent"]
-    JA --> PW["Playwright Execution (SHA-256 Bound)"]
-    PW --> AB["IR Action Ablation (KILLED vs SURVIVED)"]
-    AB -->|SURVIVED: Assertion Gap| IR
-    AB -->|KILLED| PASS["exit 0 (Verified)"]
-    PW -->|Runtime Locator Failure| SH["ZeroTokenHealer / SelfHealingPREngine"]
-    O -.-> UI["FastAPI Dashboard UI (dashboard/server.py)"]
+  A["Plain-English Goal or Human PR"] --> B["Generate (This Repo)<br/>playwright-ablation-v1"]
+  B --> C["Playwright .spec.ts"]
+  A --> C
+  C --> D["1. ts-morph Static AST Gate<br/>13 honesty rules"]
+  D --> E["2. Baseline Green Check<br/>Rejects broken & flaky specs"]
+  E --> F["3. Per-Action Mutation Ablation<br/>AsyncLocalStorage runtime preload"]
+  F --> G["Unified GitHub PR Trust Report<br/>KILLED · SURVIVED · APP_BUG · AST_ERROR · BOT_WALL"]
 ```
 
-```text
-Live URL + Workflow Prompt
-  -> agents/explorer_v2/        (FlowExplorerV2 via @playwright/mcp)
-  -> utils/trace_synthesis.py   (Fail-closed AX state binding & trace compaction)
-  -> utils/ir_compiler.py       (Deterministic TestPlanIR compilation)
-  -> validators/ts_emitter.ts   (Typed POM + Playwright .spec.ts emission)
-  -> validators/ast_validator.js (ts-morph static gate: bans waitForTimeout/networkidle/ungrounded checks)
-  -> Playwright Execution       (SHA-256 source-bound execution evidence)
-  -> validators/action_ablation.py (Mutation gate: ablates workflow actions, requires KILLED)
-  -> utils/assertion_policy.py  (Fail-closed O1 outcome & provenance verdict gate)
-```
+---
 
-## Why It Exists
+## 3 Ways to Use the Unified Product
 
-AI-generated E2E tests frequently pass for the wrong reasons—asserting elements that were already visible before any user action ran, or emitting ungrounded locators and flaky sleeps. This pipeline enforces two hard gates before returning `exit 0`:
+### (a) Gate Only — 30 Seconds, Zero Python, Zero LLM API Keys
 
-1. **Action Ablation (`KILLED` vs. `SURVIVED`):** After a generated Playwright test passes normally, `validators/action_ablation.py` strips workflow action calls (preserving initial navigation/auth setup) and re-runs the spec. If the assertions still pass (`SURVIVED`), the test is vacuous and the pipeline fails closed (`UNVERIFIED`, `exit 2`). Only `KILLED` proves the assertions depend on the executed workflow.
-2. **Fail-Closed Grounding & Provenance:** Incomplete exploration (`gap`), unbound action targets, AST violations, or uncovered workflow outcomes (`O1`) refuse silent LLM fallback and exit non-zero.
-
-## Verified Results
-
-* **Offline Unit & Compiler Test Suite (`python -m pytest -q`):** `257` passing (`4` latest experimental telemetry/compaction unit tests pending cleanup).
-* **Live Verification (`--no-auth --verify-ablation --force-codegen`):**
-
-| Target | Workflow Type | Explorer | Playwright | Ablation | Exit Code |
-| :--- | :--- | :--- | :--- | :--- | :---: |
-| `https://demo.playwright.dev/todomvc` | Todo CRUD | `observed` (`1` action) | `PASSED` (`1/1`) | `KILLED` (`ir`, `2` ablated) | `0` |
-| `https://www.saucedemo.com` | 11-step login + cart + checkout | `observed` (`11` actions) | `PASSED` (`1/1`) | `KILLED` (`ir`, `8` ablated) | `0` |
-| `https://ui.shadcn.com/examples/tasks` | Radix + TanStack Table filter | `observed` (`1` action) | `PASSED` (`1/1`) | `KILLED` (`ir`, `1` ablated) | `0` |
-| `https://the-internet.herokuapp.com/javascript_alerts` | Native JS `confirm` dialog | `observed` (`2` actions) | `PASSED` (`1/1`) | `KILLED` (`ir`, `1` ablated) | `0` |
-| `https://practice.expandtesting.com/register` | Stateful signup (`unique_value`) | `observed` (`4` actions) | `PASSED` (`1/1`) | `KILLED` (`ir`, `4` ablated) | `0` |
-| `https://bstackdemo.com` | React e-commerce filter + cart | `observed` (`2` actions) | `UNVERIFIED` | Blocked by 404 `/failed-request` telemetry | `2` |
-| `https://react-shopping-cart-67954.firebaseapp.com` | Occluded custom checkboxes | `observed` (`3` actions) | `ERROR` | Fail-closed replay error | `2` |
-
-## Quickstart
-
-### 1. Install dependencies
+Already have Playwright tests (hand-written or generated by Cursor / Claude Code / Codex)? Run the companion verifier directly via `npx` or GitHub Actions:
 
 ```bash
-python -m venv .venv
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
-# macOS/Linux:        source .venv/bin/activate
+# Static AST honesty gate + per-action mutation ablation
+npx playwright-ablation-gate ./tests --per-action --project chromium --max-mutations 8
+```
 
+```yaml
+# .github/workflows/ablation-gate.yml
+name: Playwright Ablation Gate
+on: [pull_request]
+jobs:
+  verify-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: chowdaryhimadev-cyber/playwright-ablation-gate@v1
+        with:
+          spec-glob: "./tests"
+          project: "chromium"
+          max-mutations: "8"
+          fail-on-survived: "true"
+```
+
+### (b) Generate + Verify — Full Unified Flow (`V1` → `Gate` → PR Trust Report)
+
+```bash
+# Install dependencies
 pip install -r requirements.txt
-npm install
+npm ci
 npx playwright install chromium
-```
 
-### 2. Configure environment
-
-```bash
+# Configure your LLM key (and optional test credentials) in .env
 cp .env.example .env
-# Populate at least one LLM API key (e.g., OPENROUTER_API_KEY, ANTHROPIC_API_KEY, or GEMINI_API_KEY)
-```
 
-### 3. Run the offline test suite
-
-```bash
-python -m pytest -v
-```
-
-### 4. Run the live pipeline (CLI)
-
-```bash
+# 1. Explore live app, emit idiomatic Playwright, self-repair test defects, and ablation-verify
 python main_v5.py \
-  --url "https://demo.playwright.dev/todomvc" \
-  --workflow "Add a new todo item 'Buy milk', press Enter, and verify 'Buy milk' is displayed in the todo list." \
-  --no-auth --verify-ablation --force-codegen
+  --url https://www.saucedemo.com/ \
+  --workflow "Log in with TEST_EMAIL and TEST_PASSWORD, add Sauce Labs Backpack to cart, and verify cart badge shows 1" \
+  --verify-ablation --max-mutations 8 --max-repair-rounds 2 --no-auth
+
+# 2. Publish a Unified GitHub PR Trust Report from one or more v4_verdict.json files
+npx playwright-ablation-gate report ./output/v4_verdict.json --markdown-out ablation-pr-report.md
 ```
 
-### 5. Launch the Real-Time Dashboard UI (Optional)
+### (c) Agent / IDE Integration — MCP Stdio Server
 
-Launch the FastAPI dashboard (`dashboard/server.py` + `dashboard/index.html`) to trigger runs, stream live console/browser telemetry, and inspect generated Page Objects, AST gate checks, and Action Ablation verdicts at `http://127.0.0.1:8000`:
+Drop [`mcp_config.example.json`](./mcp_config.example.json) into Claude Code, Cursor, Codex, or Antigravity:
 
-```bash
-python -m uvicorn dashboard.server:app --host 127.0.0.1 --port 8000 --reload
+```json
+{
+  "mcpServers": {
+    "playwright-ablation": {
+      "command": "python",
+      "args": ["/abs/path/to/playwright-ablation-v1/mcp_server.py"],
+      "env": {
+        "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}",
+        "TEST_EMAIL": "${TEST_EMAIL}",
+        "TEST_PASSWORD": "${TEST_PASSWORD}",
+        "PLAYWRIGHT_HEADLESS": "1"
+      }
+    }
+  }
+}
 ```
 
-## Known Limitations & Scope
+Exposed MCP tools:
+- `verify_playwright_spec(spec_path, max_mutations=8, baseline_retries=1, project="", base_url="", storage_state_path="")` — zero-LLM verification via `playwright-ablation-gate` with exact `file:line` surviving-action attribution.
+- `generate_verified_test(url, goal, auth_profile="", max_repair_rounds=2, verify_ablation=True)` — end-to-end generation + self-repair + per-action ablation.
+- `capture_auth_profile(url, login_goal, profile_name)` — runs login once using env credentials and persists `.auth/<profile_name>.json` (gitignored; secrets never echoed into generated specs).
 
-* **Fail-Closed Scope:** Built for accessible staging and public web applications. Intentionally does **not** bypass production WAFs, CAPTCHAs, OAuth/OTP walls, or real payment iframes, and refuses to pass runs with background HTTP 404/console errors unless allowlisted.
-* **Custom Non-ARIA Widgets:** Relies on the accessibility tree and DOM probes; deeply occluded custom CSS wrappers without ARIA semantics may fail closed on replay (no visual `(x, y)` VLM click fallback yet).
-* **Standalone CI Gate (Shipped):** The static `ts-morph` AST gate and Action Ablation verifier have been extracted into [`chowdaryhimadev-cyber/playwright-ablation-gate`](https://github.com/chowdaryhimadev-cyber/playwright-ablation-gate) for zero-LLM CI verification on any existing Playwright suite.
+---
+
+## Honest Verification & Benchmarks
+
+### Automated Test Suites (Deterministic)
+- **`playwright-ablation-v1` (`python -m pytest`):** **61/61 passed** across 4 active suites (`test_v4_xray_foundation.py`, `test_v4_tao_e2e.py`, `test_v4_m3_product_grade.py`, `test_v5_enterprise_layer.py`), including real local SQLite app tests proving **`HTTP 500 → APP_BUG`** (never silently rewriting assertions to pass a broken server) and **`storageState` multi-role auth**.
+- **`playwright-ablation-gate` (`npm test`):** **17/17 passed** (AST rules, runtime `AsyncLocalStorage` preload, per-action ablation, `--project`, `--ignore-hover`, `report` subcommand, and PR Trust Report).
+
+### Live Unseen 6-Site Benchmark (`v5.4.0` + Gate `v1.3.0`, 1-Shot, Zero Retries, Zero Site Hacks)
+
+| # | Site | Explorer (TAO) | Repairs | Ablation Verdict | Score | Runtime | Honest Outcome |
+| :-: | :--- | :--- | :-: | :--- | :-: | :-: | :--- |
+| 1 | Playwright Docs | `PASS` (8 steps) | `1` | `INFRA_ERROR` (`0/0`) | `0.00` | `225.2s` | Live PW passed; Gate baseline timed out on DocSearch modal (`GATE_BASELINE_TIMEOUT`). |
+| 2 | PyPI | `STOP` (2 steps) | `0` | `BOT_WALL_BLOCKED` | `—` | `14.8s` | Fastly CAPTCHA detected and failed closed cleanly (zero bypass attempts). |
+| 3 | Wikipedia | `PASS` (3 steps) | `0` | **`KILLED` (`3/3`)** | **`1.00`** | `149.3s` | Passed end-to-end + standalone `--per-action --project chromium` (`exit 0`). |
+| 4 | RealWorld Conduit | `PASS` (2 steps) | `0` | **`KILLED` (`2/2`)** | **`1.00`** | `98.2s` | Passed sweep; standalone Gate rerun later caught `:L13` `SURVIVED` when the live global feed shifted. |
+| 5 | TodoMVC | `PASS` (6 steps) | `1` | **`KILLED` (`4/4`)** | **`1.00`** | `188.9s` | Passed end-to-end (`4/4` killed). |
+| 6 | SauceDemo | `PASS` (11 steps) | `0` | **`KILLED` (`8/8`)** | **`1.00`** | `221.5s` | Passed end-to-end (`8/8` killed, `0` repairs). |
+
+**Result:** **4/5 testable sites `PASSED` with `17/17` action mutants `KILLED` (`1.00` score)**, `1/1` bot-walled site cleanly classified as `BOT_WALL_BLOCKED` in `14.8s`, and `0` false-green merges.
+
+---
+
+## Architecture & Active Modules (Lean v5 Core)
+
+The active v5 engine is a compact, strongly-typed **23-file Python core** (+ 4 active pytest suites):
+
+- **Entrypoints:** [`main_v5.py`](./main_v5.py) (CLI), [`mcp_server.py`](./mcp_server.py) (MCP stdio server)
+- **Planning & Contract Schema:** [`schemas/execution_plan.py`](./schemas/execution_plan.py) (`TestContract`, `SubGoal`, `Postcondition`), [`agents/planner_v4.py`](./agents/planner_v4.py)
+- **Live Browser Perception & Execution:** [`agents/explorer_v2/xray_observer.py`](./agents/explorer_v2/xray_observer.py) (native Playwright `aria_snapshot()` + Set-of-Marks Vision fallback), [`agents/explorer_v2/tao_runner.py`](./agents/explorer_v2/tao_runner.py) (scoped TAO runner, postcondition binder, HTTP 5xx / `pageerror` & bot-wall detectors)
+- **Compilation, Repair & Audit:** [`utils/v4_contract_compiler.py`](./utils/v4_contract_compiler.py), [`utils/v4_idiomatic_emitter.py`](./utils/v4_idiomatic_emitter.py), [`utils/v4_repair_loop.py`](./utils/v4_repair_loop.py), [`utils/v4_step_cache.py`](./utils/v4_step_cache.py), [`utils/v4_agent_audit.py`](./utils/v4_agent_audit.py)
+- **Gate Bridge:** [`validators/standalone_ablation_gate.py`](./validators/standalone_ablation_gate.py) (portable `PLAYWRIGHT_ABLATION_GATE_CLI` / sibling / `npx --yes playwright-ablation-gate` resolver)
+
+*(Legacy v1/v2/v3 compiler and explorer history remains permanently preserved in git tags `v1.2.0`, `v2.7-baseline-8of8-pass`, `v3.5.1-enterprise-green`, and `v5.4.0-unified-gate`.)*
